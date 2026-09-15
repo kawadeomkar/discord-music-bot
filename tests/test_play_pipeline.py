@@ -41,9 +41,8 @@ from src.sources import (
     QUERY_SOURCE_SPOTIFY,
     SoundcloudSource,
     SpotifySource,
-    SpotifyType,
+    SourceType,
     YTSource,
-    YTType,
     parse_input,
     parse_url,
     timestamp_warning,
@@ -98,7 +97,7 @@ class TestQueueSource:
     async def test_spotify_playlist_returns_list(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.playlist = AsyncMock(
             return_value=SpotifyPlaylist(
@@ -129,7 +128,7 @@ class TestQueueSource:
     async def test_a_spotify_playlist_carries_what_the_card_reports(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         row = SpotifyTrack(
             name="Song A", artists=["A"], duration_secs=122, url="https://sp/a"
@@ -172,7 +171,7 @@ class TestQueueSource:
         only thing that still names the collection they came from. The resolve is
         the last place that knows it."""
         link = "https://open.spotify.com/album/aid456"
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid456")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid456")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(
             return_value=SpotifyPlaylist(
@@ -197,7 +196,7 @@ class TestQueueSource:
     async def test_spotify_track_calls_yt_source(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.TRACK, id="tid123")
+        source = SpotifySource(type=SourceType.TRACK, id="tid123")
         fake_qobj = QueueObject("https://yt.com/v=1", "My Track", mock_ctx.author)
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.track = AsyncMock(return_value="My Track Artist")
@@ -285,7 +284,7 @@ class TestTheStartOffsetReachesTheSong:
     def test_a_spotify_source_carries_no_timestamp_of_its_own(self) -> None:
         """SpotifySource has no `ts` field at all, so the narrowing is what keeps
         this from raising."""
-        source = SpotifySource(type=SpotifyType.TRACK, id="tid")
+        source = SpotifySource(type=SourceType.TRACK, id="tid")
         assert effective_start_offset(source, None) is None
         assert effective_start_offset(source, 92) == 92
 
@@ -332,10 +331,10 @@ class TestTheStartOffsetReachesTheSong:
         """The shape YouTube's share button emits while a playlist is queued. The
         `t=` on this exact link already starts track 4 at its offset, so the flag
         does the same rather than disagreeing with it."""
-        source = parse_url("https://youtube.com/watch?v=vid4&list=PL1&index=4")
+        source = parse_url("https://youtube.com/watch?v=vid00000004&list=PL1&index=4")
         tracks = [
             queue_object(
-                QueueObject(f"https://yt.com/v=vid{n}", f"S{n}", mock_ctx.author)
+                QueueObject(f"https://yt.com/v=vid0000000{n}", f"S{n}", mock_ctx.author)
             )
             for n in range(1, 6)
         ]
@@ -352,8 +351,8 @@ class TestTheStartOffsetReachesTheSong:
         assert isinstance(result, ResolvedPlaylist)
         # index=4 dropped the three ahead of it, so the head IS the `v=` video.
         assert [t.webpage_url for t in result.tracks] == [
-            "https://yt.com/v=vid4",
-            "https://yt.com/v=vid5",
+            "https://yt.com/v=vid00000004",
+            "https://yt.com/v=vid00000005",
         ]
         assert [t.ts for t in result.tracks] == [92, None]
 
@@ -362,10 +361,10 @@ class TestTheStartOffsetReachesTheSong:
     ) -> None:
         """Without a matching `index=` the queue starts at track 1, usually a
         different song — the same guard the link's own `t=` passes through."""
-        source = parse_url("https://youtube.com/watch?v=vid4&list=PL1")
+        source = parse_url("https://youtube.com/watch?v=vid00000004&list=PL1")
         tracks = [
             queue_object(
-                QueueObject(f"https://yt.com/v=vid{n}", f"S{n}", mock_ctx.author)
+                QueueObject(f"https://yt.com/v=vid0000000{n}", f"S{n}", mock_ctx.author)
             )
             for n in range(1, 6)
         ]
@@ -407,7 +406,7 @@ class TestStartOffsetRefusals:
         "link",
         [
             "https://youtu.be/dQw4w9WgXcQ",
-            "https://youtube.com/watch?v=vid4&list=PL1&index=4",
+            "https://youtube.com/watch?v=vid00000004&list=PL1&index=4",
             "https://soundcloud.com/a/b",
             "https://open.spotify.com/track/1",
         ],
@@ -420,10 +419,10 @@ class TestStartOffsetRefusals:
 
     def test_a_youtu_be_link_carrying_a_list_names_its_video(self) -> None:
         """youtu.be puts the video in the path, where `v=` never appears, so its
-        `video_id` comes from there — the offset can name the queued head exactly
+        `source_id` comes from there — the offset can name the queued head exactly
         as it does on a watch link."""
         source = parse_url("https://youtu.be/dQw4w9WgXcQ?list=PL1")
-        assert isinstance(source, YTSource) and source.video_id == "dQw4w9WgXcQ"
+        assert isinstance(source, YTSource) and source.source_id == "dQw4w9WgXcQ"
         assert start_offset_refusal(source) is None
 
     @pytest.mark.parametrize(
@@ -455,7 +454,7 @@ class TestStartOffsetRefusals:
             refused = start_offset_refusal(source) is not None
             assert refused is (
                 play_pipeline.is_collection(source)
-                and not (isinstance(source, YTSource) and bool(source.video_id))
+                and not (isinstance(source, YTSource) and bool(source.source_id))
             )
 
     def test_an_offset_at_or_past_the_end_is_refused(self, mock_ctx: MagicMock) -> None:
@@ -554,7 +553,7 @@ class TestEnqueuePlaylist:
     async def test_spotify_links_the_playlist_name_and_passes_its_length(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
         resolved = _spotify_playlist(
             ["Song A"],
@@ -582,7 +581,7 @@ class TestEnqueuePlaylist:
             music_bot,
             mock_ctx,
             _enqueue_mp(mock_ctx),
-            SpotifySource(type=SpotifyType.PLAYLIST, id="pid123"),
+            SpotifySource(type=SourceType.PLAYLIST, id="pid123"),
             _spotify_playlist(["T"], title="Biteki"),
         )
 
@@ -596,8 +595,8 @@ class TestEnqueuePlaylist:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest",
-            type=YTType.PLAYLIST,
-            list_id="PLtest",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest",
         )
         tracks = [
             QueueObject(
@@ -626,7 +625,7 @@ class TestEnqueuePlaylist:
     async def test_the_facts_sit_between_the_heading_and_the_titles(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await self._enqueue(
@@ -658,7 +657,7 @@ class TestEnqueuePlaylist:
     ) -> None:
         """Spotify returns "Biteki びてき " with its trailing space, and Discord
         shows `**name **` with the asterisks."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await self._enqueue(
@@ -676,7 +675,7 @@ class TestEnqueuePlaylist:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         """The name request can fail; the link still says which playlist it was."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await self._enqueue(music_bot, mock_ctx, mp, source, _spotify_playlist(["A"]))
@@ -697,7 +696,7 @@ class TestEnqueuePlaylist:
         ahead: int,
     ) -> None:
         """Read under the place lock; both front placements go ahead of the queue."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
         mp.queue.display_size = MagicMock(return_value=4)
         mp.settle_prefetch = AsyncMock()
@@ -719,7 +718,7 @@ class TestEnqueuePlaylist:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         """One message, notice first: two separate sends race each other."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await self._enqueue(
@@ -743,8 +742,8 @@ class TestEnqueuePlaylist:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest",
-            type=YTType.PLAYLIST,
-            list_id="PLtest",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest",
         )
         tracks = [QueueObject("https://yt.com/watch?v=1", "T1", mock_ctx.author)]
         mp = _enqueue_mp(mock_ctx)
@@ -765,7 +764,7 @@ class TestEnqueuePlaylist:
     async def test_nothing_unavailable_sends_the_card_alone(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await self._enqueue(music_bot, mock_ctx, mp, source, _spotify_playlist(["A"]))
@@ -781,8 +780,8 @@ class TestEnqueuePlaylist:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest",
-            type=YTType.PLAYLIST,
-            list_id="PLtest",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest",
         )
         qobjs = [
             QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author),
@@ -819,8 +818,8 @@ class TestEnqueuePlaylist:
         user's own `index=` provides one."""
         source = YTSource(
             url="https://www.youtube.com/watch?v=x&list=PLtest&index=4",
-            type=YTType.PLAYLIST,
-            list_id="PLtest",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest",
             index=4,
         )
         qobjs = [QueueObject("https://yt.com/watch?v=4", "Track 4", mock_ctx.author)]
@@ -846,8 +845,8 @@ class TestEnqueuePlaylist:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest",
-            type=YTType.PLAYLIST,
-            list_id="PLtest",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest",
         )
         qobjs = [QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author)]
         mp = _enqueue_mp(mock_ctx)
@@ -871,8 +870,8 @@ class TestEnqueuePlaylist:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest",
-            type=YTType.PLAYLIST,
-            list_id="PLtest",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest",
         )
         qobjs = [QueueObject("https://yt.com/watch?v=1", "Only Track", mock_ctx.author)]
         mp = _enqueue_mp(mock_ctx)
@@ -897,8 +896,8 @@ class TestEnqueuePlaylist:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest",
-            type=YTType.PLAYLIST,
-            list_id="PLtest",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest",
         )
         qobjs = [QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author)]
         mp = _enqueue_mp(mock_ctx)
@@ -923,7 +922,7 @@ class TestEnqueuePlaylist:
     async def test_spotify_sends_queued_playlist_embed(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         titles = ["Song A", "Song B", "Song C"]
         mp = _enqueue_mp(mock_ctx)
 
@@ -948,7 +947,7 @@ class TestEnqueuePlaylist:
         """These resolve at dequeue, when _last_author is whoever typed most
         recently: the resolve sets it on every track (TestSearchesForAPlaylist),
         and the enqueue places them as they are."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await play_pipeline.enqueue_playlist(
@@ -972,7 +971,7 @@ class TestEnqueuePlaylist:
         count is the only thing that tells 300 songs from 12 — and it is the only
         place a user can see that a playlist over 100 tracks no longer stops
         there. The YouTube branch has always said it."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await play_pipeline.enqueue_playlist(
@@ -991,7 +990,7 @@ class TestEnqueuePlaylist:
     async def test_one_queued_song_is_not_pluralized(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
 
         await play_pipeline.enqueue_playlist(
@@ -1013,7 +1012,7 @@ class TestEnqueuePlaylist:
     ) -> None:
         """The card lists through MusicPlayer.queued_rows, after the put, so its
         rows are -queue's: the same objects, in the slots they took."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
         order: list[str] = []
         mp.queue_put.side_effect = lambda *_a, **_k: order.append("put")
@@ -1047,7 +1046,7 @@ class TestEnqueuePlaylist:
         mp.queued_rows = MagicMock(
             side_effect=lambda _t, *, first, budget: "R" * budget
         )
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="p" * 22)
+        source = SpotifySource(type=SourceType.PLAYLIST, id="p" * 22)
         resolved = _spotify_playlist(
             ["Song A"],
             mock_ctx.author,
@@ -1071,7 +1070,7 @@ class TestEnqueuePlaylist:
         """Escaping 10,000 titles to show ten measured 53ms of event-loop time,
         right before the place lock. The rows are the shared helper's, which
         formats only what it shows, so the card itself touches the heading alone."""
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         mp = _enqueue_mp(mock_ctx)
         seen: list[str] = []
 
@@ -1096,7 +1095,7 @@ class TestEnqueuePlaylist:
     async def test_spotify_calls_queue_put_with_prefetch_false(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         titles = ["Song A", "Song B"]
         mp = _enqueue_mp(mock_ctx)
 
@@ -1140,7 +1139,9 @@ class TestEnqueuePlaylist:
         music_bot._plays.place = _spy
         await play_pipeline.enqueue_playlist(
             mock_ctx,
-            YTSource(url="https://www.youtube.com/playlist?list=PLx", list_id="PLx"),
+            YTSource(
+                url="https://www.youtube.com/playlist?list=PLx", collection_id="PLx"
+            ),
             ResolvedPlaylist(tracks=qobjs),
             mp,
             admit(music_bot, mock_ctx, mp),
@@ -1196,7 +1197,7 @@ class TestEnqueuePlaylist:
             for n in range(4)
         ]
         source = YTSource(
-            url=link, process=False, type=YTType.PLAYLIST, list_id="PLsplit"
+            url=link, process=False, type=SourceType.PLAYLIST, collection_id="PLsplit"
         )
 
         await queue._mutex.acquire()  # the loop's commit hold
@@ -1603,7 +1604,7 @@ class TestQuerySourceClassification:
     async def test_spotify_track(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.TRACK, id="tid123")
+        source = SpotifySource(type=SourceType.TRACK, id="tid123")
         fake_qobj = QueueObject("https://yt.com/v=1", "My Track", mock_ctx.author)
         assert music_bot.spotify is not None
         music_bot.spotify.track = AsyncMock(return_value="My Track Artist")
@@ -1681,7 +1682,7 @@ class TestQuerySourceClassification:
     @staticmethod
     def _yt_tracks(author: MagicMock, count: int) -> list[QueueObject]:
         return [
-            QueueObject(f"https://yt.com/watch?v=v{i}", f"T{i}", author)
+            QueueObject(f"https://yt.com/watch?v=vid{i:08d}", f"T{i}", author)
             for i in range(count)
         ]
 
@@ -1689,7 +1690,7 @@ class TestQuerySourceClassification:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         """A link copied at position 4 queues from #4, not from the top."""
-        url = "https://www.youtube.com/watch?v=v3&list=PLabc&index=4"
+        url = "https://www.youtube.com/watch?v=vid00000003&list=PLabc&index=4"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 6)
         with patch("src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(tracks)):
@@ -1712,7 +1713,7 @@ class TestQuerySourceClassification:
         slice must rebase what it keeps. Without that, an &index=4 link archives
         every kept track three deeper than it actually waited — invisible unless
         a test carries an index."""
-        url = "https://www.youtube.com/watch?v=v3&list=PLabc&index=4"
+        url = "https://www.youtube.com/watch?v=vid00000003&list=PLabc&index=4"
         source = parse_input(url)
         tracks = [
             QueueObject(
@@ -1744,7 +1745,7 @@ class TestQuerySourceClassification:
     ) -> None:
         """The rebase subtracts the dropped count, it does not zero the field: a
         playlist queued behind two songs still waits behind them."""
-        url = "https://www.youtube.com/watch?v=v2&list=PLabc&index=3"
+        url = "https://www.youtube.com/watch?v=vid00000002&list=PLabc&index=3"
         source = parse_input(url)
         tracks = [
             QueueObject(
@@ -1772,7 +1773,7 @@ class TestQuerySourceClassification:
     ) -> None:
         """index=1 is the first song, so it drops nothing — the common shape,
         since YouTube stamps it onto a share copied at the top."""
-        url = "https://www.youtube.com/watch?v=v0&list=PLabc&index=1"
+        url = "https://www.youtube.com/watch?v=vid00000000&list=PLabc&index=1"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 3)
         with patch("src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(tracks)):
@@ -1793,7 +1794,7 @@ class TestQuerySourceClassification:
     ) -> None:
         """Not a silent empty enqueue: an out-of-range index would otherwise
         report "Queued playlist — 0 songs" and queue nothing."""
-        url = "https://www.youtube.com/watch?v=v9&list=PLabc&index=9"
+        url = "https://www.youtube.com/watch?v=vid00000009&list=PLabc&index=9"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 3)
         with (
@@ -1835,7 +1836,7 @@ class TestQuerySourceClassification:
     ) -> None:
         """`t=` names an offset into the `v=` video, and `index=` makes that
         video the head of the queue — so the offset lands on it."""
-        url = "https://www.youtube.com/watch?v=v3&list=PLabc&index=4&t=90"
+        url = "https://www.youtube.com/watch?v=vid00000003&list=PLabc&index=4&t=90"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 6)
         with patch("src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(tracks)):
@@ -1857,7 +1858,7 @@ class TestQuerySourceClassification:
     ) -> None:
         """No index, so the queue starts at track 1 — which is not the video the
         offset belongs to. Seeking it would start the wrong song mid-way."""
-        url = "https://www.youtube.com/watch?v=v3&list=PLabc&t=30"
+        url = "https://www.youtube.com/watch?v=vid00000003&list=PLabc&t=30"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 6)
         with patch("src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(tracks)):
@@ -1915,7 +1916,7 @@ class TestQuerySourceClassification:
     ) -> None:
         """`--now` starts at the track the link was copied at, not track 1 — and
         the rest of the collection follows it rather than being discarded."""
-        url = "https://www.youtube.com/watch?v=v2&list=PLabc&index=3"
+        url = "https://www.youtube.com/watch?v=vid00000002&list=PLabc&index=3"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 5)
         with patch("src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(tracks)):
@@ -1935,7 +1936,7 @@ class TestQuerySourceClassification:
     ) -> None:
         """the interjection path shares the guard, and its own error path renders the same
         embed under its own title."""
-        url = "https://www.youtube.com/watch?v=v9&list=PLabc&index=9"
+        url = "https://www.youtube.com/watch?v=vid00000009&list=PLabc&index=9"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 3)
         with (
@@ -1959,7 +1960,7 @@ class TestQuerySourceClassification:
     ) -> None:
         # _resolve_interjection_source resolves both playlist shapes directly, so a
         # token passed only from queue_source would leave these two unclassified.
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         assert music_bot.spotify is not None
         music_bot.spotify.playlist = AsyncMock(
             return_value=SpotifyPlaylist(
@@ -1997,7 +1998,7 @@ class TestQuerySourceClassification:
         """The head lands at 0, the depth an interjection actually has, and every
         track kept behind it is rebased off that — the dropped ones never enqueue,
         so an `&index=N` link must not record the survivors N-1 too deep."""
-        url = "https://www.youtube.com/watch?v=v3&list=PLabc&index=4"
+        url = "https://www.youtube.com/watch?v=vid00000003&list=PLabc&index=4"
         source = parse_input(url)
         tracks = [
             QueueObject(
@@ -2074,7 +2075,7 @@ class TestSpotifyDisabled:
     ) -> None:
         music_bot.spotify = None
         music_bot.spotify_status = SpotifyStatus.DISABLED
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         with pytest.raises(SpotifyDisabledError):
             await play_pipeline.queue_source(
                 mock_ctx,
@@ -2090,7 +2091,7 @@ class TestSpotifyDisabled:
     ) -> None:
         music_bot.spotify = None
         music_bot.spotify_status = SpotifyStatus.DISABLED
-        source = SpotifySource(type=SpotifyType.TRACK, id="tid123")
+        source = SpotifySource(type=SourceType.TRACK, id="tid123")
         with pytest.raises(SpotifyDisabledError):
             await play_pipeline.queue_source(
                 mock_ctx,
@@ -2107,7 +2108,7 @@ class TestSpotifyDisabled:
         """Even with a live client object, an invalid status short-circuits the
         source before any Spotify API call is attempted."""
         music_bot.spotify_status = SpotifyStatus.INVALID
-        source = SpotifySource(type=SpotifyType.TRACK, id="tid123")
+        source = SpotifySource(type=SourceType.TRACK, id="tid123")
         with pytest.raises(SpotifyDisabledError):
             await play_pipeline.queue_source(
                 mock_ctx,
@@ -2177,8 +2178,8 @@ class TestSpotifyDisabled:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest123",
             process=False,
-            type=YTType.PLAYLIST,
-            list_id="PLtest123",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest123",
         )
         fake_qobjs = [
             QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author),
@@ -2216,8 +2217,8 @@ class TestSpotifyDisabled:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest123",
-            type=YTType.PLAYLIST,
-            list_id="PLtest123",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest123",
         )
         tracks = [QueueObject("https://yt.com/watch?v=1", "T1", mock_ctx.author)]
         with patch(
@@ -2239,17 +2240,17 @@ class TestSpotifyDisabled:
             unavailable=3,
         )
 
-    async def test_youtube_playlist_raises_if_list_id_missing(
+    async def test_youtube_playlist_raises_if_collection_id_missing(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        """queue_source raises ValueError (not AssertionError) when list_id is None."""
+        """queue_source raises ValueError (not AssertionError) when collection_id is
+        empty, which is its default, not None."""
         source = YTSource(
             url="https://www.youtube.com/watch?v=abc",
             process=False,
-            type=YTType.PLAYLIST,
-            list_id=None,
+            type=SourceType.PLAYLIST,
         )
-        with pytest.raises(ValueError, match="list_id"):
+        with pytest.raises(ValueError, match="collection_id"):
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
@@ -2266,8 +2267,8 @@ class TestSpotifyDisabled:
         source = YTSource(
             url=full_url,
             process=False,
-            type=YTType.PLAYLIST,
-            list_id="RDXfHbPIx42uo",
+            type=SourceType.PLAYLIST,
+            collection_id="RDXfHbPIx42uo",
         )
         fake_qobjs = [
             QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author)
@@ -2301,7 +2302,7 @@ class TestInterjectionCollectionHandling:
     async def test_a_spotify_tail_stamps_who_queued_it(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.PLAYLIST, id="pid123")
+        source = SpotifySource(type=SourceType.PLAYLIST, id="pid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.playlist = AsyncMock(
             return_value=SpotifyPlaylist(
@@ -2325,7 +2326,7 @@ class TestInterjectionCollectionHandling:
     @staticmethod
     def _yt_tracks(author: MagicMock, count: int) -> list[QueueObject]:
         return [
-            QueueObject(f"https://yt.com/watch?v=v{i}", f"T{i}", author)
+            QueueObject(f"https://yt.com/watch?v=vid{i:08d}", f"T{i}", author)
             for i in range(count)
         ]
 
@@ -2333,7 +2334,7 @@ class TestInterjectionCollectionHandling:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         """An interjection plays the track the link was copied at, not track 1."""
-        url = "https://www.youtube.com/watch?v=v2&list=PLabc&index=3"
+        url = "https://www.youtube.com/watch?v=vid00000002&list=PLabc&index=3"
         source = parse_input(url)
         tracks = self._yt_tracks(mock_ctx.author, 5)
         with patch("src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(tracks)):
@@ -2352,7 +2353,7 @@ class TestInterjectionCollectionHandling:
         """The head lands at 0 — the depth an interjection actually has — and the
         tracks behind it count up from there. Without the rebase an `&index=4` link
         would file every track three deeper than it played."""
-        url = "https://www.youtube.com/watch?v=v3&list=PLabc&index=4"
+        url = "https://www.youtube.com/watch?v=vid00000003&list=PLabc&index=4"
         source = parse_input(url)
         tracks = [
             QueueObject(
@@ -2548,7 +2549,7 @@ class TestResolveModeThreading:
         spy = await self._resolve(
             music_bot,
             mock_ctx,
-            SpotifySource(type=SpotifyType.TRACK, id="tid123"),
+            SpotifySource(type=SourceType.TRACK, id="tid123"),
             ResolveMode.FLAT_OK,
         )
         assert self._passed_flat(spy) is True
@@ -2999,7 +3000,7 @@ class TestSpotifyAlbum:
     async def test_queue_source_walks_the_album_and_carries_its_identity(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid123")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(return_value=_album_walk())
         music_bot.spotify.playlist = AsyncMock()
@@ -3033,7 +3034,7 @@ class TestSpotifyAlbum:
     async def test_an_empty_album_queues_nothing_and_says_so(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid123")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(return_value=_album_walk(titles=[]))
         with pytest.raises(EmptyPlaylistError) as raised:
@@ -3053,7 +3054,7 @@ class TestSpotifyAlbum:
     async def test_a_disabled_spotify_refuses_an_album_before_any_request(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid123")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
         music_bot.spotify_status = SpotifyStatus.DISABLED
         with pytest.raises(SpotifyDisabledError):
             await play_pipeline.queue_source(
@@ -3072,7 +3073,7 @@ class TestSpotifyAlbum:
         mp = _enqueue_mp(mock_ctx)
         await play_pipeline.enqueue_playlist(
             mock_ctx,
-            SpotifySource(type=SpotifyType.ALBUM, id="aid123"),
+            SpotifySource(type=SourceType.ALBUM, id="aid123"),
             resolved,
             mp,
             admit(music_bot, mock_ctx, mp),
@@ -3163,7 +3164,7 @@ class TestSpotifyAlbum:
     async def test_queue_source_carries_a_short_walk(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid123")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(return_value=_album_walk(short=True))
 
@@ -3181,7 +3182,7 @@ class TestSpotifyAlbum:
     async def test_now_over_a_short_walk_says_so_before_it_interrupts(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid123")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(
             return_value=_album_walk(titles=["Head", "Two"], short=True)
@@ -3273,7 +3274,7 @@ class TestSpotifyAlbum:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         rows = [SpotifyTrack(name="One", artists=["A"], duration_secs=1, url=None)]
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid123")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(
             return_value=_album_walk(titles=["One A"], tracks=rows)
@@ -3297,7 +3298,7 @@ class TestSpotifyAlbum:
     async def test_now_takes_the_whole_album_head_first(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = SpotifySource(type=SpotifyType.ALBUM, id="aid123")
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(
             return_value=_album_walk(titles=["Head", "Two", "Three"])
@@ -3327,9 +3328,9 @@ class TestSpotifyAlbum:
     @pytest.mark.parametrize(
         "source,noun",
         [
-            (SpotifySource(type=SpotifyType.ALBUM, id="a"), "album"),
-            (SpotifySource(type=SpotifyType.PLAYLIST, id="p"), "playlist"),
-            (YTSource(type=YTType.PLAYLIST, list_id="PLx"), "playlist"),
+            (SpotifySource(type=SourceType.ALBUM, id="a"), "album"),
+            (SpotifySource(type=SourceType.PLAYLIST, id="p"), "playlist"),
+            (YTSource(type=SourceType.PLAYLIST, collection_id="PLx"), "playlist"),
         ],
     )
     def test_only_a_spotify_album_is_called_an_album(

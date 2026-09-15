@@ -20,11 +20,10 @@ from src.sources import (
     QUERY_SOURCE_YOUTUBE,
     SoundcloudSource,
     SpotifySource,
-    SpotifyType,
+    SourceType,
     UnsupportedSpotifyLinkError,
     URLSource,
     YTSource,
-    YTType,
     normalize_query_host,
     parse_input,
     parse_start_offset,
@@ -116,8 +115,8 @@ class TestParseUrlYouTube:
         result = parse_url(url)
         assert isinstance(result, YTSource)
         assert result.ts == 90
-        assert result.list_id == "PLtest"
-        assert result.type == YTType.PLAYLIST
+        assert result.collection_id == "PLtest"
+        assert result.type == SourceType.PLAYLIST
 
     def test_youtube_without_www(self) -> None:
         url = "https://youtube.com/watch?v=dQw4w9WgXcQ"
@@ -129,30 +128,30 @@ class TestParseUrlYouTube:
         url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         result = parse_url(url)
         assert isinstance(result, YTSource)
-        assert result.type == YTType.TRACK
-        assert result.list_id is None
+        assert result.type == SourceType.TRACK
+        assert result.collection_id == ""
 
     def test_youtube_url_with_list_param_is_playlist(self) -> None:
         url = "https://www.youtube.com/watch?v=jOLT6ukrQSg&list=RDEMfxur2p8gn1zGJ2gwGBdjQg"
         result = parse_url(url)
         assert isinstance(result, YTSource)
-        assert result.type == YTType.PLAYLIST
-        assert result.list_id == "RDEMfxur2p8gn1zGJ2gwGBdjQg"
+        assert result.type == SourceType.PLAYLIST
+        assert result.collection_id == "RDEMfxur2p8gn1zGJ2gwGBdjQg"
         assert result.url == url
 
     def test_youtube_playlist_url_is_playlist(self) -> None:
         url = "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         result = parse_url(url)
         assert isinstance(result, YTSource)
-        assert result.type == YTType.PLAYLIST
-        assert result.list_id == "PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
+        assert result.type == SourceType.PLAYLIST
+        assert result.collection_id == "PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
 
     def test_youtube_playlist_preserves_timestamp(self) -> None:
         url = "https://www.youtube.com/watch?v=abc&list=PLtest&t=30"
         result = parse_url(url)
         assert isinstance(result, YTSource)
-        assert result.type == YTType.PLAYLIST
-        assert result.list_id == "PLtest"
+        assert result.type == SourceType.PLAYLIST
+        assert result.collection_id == "PLtest"
         assert result.ts == 30
 
 
@@ -163,26 +162,26 @@ class TestParseUrlPlaylistIndex:
     """
 
     def test_index_is_parsed_from_a_watch_url(self) -> None:
-        url = "https://www.youtube.com/watch?v=abc&list=PLtest&index=4"
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest&index=4"
         result = parse_url(url)
         assert isinstance(result, YTSource)
-        assert result.type == YTType.PLAYLIST
+        assert result.type == SourceType.PLAYLIST
         assert result.index == 4
-        assert result.video_id == "abc"
+        assert result.source_id == "dQw4w9WgXcQ"
 
     def test_index_is_none_when_absent(self) -> None:
         url = "https://www.youtube.com/playlist?list=PLtest"
         result = parse_url(url)
         assert isinstance(result, YTSource)
         assert result.index is None
-        assert result.video_id is None
+        assert result.source_id == ""
 
     def test_index_is_not_carried_by_a_bare_track(self) -> None:
         """No list, no playlist — the index has nothing to index into."""
         url = "https://www.youtube.com/watch?v=abc&index=4"
         result = parse_url(url)
         assert isinstance(result, YTSource)
-        assert result.type == YTType.TRACK
+        assert result.type == SourceType.TRACK
         assert result.index is None
 
     @pytest.mark.parametrize("raw", ["0", "-2", "abc", "4.5"])
@@ -192,8 +191,8 @@ class TestParseUrlPlaylistIndex:
         url = f"https://www.youtube.com/watch?v=abc&list=PLtest&index={raw}"
         result = parse_url(url)
         assert isinstance(result, YTSource)
-        assert result.type == YTType.PLAYLIST
-        assert result.list_id == "PLtest"
+        assert result.type == SourceType.PLAYLIST
+        assert result.collection_id == "PLtest"
         assert result.index is None
 
 
@@ -202,7 +201,7 @@ class TestParseUrlSpotify:
         url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
         result = parse_url(url)
         assert isinstance(result, SpotifySource)
-        assert result.type == SpotifyType.TRACK
+        assert result.type == SourceType.TRACK
         assert result.id == "4cOdK2wGLETKBW3PvgPWqT"
         assert result.stype == URLSource.SPOTIFY
         assert result.process is True
@@ -211,7 +210,7 @@ class TestParseUrlSpotify:
         url = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
         result = parse_url(url)
         assert isinstance(result, SpotifySource)
-        assert result.type == SpotifyType.PLAYLIST
+        assert result.type == SourceType.PLAYLIST
         assert result.id == "37i9dQZF1DXcBWIGoYBM5M"
         assert result.stype == URLSource.SPOTIFY
 
@@ -219,14 +218,14 @@ class TestParseUrlSpotify:
         url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc123"
         result = parse_url(url)
         assert isinstance(result, SpotifySource)
-        assert result.type == SpotifyType.TRACK
+        assert result.type == SourceType.TRACK
         assert result.id == "4cOdK2wGLETKBW3PvgPWqT"
 
     def test_spotify_album(self) -> None:
         url = "https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl"
         result = parse_url(url)
         assert isinstance(result, SpotifySource)
-        assert result.type == SpotifyType.ALBUM
+        assert result.type == SourceType.ALBUM
         assert result.id == "6WgSCcRfaXuBVfM2TpV0Kl"
         assert result.stype == URLSource.SPOTIFY
         assert result.process is True
@@ -235,26 +234,26 @@ class TestParseUrlSpotify:
         url = "https://spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl"
         result = parse_url(url)
         assert isinstance(result, SpotifySource)
-        assert result.type == SpotifyType.ALBUM
+        assert result.type == SourceType.ALBUM
         assert result.id == "6WgSCcRfaXuBVfM2TpV0Kl"
 
     def test_spotify_album_with_si_param(self) -> None:
         url = "https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl?si=abc123"
         result = parse_url(url)
         assert isinstance(result, SpotifySource)
-        assert result.type == SpotifyType.ALBUM
+        assert result.type == SourceType.ALBUM
         assert result.id == "6WgSCcRfaXuBVfM2TpV0Kl"
 
     @pytest.mark.parametrize(
         ("locale", "kind", "expected_type"),
         [
-            ("intl-de", "album", SpotifyType.ALBUM),
-            ("intl-pt", "track", SpotifyType.TRACK),
-            ("intl-ja", "playlist", SpotifyType.PLAYLIST),
+            ("intl-de", "album", SourceType.ALBUM),
+            ("intl-pt", "track", SourceType.TRACK),
+            ("intl-ja", "playlist", SourceType.PLAYLIST),
         ],
     )
     def test_intl_locale_prefix_is_dropped(
-        self, locale: str, kind: str, expected_type: SpotifyType
+        self, locale: str, kind: str, expected_type: SourceType
     ) -> None:
         """Spotify's own share sheet emits /intl-xx/ links for every
         non-English client — rejecting them rejects the URL half the world
@@ -377,7 +376,7 @@ class TestParseUrlSpotify:
         source = parse_url("https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl#x")
         assert isinstance(source, SpotifySource)
         assert (source.type, source.id) == (
-            SpotifyType.ALBUM,
+            SourceType.ALBUM,
             "6WgSCcRfaXuBVfM2TpV0Kl",
         )
 
@@ -411,7 +410,7 @@ class TestParseUrlSpotify:
         """Localized clients prefix `intl-<locale>`, and the embed player `embed/`.
         Real locales answer 200 on that path, so it is what users paste."""
         result = parse_url(f"https://open.spotify.com/{path}")
-        assert result == SpotifySource(SpotifyType.TRACK, "4cOdK2wGLETKBW3PvgPWqT")
+        assert result == SpotifySource(SourceType.TRACK, "4cOdK2wGLETKBW3PvgPWqT")
 
     @pytest.mark.parametrize(
         "link",
@@ -426,7 +425,7 @@ class TestParseUrlSpotify:
         self, link: str
     ) -> None:
         result = parse_input(link)
-        assert result == SpotifySource(SpotifyType.PLAYLIST, "37i9dQZF1DXcBWIGoYBM5M")
+        assert result == SpotifySource(SourceType.PLAYLIST, "37i9dQZF1DXcBWIGoYBM5M")
 
     def test_a_uri_that_is_not_a_spotify_item_stays_a_search(self) -> None:
         """Only the exact URI shape is Spotify's; anything else spelled with the
@@ -609,18 +608,18 @@ class TestParseInput:
 
 class TestYTSourcePlaylistUrl:
     """`YTSource.playlist_url` — the single spelling of the
-    `url or ".../playlist?list={list_id}"` fallback that the enqueue, interject
+    `url or ".../playlist?list={collection_id}"` fallback that the enqueue, interject
     and resolve paths all need."""
 
     def test_pasted_url_wins_over_rebuild(self) -> None:
         """A user-pasted URL is returned verbatim — it may carry an index, a
         video id or a radio mix that the rebuilt form would discard."""
         url = "https://www.youtube.com/watch?v=abc&list=PLtest&index=4"
-        src = YTSource(url=url, list_id="PLtest", type=YTType.PLAYLIST)
+        src = YTSource(url=url, collection_id="PLtest", type=SourceType.PLAYLIST)
         assert src.playlist_url == url
 
-    def test_rebuilds_from_list_id_when_no_url(self) -> None:
-        src = YTSource(url=None, list_id="PLtest", type=YTType.PLAYLIST)
+    def test_rebuilds_from_collection_id_when_no_url(self) -> None:
+        src = YTSource(url=None, collection_id="PLtest", type=SourceType.PLAYLIST)
         assert src.playlist_url == "https://www.youtube.com/playlist?list=PLtest"
 
     def test_empty_url_falls_back_to_rebuild(self) -> None:
@@ -628,23 +627,24 @@ class TestYTSourcePlaylistUrl:
         not None — must take the rebuild path rather than returning "". A
         `self.url is not None` regression would yield an empty URL and a
         silently broken enqueue."""
-        src = YTSource(url="", list_id="PLtest", type=YTType.PLAYLIST)
+        src = YTSource(url="", collection_id="PLtest", type=SourceType.PLAYLIST)
         assert src.playlist_url == "https://www.youtube.com/playlist?list=PLtest"
 
     def test_property_is_not_gated_on_playlist_type(self) -> None:
         """Documents that the property does not assert type == PLAYLIST: a TRACK
         source with a url returns it unchanged. Callers are responsible for only
         reading this on playlist sources."""
-        src = YTSource(url="https://yt.com/watch?v=one", type=YTType.TRACK)
+        src = YTSource(url="https://yt.com/watch?v=one", type=SourceType.TRACK)
         assert src.playlist_url == "https://yt.com/watch?v=one"
 
-    def test_no_url_and_no_list_id_stringifies_none(self) -> None:
+    def test_no_url_and_no_collection_id_rebuilds_an_empty_list(self) -> None:
         """Unguarded edge, pinned rather than endorsed: with both fields unset the
-        f-string interpolates the literal "None". Reachable only by hand-building a
-        PLAYLIST source without a list_id, which parse_url never does; adding a
-        guard should change this test, so the change stays deliberate."""
-        src = YTSource(type=YTType.PLAYLIST)
-        assert src.playlist_url == "https://www.youtube.com/playlist?list=None"
+        rebuild names no list. Reachable only by hand-building a PLAYLIST source
+        without a collection_id, which parse_url never does and queue_source
+        refuses; adding a guard should change this test, so the change stays
+        deliberate."""
+        src = YTSource(type=SourceType.PLAYLIST)
+        assert src.playlist_url == "https://www.youtube.com/playlist?list="
 
     def test_parse_url_output_yields_a_usable_playlist_url(self) -> None:
         """End-to-end with the real parser, not a hand-built dataclass."""
@@ -656,11 +656,11 @@ class TestYTSourcePlaylistUrl:
     def test_rebuilt_url_is_accepted_by_the_parser(self) -> None:
         """Round-trip: the rebuilt form must itself parse back to the same
         playlist, so a rebuilt URL is safe to hand to any download path."""
-        src = YTSource(url=None, list_id="PLround", type=YTType.PLAYLIST)
+        src = YTSource(url=None, collection_id="PLround", type=SourceType.PLAYLIST)
         reparsed = parse_url(src.playlist_url)
         assert isinstance(reparsed, YTSource)
-        assert reparsed.type == YTType.PLAYLIST
-        assert reparsed.list_id == "PLround"
+        assert reparsed.type == SourceType.PLAYLIST
+        assert reparsed.collection_id == "PLround"
 
 
 class TestParseTimestamp:
@@ -1036,7 +1036,7 @@ def _search(text: str) -> Route:
     )
 
 
-def _spotify(kind: SpotifyType, spotify_id: str) -> Route:
+def _spotify(kind: SourceType, spotify_id: str) -> Route:
     return Route(URLSource.SPOTIFY, kind.value, spotify_id, QUERY_SOURCE_SPOTIFY, None)
 
 
@@ -1096,11 +1096,11 @@ class TestRoutingUnchanged:
             ),
             (
                 f"https://open.spotify.com/track/{_TRACK}?si=1",
-                _spotify(SpotifyType.TRACK, _TRACK),
+                _spotify(SourceType.TRACK, _TRACK),
             ),
             (
                 f"https://spotify.com/playlist/{_PLAYLIST}",
-                _spotify(SpotifyType.PLAYLIST, _PLAYLIST),
+                _spotify(SourceType.PLAYLIST, _PLAYLIST),
             ),
             (
                 "https://soundcloud.com/artist/track?si=x",
@@ -1196,14 +1196,14 @@ class TestRoutingChanged:
                 _youtube(f"https://youtu.be/{_VIDEO}"),
             ),
             # Spotify shapes: once a search for the URI, a bare Exception, or OTHER.
-            (f"spotify:track:{_TRACK}", _spotify(SpotifyType.TRACK, _TRACK)),
+            (f"spotify:track:{_TRACK}", _spotify(SourceType.TRACK, _TRACK)),
             (
                 f"https://open.spotify.com/intl-de/track/{_TRACK}",
-                _spotify(SpotifyType.TRACK, _TRACK),
+                _spotify(SourceType.TRACK, _TRACK),
             ),
             (
                 f"https://play.spotify.com/track/{_TRACK}",
-                _spotify(SpotifyType.TRACK, _TRACK),
+                _spotify(SourceType.TRACK, _TRACK),
             ),
             # A share link: once one song, now the watch link it carries.
             (
@@ -1239,7 +1239,7 @@ class TestRoutingChanged:
         never be applied to the playlist's first track."""
         result = parse_input(f"youtu.be/{_VIDEO}?list={_LIST}&t=30")
         assert isinstance(result, YTSource)
-        assert (result.video_id, result.ts) == (_VIDEO, 30)
+        assert (result.source_id, result.ts) == (_VIDEO, 30)
 
 
 class TestAttributionLink:
@@ -1249,7 +1249,7 @@ class TestAttributionLink:
         inner = "%2Fattribution_link%3Fu%3D%252Fwatch%253Fv%253DdQw4w9WgXcQ%2526list%253DPLx"
         result = parse_input(f"https://www.youtube.com/attribution_link?u={inner}")
         assert isinstance(result, YTSource)
-        assert result.type is YTType.TRACK
+        assert result.type is SourceType.TRACK
         assert result.url == (
             "https://www.youtube.com/attribution_link?u=%2Fwatch%3Fv%3DdQw4w9WgXcQ%26list%3DPLx"
         )
@@ -1383,3 +1383,222 @@ class TestLinkParsingIsLinear:
     def test_a_token_past_the_cap_is_searched(self) -> None:
         link = f"https://www.youtube.com/watch?v={_VIDEO}&x={'a' * LINK_MAX_CHARS}"
         assert parse_input(link).stype is URLSource.SEARCH
+
+
+class TestSourceIdentity:
+    """`source_id` names the one item a link points at and `collection_id` the list
+    `-play` expands it into; each is "" when there is none. Identity follows the
+    route: a link that queues one song carries no collection, whatever its query
+    says."""
+
+    @pytest.mark.parametrize(
+        "link,source_id,collection_id",
+        [
+            # YouTube, routed YouTube: `v`, or the path id.
+            (f"https://www.youtube.com/watch?v={_VIDEO}", _VIDEO, ""),
+            (f"https://www.youtube.com/watch/?app=desktop&v={_VIDEO}", _VIDEO, ""),
+            (f"youtube.com/?v={_VIDEO}&feature=share", _VIDEO, ""),
+            (f"https://youtu.be/{_VIDEO}?si=abc&t=30", _VIDEO, ""),
+            (f"https://youtu.be/{_VIDEO}&feature=share", _VIDEO, ""),
+            (f"https://www.youtube.com/shorts/{_VIDEO}", _VIDEO, ""),
+            (f"https://www.youtube.com/live/{_VIDEO}?feature=share", _VIDEO, ""),
+            (f"https://www.youtube.com/embed/{_VIDEO}", _VIDEO, ""),
+            (f"https://www.youtube.com/v/{_VIDEO}", _VIDEO, ""),
+            (f"https://www.youtube.com/e/{_VIDEO}", _VIDEO, ""),
+            # Both ids: a song inside the list the link expands.
+            (
+                f"https://www.youtube.com/watch?v={_VIDEO}&list={_LIST}&index=4",
+                _VIDEO,
+                _LIST,
+            ),
+            (f"https://youtu.be/{_VIDEO}?list={_LIST}", _VIDEO, _LIST),
+            (
+                f"https://www.youtube.com/watch?v={_VIDEO}&list=RD{_VIDEO}",
+                _VIDEO,
+                f"RD{_VIDEO}",
+            ),
+            (
+                f"https://www.youtube.com/attribution_link?u=%2Fwatch%3Fv%3D{_VIDEO}%26list%3D{_LIST}",
+                _VIDEO,
+                _LIST,
+            ),
+            # Only the list.
+            (f"https://www.youtube.com/playlist?list={_LIST}", "", _LIST),
+            (f"https://www.youtube.com/watch?list={_LIST}", "", _LIST),
+            (f"https://www.youtube.com/embed/videoseries?list={_LIST}", "", _LIST),
+            # Neither: nothing the link names is one video.
+            (
+                "https://www.youtube.com/embed/live_stream?channel=UCuAXFkgsw1L7xaCfnd5JJOw",
+                "",
+                "",
+            ),
+            (
+                "https://www.youtube.com/clip/UgkxU4uTg5Zz3Gj0XoH7FrVMnqEjmxzGmBu2",
+                "",
+                "",
+            ),
+            ("https://www.youtube.com/@channel/videos", "", ""),
+            (f"https://www.youtube.com/results?search_query={_VIDEO}", "", ""),
+            # YouTube hosts routed OTHER queue one song: the video, never the list.
+            (f"https://m.youtube.com/watch?v={_VIDEO}&list={_LIST}", _VIDEO, ""),
+            (
+                f"https://music.youtube.com/watch?v={_VIDEO}&list=RDAMVM{_VIDEO}",
+                _VIDEO,
+                "",
+            ),
+            (f"https://music.youtube.com/playlist?list={_LIST}", "", ""),
+            (f"https://www.youtube-nocookie.com/embed/{_VIDEO}", _VIDEO, ""),
+            (f"https://www.youtubekids.com/watch?v={_VIDEO}", _VIDEO, ""),
+            # Spotify.
+            (f"https://open.spotify.com/track/{_TRACK}?si=abc&context=x", _TRACK, ""),
+            (f"https://open.spotify.com/intl-de/track/{_TRACK}", _TRACK, ""),
+            (f"https://open.spotify.com/embed/track/{_TRACK}", _TRACK, ""),
+            (f"spotify:track:{_TRACK}", _TRACK, ""),
+            (f"https://open.spotify.com/playlist/{_PLAYLIST}?si=abc", "", _PLAYLIST),
+            (
+                f"https://open.spotify.com/user/someone/playlist/{_PLAYLIST}",
+                "",
+                _PLAYLIST,
+            ),
+            (f"spotify:user:someone:playlist:{_PLAYLIST}", "", _PLAYLIST),
+            # SoundCloud: a set queues its first track, so it is an item.
+            (
+                "https://soundcloud.com/Artist/Track-Name?si=x&utm_source=clipboard",
+                "artist/track-name",
+                "",
+            ),
+            (
+                "https://soundcloud.com/artist/track-name/s-AbC123xyz",
+                "artist/track-name",
+                "",
+            ),
+            (
+                "https://soundcloud.com/artist/sets/The-Album",
+                "artist/sets/the-album",
+                "",
+            ),
+            (
+                "https://soundcloud.com/artist/sets/the-album/s-AbC123xyz",
+                "artist/sets/the-album",
+                "",
+            ),
+            ("https://soundcloud.com/artist", "", ""),
+            ("https://soundcloud.com/artist/tracks", "", ""),
+            ("https://soundcloud.com/artist/sets", "", ""),
+            # Any other site: one spelling of the page.
+            (
+                "https://vimeo.com/76979871?h=a1b2c3&utm_source=x#t=30s",
+                "vimeo.com/76979871?h=a1b2c3",
+                "",
+            ),
+            (
+                "https://www.tiktok.com/@u/video/7106594312292453675?is_from_webapp=1&sender_device=pc",
+                "tiktok.com/@u/video/7106594312292453675",
+                "",
+            ),
+            (
+                "https://m.soundcloud.com/artist/track",
+                "m.soundcloud.com/artist/track",
+                "",
+            ),
+            (
+                "https://artist.bandcamp.com/track/song?from=search",
+                "artist.bandcamp.com/track/song?from=search",
+                "",
+            ),
+            # A search names nothing.
+            ("never gonna give you up", "", ""),
+            (_VIDEO, "", ""),
+        ],
+    )
+    def test_identity(self, link: str, source_id: str, collection_id: str) -> None:
+        source = parse_input(link)
+        assert (source.source_id, source.collection_id) == (source_id, collection_id)
+
+    def test_a_video_id_is_exactly_11_characters(self) -> None:
+        """yt-dlp plays the first 11 characters of a longer `v`, but that is not
+        what the link names, so the link names no video."""
+        source = parse_input(f"https://www.youtube.com/watch?v={_VIDEO}X")
+        assert source.source_id == ""
+
+    def test_the_first_v_and_the_first_list_win(self) -> None:
+        """They are the ones yt-dlp plays and expands, so they are the song and
+        the list this link queued."""
+        other_video, other_list = "aBcDeFgHiJk", "PLotherlist"
+        source = parse_input(
+            f"https://www.youtube.com/watch?v={_VIDEO}&v={other_video}"
+            f"&list={_LIST}&list={other_list}"
+        )
+        assert isinstance(source, YTSource)
+        assert (source.source_id, source.collection_id) == (_VIDEO, _LIST)
+        assert source.playlist_url == source.url
+
+    def test_a_list_that_is_not_a_list_id_queues_the_video(self) -> None:
+        """Routing follows the collection id: with none, the link is a video link."""
+        source = parse_input(f"https://www.youtube.com/watch?v={_VIDEO}&list=not!alist")
+        assert isinstance(source, YTSource)
+        assert (source.type, source.source_id, source.collection_id) == (
+            SourceType.TRACK,
+            _VIDEO,
+            "",
+        )
+
+    def test_youtube_and_spotify_ids_keep_their_case(self) -> None:
+        """Both are case-sensitive: the lowercased id is a different video or an
+        error."""
+        assert parse_input(f"https://youtu.be/{_VIDEO}").source_id == _VIDEO
+        assert (
+            parse_input(f"https://open.spotify.com/track/{_TRACK}").source_id == _TRACK
+        )
+
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "https://example.com/a/b?x=1&y=2",
+            "http://example.com/a/b?x=1&y=2",
+            "https://www.EXAMPLE.com/a/b/?y=2&x=1",
+            "example.com/a/b?x=1&y=2&utm_source=share&fbclid=abc#top",
+        ],
+    )
+    def test_every_spelling_of_a_page_shares_its_id(self, spelling: str) -> None:
+        assert parse_input(spelling).source_id == "example.com/a/b?x=1&y=2"
+
+    def test_a_page_path_keeps_its_case(self) -> None:
+        assert parse_input("https://example.com/A/b").source_id == "example.com/A/b"
+
+    def test_a_hand_built_soundcloud_source_reads_its_link(self) -> None:
+        """The ids are properties over what the source stores, so a source built
+        outside the parser, scheme-less or not, still names its track."""
+        assert SoundcloudSource("soundcloud.com/a/b").source_id == "a/b"
+        assert SoundcloudSource("https://soundcloud.com/a/b").collection_id == ""
+
+
+# Links whose video id yt-dlp should read exactly as the parser does. The
+# divergences are left out by design: YoutubeIE.get_temp_id answers None for a
+# scheme-less, wrapped or uppercase-host link and for attribution_link, and takes
+# the first 11 characters of a 12-character `v`, which the parser reads as no id.
+_CANONICAL_VIDEO_LINKS = [
+    f"https://www.youtube.com/watch?v={_VIDEO}",
+    f"https://www.youtube.com/watch?v={_VIDEO}&list={_LIST}&index=2",
+    f"https://youtu.be/{_VIDEO}",
+    f"https://www.youtube.com/shorts/{_VIDEO}",
+    f"https://www.youtube.com/live/{_VIDEO}",
+    f"https://www.youtube.com/embed/{_VIDEO}",
+    f"https://www.youtube.com/v/{_VIDEO}",
+    f"https://www.youtube-nocookie.com/embed/{_VIDEO}",
+    f"https://m.youtube.com/watch?v={_VIDEO}",
+    f"https://music.youtube.com/watch?v={_VIDEO}",
+]
+
+
+@pytest.mark.parametrize("link", _CANONICAL_VIDEO_LINKS)
+def test_yt_dlp_reads_the_same_video_id(link: str) -> None:
+    """Informational: a disagreement is reported as an xfail, never a failure. A
+    yt-dlp bump is usually urgent, and reading an id differently need not change
+    what plays."""
+    from yt_dlp.extractor.youtube import YoutubeIE
+
+    ours = parse_input(link).source_id
+    theirs = YoutubeIE.get_temp_id(link)
+    if ours != theirs:
+        pytest.xfail(f"yt-dlp reads {link} as {theirs!r}, the parser as {ours!r}")

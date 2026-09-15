@@ -37,9 +37,8 @@ from src.queue_progress import (
 from src.sources import (
     SoundcloudSource,
     SpotifySource,
-    SpotifyType,
+    SourceType,
     YTSource,
-    YTType,
     parse_url,
 )
 from src.util import BAR_WIDTH, progress_line
@@ -343,10 +342,10 @@ class TestEnqueueProgressState:
 class TestIsCollection:
     def test_only_collections_get_a_card(self) -> None:
         assert is_collection(_yt_playlist())
-        assert is_collection(SpotifySource(SpotifyType.PLAYLIST, "pid"))
-        assert is_collection(SpotifySource(SpotifyType.ALBUM, "aid"))
-        assert not is_collection(SpotifySource(SpotifyType.TRACK, "tid"))
-        assert not is_collection(YTSource("https://yt.com/v=1", type=YTType.TRACK))
+        assert is_collection(SpotifySource(SourceType.PLAYLIST, "pid"))
+        assert is_collection(SpotifySource(SourceType.ALBUM, "aid"))
+        assert not is_collection(SpotifySource(SourceType.TRACK, "tid"))
+        assert not is_collection(YTSource("https://yt.com/v=1", type=SourceType.TRACK))
         assert not is_collection(SoundcloudSource("https://soundcloud.com/a/b"))
 
 
@@ -377,7 +376,7 @@ class TestTheDelayThreshold:
 
     async def test_an_albums_card_calls_it_an_album(self, card_ctx: MagicMock) -> None:
         _fast()
-        album = SpotifySource(SpotifyType.ALBUM, "aid")
+        album = SpotifySource(SourceType.ALBUM, "aid")
 
         async with enqueue_progress(card_ctx, album, delay=_FAST_DELAY):
             await asyncio.sleep(0.08)
@@ -708,8 +707,8 @@ class TestTheCardsOwnBounds:
         renders [text](url) as a masked link."""
         source = YTSource(
             url=f"https://www.youtube.com/playlist?list={list_id}",
-            type=YTType.PLAYLIST,
-            list_id=list_id,
+            type=SourceType.PLAYLIST,
+            collection_id=list_id,
         )
         assert queue_progress._playlist_label(source) == ""
 

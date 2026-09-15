@@ -1,8 +1,8 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Final, Literal, Optional, Union
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, urlencode, urlsplit
 
 from src.util import get_logger, safe_label
 
@@ -123,10 +123,16 @@ def normalize_query_host(host: str) -> str:
     return cleaned if _QUERY_HOST_RE.fullmatch(cleaned) else ""
 
 
-class SpotifyType(Enum):
+class SourceType(Enum):
+    """What a parsed link queues: one song, or a list `-play` expands."""
+
     TRACK = "track"
     PLAYLIST = "playlist"
     ALBUM = "album"
+
+
+# The types one link expands into many queue items, so they answer collection_id.
+_SPOTIFY_COLLECTIONS: Final = (SourceType.PLAYLIST, SourceType.ALBUM)
 
 
 class UnsupportedSpotifyLinkError(Exception):
@@ -149,14 +155,12 @@ def is_mix(list_id: str) -> bool:
     return list_id.startswith("RD") and not list_id.startswith("RDCLAK5uy_")
 
 
-class YTType(Enum):
-    TRACK = "track"
-    PLAYLIST = "playlist"
-
-
+# Each of the three sources carries two ids, "" when the link names none:
+# `source_id`, the one item it points at, and `collection_id`, the list `-play`
+# expands it into. Formats: docs/ARCHITECTURE.md#source-identity.
 @dataclass(frozen=True)
 class SpotifySource:
-    type: SpotifyType
+    type: SourceType
     id: str
     process: bool = True
     stype: URLSource = URLSource.SPOTIFY
@@ -167,26 +171,34 @@ class SpotifySource:
         parameters the pasted one may carry."""
         return f"https://open.spotify.com/{self.type.value}/{self.id}"
 
+    @property
+    def source_id(self) -> str:
+        return self.id if self.type is SourceType.TRACK else ""
+
+    @property
+    def collection_id(self) -> str:
+        """An album is a collection too: one link, many queue items."""
+        return self.id if self.type in _SPOTIFY_COLLECTIONS else ""
+
 
 # slots: one instance per parsed input, and a playlist parse is on the -play path.
 # Keep the class free of __dict__ readers (asdict/vars) and off any pickle path.
 @dataclass(frozen=True, slots=True)
 class YTSource:
-    """A YouTube track or playlist: a pasted `url` or a `ytsearch:` term, with
-    an optional `ts` start offset. `list_id`, `index` (1-based start position)
-    and `video_id` (the `v=` of a playlist link, or a youtu.be link's path, so
-    the enqueue path can tell whether `ts` belongs to the track it queues first)
-    are set on the playlist branch only."""
+    """A YouTube track or playlist, a link handed to yt-dlp, or a `ytsearch:`
+    term, with an optional `ts` start offset. `index` (1-based start position) is
+    set on the playlist branch only. `source_id` also tells the enqueue path
+    whether `ts` belongs to the playlist track it queues first."""
 
     url: Optional[str] = None
     ytsearch: Optional[str] = None
     ts: Optional[int] = None
     process: Optional[bool] = None
     stype: URLSource = URLSource.YOUTUBE
-    type: YTType = YTType.TRACK
-    list_id: Optional[str] = None
+    type: SourceType = SourceType.TRACK
+    collection_id: str = ""
     index: Optional[int] = None
-    video_id: Optional[str] = None
+    source_id: str = ""
     # The raw `t`/`ts` value that failed to parse, set only when no usable
     # timestamp was found. Read once at the command layer, never persisted.
     bad_timestamp: Optional[str] = None
@@ -197,9 +209,9 @@ class YTSource:
     @property
     def playlist_url(self) -> str:
         """Canonical playlist URL for a type=PLAYLIST source: the pasted URL,
-        else rebuilt from list_id. One spelling for the enqueue/interject/resolve
-        paths."""
-        return self.url or f"https://www.youtube.com/playlist?list={self.list_id}"
+        else rebuilt from collection_id. One spelling for the
+        enqueue/interject/resolve paths."""
+        return self.url or f"https://www.youtube.com/playlist?list={self.collection_id}"
 
 
 @dataclass(frozen=True)
@@ -211,6 +223,19 @@ class SoundcloudSource:
     ts: Optional[int] = None
     process: bool = False
     stype: URLSource = URLSource.SOUNDCLOUD
+    # `user/slug`, or `user/sets/slug` for a set, which queues only its first
+    # track. Stored rather than derived: a split and up to three regexes, and
+    # `-remove` reads it several times per in-flight request.
+    source_id: str = field(default="", init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "source_id", _soundcloud_id(_split_link(self.url).path)
+        )
+
+    @property
+    def collection_id(self) -> str:
+        return ""
 
 
 def query_source_of(
@@ -235,7 +260,7 @@ def collection_noun(
 ) -> CollectionNoun:
     """What the replies call a collection: a Spotify album is the one that is not
     a playlist."""
-    is_album = isinstance(source, SpotifySource) and source.type is SpotifyType.ALBUM
+    is_album = isinstance(source, SpotifySource) and source.type is SourceType.ALBUM
     return "album" if is_album else "playlist"
 
 
@@ -253,6 +278,13 @@ def _last(args: dict[str, list[str]], key: str) -> Optional[str]:
     """Last value of a repeated query key."""
     values = args.get(key)
     return values[-1] if values else None
+
+
+def _first(args: dict[str, list[str]], key: str) -> str:
+    """First value of a repeated query key, or "": the one yt-dlp reads for
+    `v` and `list`, so the id is the one that plays."""
+    values = args.get(key)
+    return values[0] if values else ""
 
 
 # A token longer than this is searched for, never read as a link.
@@ -340,8 +372,7 @@ def _parse_link(
     # handed on has its scheme and host lowercased; the path keeps its case.
     link = link[: match.end()].lower() + link[match.end() :]
     host = match.group(1).lower()
-    # urlsplit reads a scheme-less link's host as its path without the `//`.
-    parts = urlsplit(link if "://" in link[: match.end()] else f"//{link}")
+    parts = _split_link(link)
     args = parse_qs(parts.query)
 
     if host in ("youtube.com", "youtu.be"):
@@ -369,13 +400,114 @@ def _parse_link(
         return SoundcloudSource(link, process=True)
     # A host that is not special-cased goes to yt-dlp, which rejects an
     # unsupported site itself (YTDL.yt_source). Routed like a bare YouTube watch
-    # URL; the host is what the archive records.
+    # URL, queueing one song; the host is what the archive records.
     return YTSource(
         url=link,
         process=True,
         stype=URLSource.OTHER,
+        source_id=(
+            _youtube_video_id(host, parts.path, args)
+            if _is_youtube_host(host)
+            else _page_id(host, parts)
+        ),
         query_source=normalize_query_host(host),
     )
+
+
+def _split_link(link: str) -> SplitResult:
+    """urlsplit of a parsed link, which may have no scheme: without the `//`,
+    urlsplit reads the host as part of the path."""
+    return urlsplit(link if link.startswith(("http://", "https://")) else f"//{link}")
+
+
+# `watch?v=`'s value and the path ids: 11 URL-safe base64 characters, and
+# case-sensitive. A longer `v` is not an id, although yt-dlp plays its prefix.
+_YOUTUBE_VIDEO_ID: Final = re.compile(r"[A-Za-z0-9_-]{11}")
+_YOUTUBE_LIST_ID: Final = re.compile(r"[A-Za-z0-9_-]{2,64}")
+_YOUTUBE_ID_PATHS: Final = frozenset({"shorts", "live", "embed", "v", "e"})
+# Both are exactly 11 id characters, and neither is a video: yt-dlp routes them to
+# its playlist and live-embed extractors.
+_YOUTUBE_EMBED_WORDS: Final = frozenset({"videoseries", "live_stream"})
+_YOUTUBE_DOMAINS: Final = (
+    "youtube.com",
+    "youtube-nocookie.com",
+    "youtubekids.com",
+    "youtu.be",
+)
+
+
+def _is_youtube_host(host: str) -> bool:
+    """A YouTube domain or one subdomain of it (`m.`, `music.`, `gaming.`)."""
+    return host in _YOUTUBE_DOMAINS or host.partition(".")[2] in _YOUTUBE_DOMAINS
+
+
+def _youtube_video_id(host: str, path: str, args: dict[str, list[str]]) -> str:
+    segments = path.strip("/").split("/")
+    if host == "youtu.be":
+        candidate = segments[0].split("&", 1)[0]
+    elif len(segments) >= 2 and segments[0] in _YOUTUBE_ID_PATHS:
+        candidate = "" if segments[1] in _YOUTUBE_EMBED_WORDS else segments[1]
+    elif segments[0] in ("", "watch"):
+        candidate = _first(args, "v")
+    else:
+        return ""
+    return candidate if _YOUTUBE_VIDEO_ID.fullmatch(candidate) else ""
+
+
+# Query keys that only record who shared a link or where it was clicked. Nothing
+# else is dropped: on other sites a key can be access, like Vimeo's `h=`.
+_TRACKING_KEYS: Final = frozenset(
+    {"si", "fbclid", "gclid", "igsh", "ref", "is_from_webapp", "sender_device"}
+)
+
+
+def _page_id(host: str, parts: SplitResult) -> str:
+    """A link to another site as one spelling: host without `www.`, path without
+    a trailing `/`, the query less tracking keys and sorted, no scheme and no
+    fragment. The path keeps its case."""
+    kept = sorted(
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key not in _TRACKING_KEYS and not key.startswith("utm_")
+    )
+    page = host.removeprefix("www.") + parts.path.rstrip("/")
+    return f"{page}?{urlencode(kept)}" if kept else page
+
+
+_SOUNDCLOUD_NAME: Final = re.compile(r"[\w-]+")
+_SOUNDCLOUD_SET_NAME: Final = re.compile(r"[\w:-]+")
+_SOUNDCLOUD_TOKEN: Final = re.compile(r"s-[A-Za-z0-9]+")
+# A user's own pages, which share the `/<user>/<slug>` shape with a track.
+_SOUNDCLOUD_USER_PAGES: Final = frozenset(
+    {"tracks", "albums", "sets", "reposts", "likes", "spotlight", "comments"}
+)
+
+
+def _soundcloud_id(path: str) -> str:
+    """`user/slug` or `user/sets/slug` from a soundcloud.com path, lowercased
+    because SoundCloud resolves paths case-insensitively, and without a private
+    link's `s-` token, which grants access and names nothing."""
+    segments = path.strip("/").split("/")
+    if len(segments) in (3, 4) and segments[1] == "sets":
+        user, _, name, *token = segments
+        kind, valid_name = "sets/", _SOUNDCLOUD_SET_NAME.fullmatch(name)
+    elif len(segments) in (2, 3):
+        user, name, *token = segments
+        kind = ""
+        valid_name = (
+            _SOUNDCLOUD_NAME.fullmatch(name)
+            and name not in _SOUNDCLOUD_USER_PAGES
+            and not (user == "stations" and name.startswith("track"))
+        )
+    else:
+        return ""
+    if (
+        not valid_name
+        or not _SOUNDCLOUD_NAME.fullmatch(user)
+        or (token and not _SOUNDCLOUD_TOKEN.fullmatch(token[0]))
+    ):
+        return ""
+    return f"{user}/{kind}{name}".lower()
 
 
 def _youtube_source(
@@ -396,29 +528,36 @@ def _youtube_source(
     # Reported only when nothing usable was found: a bad `t` beside a good
     # `ts` does start where the user asked.
     bad_timestamp = unparsed[-1] if ts is None and unparsed else None
-    list_id = _last(args, "list")
-    if list_id is None:
+    source_id = _youtube_video_id(host, path, args)
+    collection_id = _youtube_list_id(args)
+    if not collection_id:
         return YTSource(
             link,
             ts=ts,
             process=False,
+            source_id=source_id,
             bad_timestamp=bad_timestamp,
             query_source=QUERY_SOURCE_YOUTUBE,
         )
     raw_index = _last(args, "index")
-    # youtu.be carries its video in the path, where `v=` never appears.
-    video_id = path[1:].split("/", 1)[0] if host == "youtu.be" else _last(args, "v")
     return YTSource(
         link,
         ts=ts,
         process=False,
-        type=YTType.PLAYLIST,
-        list_id=list_id,
+        type=SourceType.PLAYLIST,
+        collection_id=collection_id,
         index=_playlist_index(raw_index) if raw_index is not None else None,
-        video_id=video_id or None,
+        source_id=source_id,
         bad_timestamp=bad_timestamp,
         query_source=QUERY_SOURCE_YOUTUBE,
     )
+
+
+def _youtube_list_id(args: dict[str, list[str]]) -> str:
+    """The first `list=`, which is the one yt-dlp expands, or "" when it is not
+    a list id. A link without one queues the video alone."""
+    list_id = _first(args, "list")
+    return list_id if _YOUTUBE_LIST_ID.fullmatch(list_id) else ""
 
 
 def _spotify_path(path: str) -> tuple[str, str]:
@@ -441,9 +580,9 @@ def _spotify_source(kind: str, spotify_id: str) -> SpotifySource:
     bot cannot use. The supported list is built from the enum, so adding a type
     cannot leave a stale message behind."""
     try:
-        spotify_type = SpotifyType(kind)
+        spotify_type = SourceType(kind)
     except ValueError:
-        values = [t.value for t in SpotifyType]
+        values = [t.value for t in SourceType]
         supported = ", ".join(values[:-1]) + f" or {values[-1]}"
         # The segment is the user's own text on its way into an embed.
         shown = safe_label(kind, _SPOTIFY_KIND_ECHO_MAX)
