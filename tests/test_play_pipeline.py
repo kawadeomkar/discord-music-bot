@@ -52,6 +52,7 @@ from src.sources import (
 from src.spotify import SpotifyPlaylist, SpotifyTrack
 from src.youtube import YTDL, QueueObject, YoutubePlaylist
 from tests.helpers import (
+    remove_by,
     admit,
     command_callback,
     connected_vc,
@@ -1221,7 +1222,9 @@ class TestEnqueuePlaylist:
             if queue._mutex._waiters:
                 break
         assert queue._mutex._waiters, "the insert never reached the queue mutex"
-        removing = asyncio.create_task(queue.remove(remove_matcher(link)))
+        # ORIGIN, as the command would have scored it: the queue is still empty
+        # here, and the tier comes from the -play request this link is resolving.
+        removing = asyncio.create_task(remove_by(queue, link, RemoveMode.ORIGIN))
         await asyncio.sleep(0)
         queue._mutex.release()
         await placing
@@ -1271,7 +1274,9 @@ class TestEnqueueSingle:
             await asyncio.sleep(0)
             if queue._mutex._waiters:
                 break
-        removing = asyncio.create_task(queue.remove(remove_matcher(link)))
+        # ORIGIN, as the command would have scored it: the queue is still empty
+        # here, and the tier comes from the -play request this link is resolving.
+        removing = asyncio.create_task(remove_by(queue, link, RemoveMode.ORIGIN))
         await asyncio.sleep(0)
         queue._mutex.release()
         await placing
@@ -2968,7 +2973,7 @@ class TestCollectionNote:
         track = QueueObject(
             "https://www.youtube.com/watch?v=x", "X", mock_ctx.author, user_input=url
         )
-        assert remove_matcher(self._copied(note))(track) is RemoveMode.ORIGIN
+        assert remove_matcher(self._copied(note)).tier_of(track) is RemoveMode.ORIGIN
 
     @pytest.mark.parametrize(
         "url",

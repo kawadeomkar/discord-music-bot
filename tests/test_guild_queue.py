@@ -28,8 +28,10 @@ from src.guild_queue import (
 )
 from src.guild_state import SearchQueueEntry, SongQueueEntry, parse_queue_entry
 from src.redis_client import GUILD_TTL, GuildRedisStore
+from src.sources import parse_input, played_id_of
 from src.youtube import QueueObject
 from tests.helpers import (
+    remove_by,
     queue_object,
     seed_queue,
     stub_requester,
@@ -321,7 +323,7 @@ class TestRemoveByOriginSurvivesARestart:
         assert snapshot is not None
         assert await restored.restore_entries(snapshot.queue) == 4
 
-        outcome = await restored.remove(remove_matcher(album))
+        outcome = await remove_by(restored, album)
 
         assert outcome.positions == [1, 2, 3]
         assert outcome.mode is RemoveMode.ORIGIN
@@ -329,6 +331,44 @@ class TestRemoveByOriginSurvivesARestart:
         assert [queue_object(i).webpage_url for i in survivors] == [
             "https://yt.com/v=99"
         ]
+
+    async def test_a_track_link_takes_one_track_of_a_restored_collection(
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        mock_guild: MagicMock,
+        mock_author: MagicMock,
+    ) -> None:
+        """The whole point of stamping: after a restart, a re-spelled Spotify
+        track link still names one track of a queued playlist — the ids have to
+        survive the wire, and the collection's other tracks must not go with it."""
+        mock_guild.get_member.return_value = mock_author
+        playlist = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+        track = "4uLU6hMCjMI75M1A2tKUQC"
+        await gq.put(
+            [
+                unresolved(
+                    f"Track {n}",
+                    mock_author,
+                    user_input=playlist,
+                    source_id=tid,
+                    collection_id="37i9dQZF1DXcBWIGoYBM5M",
+                )
+                for n, tid in enumerate((track, "1MyxbTuLbPqIqHzYhGWHNz"), start=1)
+            ],
+            batch=True,
+        )
+
+        restored = GuildQueue(mock_guild, store)
+        snapshot = await store.get_playback_snapshot()
+        assert snapshot is not None
+        assert await restored.restore_entries(snapshot.queue) == 2
+
+        outcome = await remove_by(restored, f"spotify:track:{track}")
+
+        assert outcome.mode is RemoveMode.ITEM
+        assert outcome.positions == [1]
+        assert [i.search for i in restored.display_items()] == ["ytsearch:Track 2"]
 
 
 class TestSmallSurfacesThatNothingElseCovers:
@@ -420,7 +460,7 @@ class TestSmallSurfacesThatNothingElseCovers:
 
             setattr(store, name, spy)
 
-        outcome = await gq.remove(remove_matcher(album))
+        outcome = await remove_by(gq, album)
 
         assert len(outcome.positions) == 8  # 8 dropped, 1 survivor
         assert calls == ["rebuild_queue"]
@@ -549,7 +589,7 @@ async def test_a_rebuilding_removal_serializes_only_the_survivors(
         return real(item)
 
     with patch.object(gq_module, "_to_entry", counting):
-        outcome = await gq.remove(remove_matcher(collection))
+        outcome = await remove_by(gq, collection)
 
     assert len(outcome.removed) == len(drops)
     assert len(built) == len(keeps), (
@@ -588,7 +628,7 @@ class TestLremFallsBackWhenItCannotBeTrusted:
         await gq.put([tail, keep])
         tail.np_message_id = 1234  # mirrored entry now says 0
 
-        outcome = await gq.remove(remove_matcher(tail.webpage_url))
+        outcome = await remove_by(gq, tail.webpage_url)
 
         assert outcome.positions == [1]
         # The mirror agrees with memory — the LREM missed and the rebuild ran.
@@ -629,7 +669,7 @@ class TestLremFallsBackWhenItCannotBeTrusted:
 
             setattr(store, name, spy)
 
-        outcome = await gq.remove(remove_matcher(second.webpage_url))
+        outcome = await remove_by(gq, second.webpage_url)
 
         assert calls == ["rebuild_queue"], "the LREM would have eaten the claimed twin"
         assert outcome.positions == [7]  # the pending twin, not the claimed one
@@ -655,7 +695,7 @@ class TestLremFallsBackWhenItCannotBeTrusted:
 
             setattr(store, name, spy)
 
-        await gq.remove(remove_matcher("https://yt.com/v=2"))
+        await remove_by(gq, "https://yt.com/v=2")
 
         assert calls == ["remove_queue_entries"]
 
@@ -699,7 +739,7 @@ class TestLremFallsBackWhenItCannotBeTrusted:
 
             setattr(store, name, spy)
 
-        outcome = await gq.remove(remove_matcher(collection))
+        outcome = await remove_by(gq, collection)
 
         assert len(outcome.removed) == len(drops)
         assert calls == ["rebuild_queue"], (
@@ -727,7 +767,7 @@ class TestLremFallsBackWhenItCannotBeTrusted:
         store.remove_queue_entries = boom
         store.rebuild_queue = spy_rebuild
 
-        await gq.remove(remove_matcher("https://yt.com/v=2"))
+        await remove_by(gq, "https://yt.com/v=2")
 
         assert calls == ["remove_queue_entries", "rebuild_queue"]
 
@@ -759,7 +799,7 @@ class TestLremFallsBackWhenItCannotBeTrusted:
             return original(self)
 
         monkeypatch.setattr(SongQueueEntry, "to_redis", counting)
-        outcome = await gq.remove(remove_matcher(collection))
+        outcome = await remove_by(gq, collection)
 
         assert len(outcome.removed) == len(drops)
         # Only the survivors are written, and each exactly once — the rebuild's
@@ -913,7 +953,7 @@ class TestRemovePositionContract:
         await gq_no_redis.put(items)
         await gq_no_redis.get()  # items[0] is now in flight, still position 1
 
-        outcome = await gq_no_redis.remove(remove_matcher(items[2].webpage_url))
+        outcome = await remove_by(gq_no_redis, items[2].webpage_url)
 
         assert outcome.positions == [3]
         assert outcome.removed == [items[2]]
@@ -928,7 +968,7 @@ class TestRemovePositionContract:
         await gq_no_redis.get()
         shown = gq_no_redis.display_items()
 
-        outcome = await gq_no_redis.remove(remove_matcher(items[3].webpage_url))
+        outcome = await remove_by(gq_no_redis, items[3].webpage_url)
 
         (pos,) = outcome.positions
         assert shown[pos - 1] is items[3]
@@ -942,7 +982,7 @@ class TestRemovePositionContract:
         await gq_no_redis.put(items)
         await gq_no_redis.get()
 
-        outcome = await gq_no_redis.remove(remove_matcher(items[0].webpage_url))
+        outcome = await remove_by(gq_no_redis, items[0].webpage_url)
 
         assert outcome.positions == [2]  # not [1, 2]
         assert gq_no_redis.display_items() == [items[0]]
@@ -958,7 +998,7 @@ class TestRemovePositionContract:
         for name in ("rebuild_queue", "remove_queue_entries", "delete_queue"):
             setattr(store, name, lambda *a, _n=name, **k: calls.append(_n))
 
-        outcome = await gq.remove(remove_matcher("https://yt.com/v=nope"))
+        outcome = await remove_by(gq, "https://yt.com/v=nope")
 
         assert (outcome.positions, outcome.removed, outcome.mode) == ([], [], None)
         assert gq.display_items() == before
@@ -1064,7 +1104,7 @@ class TestBlockingWait:
         await gq_no_redis.put([item])
         assert gq_no_redis._wake.is_set()
 
-        outcome = await gq_no_redis.remove(remove_matcher(item.webpage_url))
+        outcome = await remove_by(gq_no_redis, item.webpage_url)
         assert outcome.positions == [1]
 
         assert not gq_no_redis._wake.is_set()
@@ -1575,8 +1615,8 @@ class TestShuffle:
 
 
 class TestRemoveMatcher:
-    """`remove_matcher` — the union policy, tested without a queue. RESOLVED is
-    tried first so every removal that worked before works identically."""
+    """`remove_matcher` — the fold and the empty guard, tested without a queue.
+    Which tier each needle reaches is TestRemoveTiers."""
 
     def _song(self, url: str, origin: str | None) -> QueueObject:
         return QueueObject(url, "Song", MagicMock(), user_input=origin)
@@ -1586,32 +1626,37 @@ class TestRemoveMatcher:
         "" — so an empty needle compares equal to it and `-remove` takes out every
         lazily-queued Spotify track in the guild."""
         match = remove_matcher("")
-        assert match(unresolved("a song")) is None
-        assert match(self._song("https://yt.com/v=1", "")) is None
-        assert match(self._song("", None)) is None
+        assert match.tier_of(unresolved("a song")) is None
+        assert match.tier_of(self._song("https://yt.com/v=1", "")) is None
+        assert match.tier_of(self._song("", None)) is None
 
     def test_resolved_url_still_matches(self) -> None:
         item = self._song("https://yt.com/v=1", "some search")
-        assert remove_matcher("https://yt.com/v=1")(item) is RemoveMode.RESOLVED
+        assert remove_matcher("https://yt.com/v=1").tier_of(item) is RemoveMode.ITEM
 
     def test_the_search_text_matches(self) -> None:
         item = self._song("https://yt.com/v=1", "never gonna give you up")
         match = remove_matcher("never gonna give you up")
-        assert match(item) is RemoveMode.ORIGIN
+        assert match.tier_of(item) is RemoveMode.ORIGIN
 
     def test_search_text_is_case_and_space_insensitive(self) -> None:
         """Retyping a search rather than pasting it is the normal way to use this,
         so folding is what makes it usable at all."""
         item = self._song("https://yt.com/v=1", "Never  Gonna Give You Up")
-        assert remove_matcher(" never gonna give you up ")(item) is RemoveMode.ORIGIN
+        assert (
+            remove_matcher(" never gonna give you up ").tier_of(item)
+            is RemoveMode.ORIGIN
+        )
 
     def test_links_keep_their_case(self) -> None:
         """A Spotify id is case-sensitive base62, so folding a link would let one
         album's id match another's. Text still folds; links must not."""
         item = self._song("https://yt.com/v=1", "https://open.spotify.com/album/AbC")
-        assert remove_matcher("https://open.spotify.com/album/abc")(item) is None
         assert (
-            remove_matcher("https://open.spotify.com/album/AbC")(item)
+            remove_matcher("https://open.spotify.com/album/abc").tier_of(item) is None
+        )
+        assert (
+            remove_matcher("https://open.spotify.com/album/AbC").tier_of(item)
             is RemoveMode.ORIGIN
         )
 
@@ -1619,15 +1664,20 @@ class TestRemoveMatcher:
         """`-play spotify:track:<id>` queues that track, so its origin is a link
         and the id in it is case-sensitive base62 like any other."""
         item = self._song("https://yt.com/v=1", "spotify:track:4uLU6hMCjMI75M1A2tKUQC")
-        assert remove_matcher("spotify:track:4ulu6hmcjmi75m1a2tkuqc")(item) is None
+        assert (
+            remove_matcher("spotify:track:4ulu6hmcjmi75m1a2tkuqc").tier_of(item) is None
+        )
 
     def test_a_wrapped_link_keeps_its_case(self) -> None:
         """-play takes a link inside Discord's markup and the wrapper is still on
         the origin, so the needle has to be unwrapped before the link test — or a
         video id folds and two that differ only in case become one."""
         item = self._song("https://yt.com/v=1", "||https://youtu.be/aBcDeFgHiJk||")
-        assert remove_matcher("||https://youtu.be/AbCdEfGhIjK||")(item) is None
-        assert remove_matcher("https://youtu.be/aBcDeFgHiJk")(item) is not None
+        assert remove_matcher("||https://youtu.be/AbCdEfGhIjK||").tier_of(item) is None
+        assert (
+            remove_matcher("https://youtu.be/aBcDeFgHiJk").tier_of(item)
+            is RemoveMode.ORIGIN
+        )
 
     def test_an_unresolved_item_matches_on_the_page_the_walk_named(self) -> None:
         """A Spotify walk names the track's own page before the search resolves,
@@ -1636,8 +1686,8 @@ class TestRemoveMatcher:
         item = unresolved("Track One", user_input="https://open.spotify.com/album/xyz")
         item.webpage_url = "https://open.spotify.com/track/abc"
         assert (
-            remove_matcher("https://open.spotify.com/track/abc")(item)
-            is RemoveMode.RESOLVED
+            remove_matcher("https://open.spotify.com/track/abc").tier_of(item)
+            is RemoveMode.ITEM
         )
 
     def test_unresolved_search_entry_matches_on_its_origin(self) -> None:
@@ -1645,17 +1695,17 @@ class TestRemoveMatcher:
         only thing it can be matched by, and the only place that link is."""
         album = "https://open.spotify.com/album/xyz"
         item = unresolved("Track One", user_input=album)
-        assert remove_matcher(album)(item) is RemoveMode.ORIGIN
+        assert remove_matcher(album).tier_of(item) is RemoveMode.ORIGIN
 
     def test_no_origin_recorded_never_matches_by_origin(self) -> None:
         """A pre-feature queue entry rehydrates with user_input=None, which must
         not collide with anything — least of all an empty argument."""
         item = self._song("https://yt.com/v=1", None)
-        assert remove_matcher("")(item) is None
+        assert remove_matcher("").tier_of(item) is None
 
     def test_unrelated_needle_matches_nothing(self) -> None:
         item = self._song("https://yt.com/v=1", "some search")
-        assert remove_matcher("something else")(item) is None
+        assert remove_matcher("something else").tier_of(item) is None
 
 
 class TestAngleBracketedLinks:
@@ -1670,11 +1720,462 @@ class TestAngleBracketedLinks:
         item = _qobj(1, mock_author)  # user_input is None: origin cannot match
         assert item.user_input is None
         match = remove_matcher(f"<{item.webpage_url}>")
-        assert match(item) is RemoveMode.RESOLVED
+        assert match.tier_of(item) is RemoveMode.ITEM
 
     def test_a_bare_link_still_matches(self, mock_author: MagicMock) -> None:
         item = _qobj(1, mock_author)
-        assert remove_matcher(item.webpage_url)(item) is RemoveMode.RESOLVED
+        assert remove_matcher(item.webpage_url).tier_of(item) is RemoveMode.ITEM
+
+
+_VIDEO = "dQw4w9WgXcQ"
+_LIST = "PLtest1234567"
+_TRACK = "4uLU6hMCjMI75M1A2tKUQC"
+
+
+def _asked(link: str, *, plays: str = "", requester: Any = None) -> QueueObject:
+    """A queued item as the enqueue path stamps it: the ids of the parse of what
+    was typed, and the URL the resolve returned (`plays`, else the link itself)."""
+    source = parse_input(link)
+    return QueueObject(
+        plays or link,
+        "Song",
+        requester if requester is not None else MagicMock(),
+        user_input=link,
+        source_id=source.source_id,
+        collection_id=source.collection_id,
+    )
+
+
+def _track_of(collection: str, video: str, *, requester: Any = None) -> QueueObject:
+    """One track of a collection `-play` expanded: the collection's id, its own
+    video id read off the canonical URL the walk returned, and the pasted link as
+    the origin every track carries."""
+    url = f"https://www.youtube.com/watch?v={video}"
+    return QueueObject(
+        url,
+        f"Track {video}",
+        requester if requester is not None else MagicMock(),
+        user_input=collection,
+        source_id=played_id_of(url),
+        collection_id=parse_input(collection).collection_id,
+    )
+
+
+class TestRemoveTiers:
+    """A link removes the NARROWEST thing it names. Every candidate is scored,
+    the best tier any of them reached is the removal's, and nothing below it
+    fires — see docs/ARCHITECTURE.md#remove-matching."""
+
+    _PLAYLIST = f"https://www.youtube.com/playlist?list={_LIST}"
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            f"https://youtu.be/{_VIDEO}?si=BBBB",
+            f"https://m.youtube.com/watch?v={_VIDEO}&t=30",
+            f"https://www.youtube.com/shorts/{_VIDEO}",
+            f"https://music.youtube.com/watch?v={_VIDEO}",
+            f"<https://www.youtube.com/watch?v={_VIDEO}&pp=xyz>",
+        ],
+        ids=["short", "mobile", "shorts", "music", "wrapped-tracking"],
+    )
+    def test_a_song_reaches_every_spelling_of_its_own_link(self, needle: str) -> None:
+        """One video id, many links that name it. Matching literally, as this
+        used to, means every re-spelling misses the song it names."""
+        item = _asked(f"https://youtu.be/{_VIDEO}?si=AAAA")
+        assert remove_matcher(needle).tier_of(item) is RemoveMode.ITEM
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            f"||https://youtu.be/{_VIDEO}||",
+            f"`https://youtu.be/{_VIDEO}`",
+            f"[the song](https://youtu.be/{_VIDEO})",
+        ],
+        ids=["spoiler", "code-span", "masked"],
+    )
+    def test_a_link_inside_discords_markup_still_names_its_song(
+        self, needle: str
+    ) -> None:
+        """A pasted link arrives wrapped when its embed is suppressed, spoilered
+        or masked. The needle is unwrapped before it is parsed, or the ids come
+        from a token that is not the link."""
+        item = _asked(f"https://www.youtube.com/watch?v={_VIDEO}")
+        assert remove_matcher(needle).tier_of(item) is RemoveMode.ITEM
+
+    @pytest.mark.parametrize(
+        "needle",
+        [
+            f"spotify:track:{_TRACK}",
+            f"https://open.spotify.com/intl-de/track/{_TRACK}",
+            f"https://open.spotify.com/track/{_TRACK}",
+        ],
+        ids=["uri", "localized", "plain"],
+    )
+    def test_a_spotify_track_reaches_the_song_it_resolved_to(self, needle: str) -> None:
+        """The queued item plays a YouTube URL; what was ASKED for is the Spotify
+        track, and only the stamped id can still say so."""
+        item = _asked(
+            f"https://open.spotify.com/track/{_TRACK}?si=a",
+            plays=f"https://www.youtube.com/watch?v={_VIDEO}",
+        )
+        assert remove_matcher(needle).tier_of(item) is RemoveMode.ITEM
+
+    def test_the_link_a_listing_shows_reaches_a_spotify_ask(self) -> None:
+        """What `-queue` renders is the resolved YouTube link, so it has to work
+        too: `played_id` reads it off the item rather than from a stamp."""
+        item = _asked(
+            f"https://open.spotify.com/track/{_TRACK}",
+            plays=f"https://www.youtube.com/watch?v={_VIDEO}",
+        )
+        needle = remove_matcher(f"https://www.youtube.com/watch?v={_VIDEO}")
+        assert needle.tier_of(item) is RemoveMode.ITEM
+
+    def test_a_soundcloud_permalink_reaches_a_short_link_ask(self) -> None:
+        """`on.soundcloud.com` is not the SoundCloud route, so the ask stamps the
+        short path — and the permalink the listing shows matches on what it
+        plays."""
+        item = _asked(
+            "https://on.soundcloud.com/abc123",
+            plays="https://soundcloud.com/artist/track",
+        )
+        needle = remove_matcher("https://soundcloud.com/artist/track")
+        assert needle.tier_of(item) is RemoveMode.ITEM
+
+    def test_a_site_whose_canonical_link_differs_matches_it_literally(self) -> None:
+        """A site with no id format of its own: neither stamp nor `played_id`
+        helps, and the link `-queue` shows is the one thing that still matches."""
+        item = _asked(
+            "https://vm.tiktok.com/ZMabc/",
+            plays="https://www.tiktok.com/@user/video/12345",
+        )
+        needle = remove_matcher("https://www.tiktok.com/@user/video/12345")
+        assert needle.tier_of(item) is RemoveMode.ITEM
+
+    async def test_a_song_link_from_a_playlist_takes_only_that_track(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """What YouTube's playlist panel copies. It used to match nothing; it must
+        never match the playlist either."""
+        tracks = [
+            _track_of(self._PLAYLIST, v) for v in ("aaaaaaaaaaa", _VIDEO, "ccccccccccc")
+        ]
+        await gq.put(tracks)
+
+        outcome = await remove_by(
+            gq, f"https://www.youtube.com/watch?v={_VIDEO}&list={_LIST}&index=2"
+        )
+
+        assert outcome.mode is RemoveMode.ITEM_IN_COLLECTION
+        assert outcome.removed == [tracks[1]]
+        assert outcome.collection_left == 2
+
+    async def test_a_playlist_link_takes_every_track_it_queued(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """Across pastes: two people's copies of one playlist share its id, and
+        the collection link names the collection, not a paste."""
+        mine = [_track_of(self._PLAYLIST, v) for v in ("aaaaaaaaaaa", "bbbbbbbbbbb")]
+        theirs = [_track_of(f"{self._PLAYLIST}&si=q", "ccccccccccc")]
+        await gq.put(mine + theirs)
+
+        outcome = await remove_by(gq, f"https://www.youtube.com/watch?list={_LIST}")
+
+        assert outcome.mode is RemoveMode.COLLECTION
+        assert len(outcome.removed) == 3
+
+    async def test_the_exact_link_takes_that_paste_alone(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """The undo the bot prints. ORIGIN outranks COLLECTION, so the link one
+        person pasted cannot take out another person's copy of the same
+        playlist."""
+        pasted = f"{self._PLAYLIST}&si=mine"
+        mine = [_track_of(pasted, v) for v in ("aaaaaaaaaaa", "bbbbbbbbbbb")]
+        theirs = [_track_of(self._PLAYLIST, "ccccccccccc")]
+        await gq.put(mine + theirs)
+
+        outcome = await remove_by(gq, pasted)
+
+        assert outcome.mode is RemoveMode.ORIGIN
+        assert outcome.removed == mine
+
+    async def test_a_song_link_never_falls_through_to_the_collection(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """The mutation this kills: letting ITEM_IN_COLLECTION fall through means
+        a link copied out of a playlist panel empties the playlist."""
+        tracks = [_track_of(self._PLAYLIST, v) for v in ("aaaaaaaaaaa", "bbbbbbbbbbb")]
+        await gq.put(tracks)
+
+        # A video that is not queued, named inside the playlist that is.
+        outcome = await remove_by(
+            gq, f"https://www.youtube.com/watch?v={_VIDEO}&list={_LIST}"
+        )
+
+        assert outcome.removed == []
+        assert gq.display_items() == tracks
+
+    async def test_an_other_route_link_names_a_song_and_no_collection(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """`music.youtube.com` queues one song however its query is spelled, so
+        its `list=` is not a collection anyone queued — the link reaches every
+        copy of the VIDEO, and none of the playlist's other tracks."""
+        mine = _asked(f"https://music.youtube.com/watch?v={_VIDEO}&list={_LIST}")
+        theirs = [_track_of(self._PLAYLIST, v) for v in (_VIDEO, "bbbbbbbbbbb")]
+        await gq.put([mine] + theirs)
+
+        outcome = await remove_by(
+            gq, f"https://music.youtube.com/watch?v={_VIDEO}&list={_LIST}&si=2"
+        )
+
+        assert outcome.mode is RemoveMode.ITEM
+        assert outcome.removed == [mine, theirs[0]]
+
+    async def test_a_claimed_song_holds_a_weaker_tier_back(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """The claimed head is scored and never removed. Without it in the score,
+        a song link removes a separately queued copy while the playlist track it
+        names is the one starting."""
+        head = _track_of(self._PLAYLIST, _VIDEO)
+        standalone = _asked(f"https://youtu.be/{_VIDEO}")
+        await gq.put([head, standalone])
+        assert await gq.get() is head  # claims it
+
+        needle = remove_matcher(
+            f"https://www.youtube.com/watch?v={_VIDEO}&list={_LIST}"
+        )
+        assert gq.best_tier(needle) is RemoveMode.ITEM_IN_COLLECTION
+
+        outcome = await gq.remove(needle, RemoveMode.ITEM_IN_COLLECTION)
+
+        assert outcome.removed == []
+        assert outcome.blocked == "claimed"
+        assert gq.display_items() == [head, standalone]
+
+    @pytest.mark.parametrize(
+        "needle_of",
+        [
+            lambda item: item.webpage_url,
+            lambda item: f"https://youtu.be/{_VIDEO}?si=q",
+        ],
+        ids=["the-link-a-listing-shows", "another-spelling-of-it"],
+    )
+    async def test_an_unstamped_entry_still_matches_what_it_plays(
+        self, gq: GuildQueue, mock_author: MagicMock, needle_of: Any
+    ) -> None:
+        """An entry queued before the ids existed carries neither, so ITEM's
+        `played_id` and literal legs are all it has. Dropping either leaves those
+        entries unremovable until the guild's queue turns over."""
+        item = QueueObject(
+            f"https://www.youtube.com/watch?v={_VIDEO}", "Song", mock_author
+        )
+        await gq.put([item])
+
+        outcome = await remove_by(gq, needle_of(item))
+
+        assert outcome.mode is RemoveMode.ITEM
+        assert outcome.removed == [item]
+
+    async def test_an_unstamped_collection_track_answers_its_pasted_link(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """No `collection_id` to match, so the paste itself is the only thing that
+        takes the whole collection out — which is what it did before the ids."""
+        tracks = [
+            QueueObject(
+                f"https://www.youtube.com/watch?v={v}",
+                "T",
+                mock_author,
+                user_input=self._PLAYLIST,
+            )
+            for v in ("aaaaaaaaaaa", "bbbbbbbbbbb")
+        ]
+        await gq.put(tracks)
+
+        assert (await remove_by(gq, f"{self._PLAYLIST}&si=x")).removed == []
+        outcome = await remove_by(gq, self._PLAYLIST)
+        assert (outcome.mode, outcome.removed) == (RemoveMode.ORIGIN, tracks)
+
+    def test_two_unstamped_items_do_not_share_an_empty_id(self) -> None:
+        """The mutation this kills: dropping the empty-id guard makes every
+        unstamped item match every other one, and one removal empties the
+        queue."""
+        bare = QueueObject("", "Song", MagicMock())
+        for needle in ("", f"https://youtu.be/{_VIDEO}", "some search"):
+            assert remove_matcher(needle).tier_of(bare) is None
+
+    def test_a_link_that_names_nothing_reaches_origin_and_the_literal_link(
+        self,
+    ) -> None:
+        """A channel page or a search-results link parses as a link and names no
+        item, so it has only what the user typed and the URL a listing shows."""
+        channel = "https://www.youtube.com/@artist"
+        item = _asked(channel, plays=f"https://www.youtube.com/watch?v={_VIDEO}")
+        assert remove_matcher(channel).tier_of(item) is RemoveMode.ORIGIN
+        assert remove_matcher(item.webpage_url).tier_of(item) is RemoveMode.ITEM
+        assert remove_matcher(f"{channel}/videos").tier_of(item) is None
+
+    def test_a_partial_search_matches_nothing(self) -> None:
+        """Today's rule, unchanged: text is the whole ask or it is nothing."""
+        item = _asked("never gonna give you up")
+        assert remove_matcher("never gonna").tier_of(item) is None
+        assert remove_matcher("NEVER  GONNA give you up").tier_of(item) is (
+            RemoveMode.ORIGIN
+        )
+
+    @pytest.mark.parametrize(
+        "needle, expected",
+        [
+            (
+                f"https://open.spotify.com/playlist/{_TRACK}?si=q",
+                RemoveMode.COLLECTION,
+            ),
+            (f"https://open.spotify.com/track/{_TRACK}", None),
+        ],
+        ids=["the-collection", "a-track-of-it-not-queued"],
+    )
+    async def test_a_lazy_spotify_track_answers_its_collection(
+        self,
+        gq: GuildQueue,
+        mock_author: MagicMock,
+        needle: str,
+        expected: RemoveMode | None,
+    ) -> None:
+        """A track still waiting to resolve has no URL at all. Its collection id
+        is what a re-spelled collection link can still reach it by — the exact
+        paste would have matched at ORIGIN without any of this."""
+        track = unresolved(
+            "Track One",
+            mock_author,
+            user_input=f"https://open.spotify.com/playlist/{_TRACK}",
+            collection_id=_TRACK,
+        )
+        await gq.put([track])
+
+        outcome = await remove_by(gq, needle)
+
+        assert outcome.mode is expected
+        assert outcome.removed == ([track] if expected is not None else [])
+
+    async def test_a_spotify_track_link_takes_one_track_out_of_its_album(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """The shape the walk actually builds: `_searches_for` stamps every track
+        with the id off its own row's link and the album's id beside it, so a track
+        link takes that one track and leaves the album. The ids are the only thing
+        that can reach these — a Spotify track link shares nothing with the YouTube
+        URL the track will resolve to, and the track has not resolved yet.
+
+        ITEM, not ITEM_IN_COLLECTION: that tier is for a needle naming an item AND
+        a list, which only a `watch?v=…&list=…` link does. A Spotify link names one
+        or the other, so `SpotifySource`'s two ids are mutually exclusive."""
+        album = "https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl"
+        tracks = []
+        for n in range(1, 4):
+            track = unresolved(
+                f"Track {n}",
+                mock_author,
+                user_input=album,
+                source_id=f"sp{n}",
+                collection_id="6WgSCcRfaXuBVfM2TpV0Kl",
+            )
+            # The walk's own row link, which is what the listing points at and
+            # what `-remove` accepts until the search resolves.
+            track.webpage_url = f"https://open.spotify.com/track/sp{n}"
+            tracks.append(track)
+        await gq.put(tracks)
+
+        outcome = await remove_by(gq, "https://open.spotify.com/track/sp2?si=abc")
+
+        assert outcome.mode is RemoveMode.ITEM
+        assert outcome.removed == [tracks[1]]
+        assert outcome.positions == [2]
+        assert gq.display_items() == [tracks[0], tracks[2]]
+
+    async def test_the_album_link_takes_every_track_it_queued(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """The other half of the same shape, spelled differently from the paste so
+        ORIGIN cannot answer it: the album's own id reaches every track stamped
+        with it."""
+        album_id = "6WgSCcRfaXuBVfM2TpV0Kl"
+        tracks = []
+        for n in range(1, 4):
+            track = unresolved(
+                f"Track {n}",
+                mock_author,
+                user_input=f"https://open.spotify.com/album/{album_id}",
+                source_id=f"sp{n}",
+                collection_id=album_id,
+            )
+            track.webpage_url = f"https://open.spotify.com/track/sp{n}"
+            tracks.append(track)
+        await gq.put(tracks)
+
+        outcome = await remove_by(
+            gq, f"https://open.spotify.com/intl-de/album/{album_id}?si=xyz"
+        )
+
+        assert outcome.mode is RemoveMode.COLLECTION
+        assert outcome.removed == tracks
+        assert gq.display_items() == []
+
+
+class TestTheTierAnInflightAskReaches:
+    """A `-play` still being looked up is scored off what was typed and the parse
+    of it, never off a queue item — it has none yet. The tiers it can reach are
+    narrower than a queued item's: see docs/ARCHITECTURE.md#remove-matching."""
+
+    _VIDEO_LINK = f"https://www.youtube.com/watch?v={_VIDEO}"
+    _PLAYLIST = f"https://www.youtube.com/playlist?list={_LIST}"
+
+    def _ask(self, query: str) -> tuple[str, Any]:
+        return query, parse_input(query)
+
+    def test_the_paste_itself_is_origin(self) -> None:
+        query, source = self._ask(self._VIDEO_LINK)
+        assert remove_matcher(self._VIDEO_LINK).tier_of_ask(query, source) is (
+            RemoveMode.ORIGIN
+        )
+
+    def test_another_spelling_of_the_same_video_reaches_it_at_item(self) -> None:
+        """The needle names one song and the request names that song: `-remove
+        youtu.be/<id>` cancels a `-play watch?v=<id>` mid-resolve, which is the
+        whole point of scoring the parse rather than the text."""
+        query, source = self._ask(self._VIDEO_LINK)
+        needle = remove_matcher(f"https://youtu.be/{_VIDEO}?si=AAAA")
+        assert needle.tier_of_ask(query, source) is RemoveMode.ITEM
+
+    def test_a_song_link_never_drops_a_collection_still_loading(self) -> None:
+        """The request names a list, so one song's link is not what it is: a
+        playlist mid-walk survives a track link aimed at one of its tracks."""
+        query, source = self._ask(
+            f"https://www.youtube.com/watch?v={_VIDEO}&list={_LIST}"
+        )
+        needle = remove_matcher(f"https://youtu.be/{_VIDEO}")
+        assert needle.tier_of_ask(query, source) is None
+
+    def test_the_collection_link_reaches_a_collection_still_loading(self) -> None:
+        query, source = self._ask(self._PLAYLIST)
+        needle = remove_matcher(f"https://www.youtube.com/playlist?list={_LIST}&si=x")
+        assert needle.tier_of_ask(query, source) is RemoveMode.COLLECTION
+
+    def test_a_request_before_its_parse_matches_on_what_was_typed_alone(self) -> None:
+        """Between dispatch and the parse `source` is None, so only the paste can
+        reach the request — no spelling of it can."""
+        needle = remove_matcher(f"https://youtu.be/{_VIDEO}")
+        assert needle.tier_of_ask(self._VIDEO_LINK, None) is None
+        assert (
+            remove_matcher(self._VIDEO_LINK).tier_of_ask(self._VIDEO_LINK, None)
+            is RemoveMode.ORIGIN
+        )
+
+    def test_an_empty_needle_reaches_nothing(self) -> None:
+        query, source = self._ask(self._VIDEO_LINK)
+        assert remove_matcher("").tier_of_ask(query, source) is None
 
 
 class TestRemove:
@@ -1690,7 +2191,7 @@ class TestRemove:
         duplicate = QueueObject("https://yt.com/v=2", "Song 2 again", mock_author)
         await gq.put([other, target, duplicate])
 
-        outcome = await gq.remove(remove_matcher("https://yt.com/v=2"))
+        outcome = await remove_by(gq, "https://yt.com/v=2")
 
         assert outcome.positions == [2, 3]
         assert outcome.removed == [target, duplicate]  # the items, not just where
@@ -1706,7 +2207,7 @@ class TestRemove:
     ) -> None:
         await gq.put([_qobj(1, mock_author)])
         before = await fake_redis.lrange(store.queue_key(), 0, -1)
-        outcome = await gq.remove(remove_matcher("https://yt.com/v=none"))
+        outcome = await remove_by(gq, "https://yt.com/v=none")
         assert (outcome.positions, outcome.removed) == ([], [])
         assert len(gq.display_items()) == 1
         assert await fake_redis.lrange(store.queue_key(), 0, -1) == before
@@ -1719,7 +2220,7 @@ class TestRemove:
         mock_author: MagicMock,
     ) -> None:
         await gq.put([_qobj(1, mock_author)])
-        outcome = await gq.remove(remove_matcher("https://yt.com/v=1"))
+        outcome = await remove_by(gq, "https://yt.com/v=1")
         assert outcome.positions == [1]
         assert await fake_redis.exists(store.queue_key()) == 0
 
@@ -1735,7 +2236,7 @@ class TestRemove:
         in `removed`, which is what earns its play_history row."""
         src = unresolved("Track One", mock_author, user_input="https://sp/p")
         await gq.put([src, _qobj(1, mock_author)])
-        outcome = await gq.remove(remove_matcher("https://sp/p"))
+        outcome = await remove_by(gq, "https://sp/p")
         assert outcome.positions == [1]
         assert outcome.removed == [src]
         assert len(gq.display_items()) == 1
@@ -1754,11 +2255,13 @@ class TestRemove:
         sibling = unresolved("Track Two", mock_author, user_input="https://sp/p")
         await gq.put([walked, sibling])
 
-        outcome = await gq.remove(remove_matcher("https://open.spotify.com/track/abc"))
+        outcome = await gq.remove(
+            remove_matcher("https://open.spotify.com/track/abc"), RemoveMode.ITEM
+        )
 
         assert outcome.positions == [1]
         assert outcome.removed == [walked]
-        assert outcome.mode is RemoveMode.RESOLVED
+        assert outcome.mode is RemoveMode.ITEM
         assert gq.display_items() == [sibling]
         await _assert_mirror_matches(gq, fake_redis, store)
 
@@ -2120,7 +2623,7 @@ class TestRestoreEntries:
         (restored,) = gq.display_items()
         assert isinstance(restored, QueueObject)
         assert restored.user_input == typed
-        assert remove_matcher(typed)(restored) is RemoveMode.ORIGIN
+        assert remove_matcher(typed).tier_of(restored) is RemoveMode.ORIGIN
 
     async def test_origin_rehydrates_on_the_search_branch(
         self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
@@ -2736,7 +3239,7 @@ class TestRequeueFrontSwap:
         gq.requeue_front(swapped)
         calls = _spy_mirror_calls(store)
 
-        outcome = await gq.remove(remove_matcher(swapped.webpage_url))
+        outcome = await remove_by(gq, swapped.webpage_url)
 
         assert outcome.removed == [swapped]
         assert calls == ["remove_queue_entries"], "the LREM missed and rebuilt"
@@ -2762,7 +3265,7 @@ class TestRequeueFrontSwap:
         gq.get_nowait()
         calls = _spy_mirror_calls(store)
 
-        outcome = await gq.remove(remove_matcher(second.webpage_url))
+        outcome = await remove_by(gq, second.webpage_url)
         async with gq.commit_dequeue(gq.generation) as committed:
             assert committed
             await gq.redis_pop_for(None)
@@ -2794,7 +3297,7 @@ class TestRequeueFrontSwap:
         assert _to_entry(head).to_redis() in stored
         assert _to_entry(swapped).to_redis() not in stored
         calls = _spy_mirror_calls(store)
-        await gq.remove(remove_matcher(swapped.webpage_url))
+        await remove_by(gq, swapped.webpage_url)
         assert calls == ["remove_queue_entries"]
 
     async def test_a_second_swap_keeps_the_first_listed_entry(
@@ -2824,7 +3327,7 @@ class TestRequeueFrontSwap:
             async with gq.commit_dequeue(gq.generation) as committed:
                 assert committed
         elif leaves_by == "remove":
-            await gq.remove(remove_matcher(swapped.webpage_url))
+            await remove_by(gq, swapped.webpage_url)
         else:
             await gq.clear()
 
@@ -3044,7 +3547,7 @@ class TestStaleMirror:
 
             setattr(store, name, spy)
 
-        await gq.remove(remove_matcher("https://yt.com/v=7"))
+        await remove_by(gq, "https://yt.com/v=7")
 
         assert calls == ["rebuild_queue"]
         assert not gq.mirror_dirty
@@ -3086,7 +3589,7 @@ class TestMirrorWriteChoice:
         await gq.put([_qobj(n, mock_author) for n in range(1, 8)])
         calls = _spy_mirror_calls(store)
 
-        await gq.remove(remove_matcher("https://yt.com/v=3"))
+        await remove_by(gq, "https://yt.com/v=3")
 
         assert calls == ["remove_queue_entries"]
 
@@ -3110,7 +3613,7 @@ class TestMirrorWriteChoice:
         )
         calls = _spy_mirror_calls(store)
 
-        outcome = await gq.remove(remove_matcher(album))
+        outcome = await remove_by(gq, album)
 
         assert len(outcome.positions) == _LREM_MAX_ENTRIES
         assert calls == ["remove_queue_entries"]
@@ -3133,7 +3636,7 @@ class TestMirrorWriteChoice:
         )
         calls = _spy_mirror_calls(store)
 
-        outcome = await gq.remove(remove_matcher(album))
+        outcome = await remove_by(gq, album)
 
         assert len(outcome.positions) == _LREM_MAX_ENTRIES + 1
         assert calls == ["rebuild_queue"]
@@ -3143,10 +3646,11 @@ class TestMirrorWriteChoice:
     ) -> None:
         """Not an LREM of each: an empty list must not be left behind for the next
         restore to find, and DELETE is one round trip rather than n."""
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
+        album = "https://open.spotify.com/album/abc123"
+        await gq.put([replace(_qobj(n, mock_author), user_input=album) for n in (1, 2)])
         calls = _spy_mirror_calls(store)
 
-        await gq.remove(lambda _item: RemoveMode.RESOLVED)
+        await remove_by(gq, album)
 
         assert calls == ["delete_queue"]
 
@@ -3165,7 +3669,7 @@ class TestMirrorWriteChoice:
         await fake_redis.delete(store.queue_key())
         calls = _spy_mirror_calls(store)
 
-        await gq.remove(remove_matcher("https://yt.com/v=3"))
+        await remove_by(gq, "https://yt.com/v=3")
 
         assert calls == ["remove_queue_entries", "rebuild_queue"]
         assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 6
@@ -3196,7 +3700,7 @@ class TestRemoveWithInFlightDequeue:
         await gq.put(items)
         in_flight = await gq.get()  # items[0]
 
-        outcome = await gq.remove(remove_matcher(items[2].webpage_url))
+        outcome = await remove_by(gq, items[2].webpage_url)
 
         # The queue embed numbers display items from 1 with the in-flight
         # head included, so items[2] shows as #3.
@@ -3232,7 +3736,7 @@ class TestRemoveWithInFlightDequeue:
         in_flight = await gq.get()
         assert in_flight is a1
 
-        outcome = await gq.remove(remove_matcher(a1.webpage_url))
+        outcome = await remove_by(gq, a1.webpage_url)
 
         assert outcome.positions == [2]  # only the pending duplicate
         # The head is committed to play, so it is not among the removed items
@@ -3423,7 +3927,7 @@ class TestAMirrorWriteCutShort:
         await _stall_one_put(gq, store, _qobj(8, mock_author))
         calls = _spy_mirror_calls(store)
 
-        await gq.remove(remove_matcher("https://yt.com/v=2"))
+        await remove_by(gq, "https://yt.com/v=2")
 
         assert calls == ["rebuild_queue"]
         await _assert_mirror_matches(gq, fake_redis, store)
@@ -3696,7 +4200,7 @@ class TestACutShortLremMarksTheMirrorStale:
         store.remove_queue_entries = _cancelled
 
         with pytest.raises(asyncio.CancelledError):
-            await gq.remove(remove_matcher("https://yt.com/v=1"))
+            await remove_by(gq, "https://yt.com/v=1")
 
         assert gq.mirror_dirty
 

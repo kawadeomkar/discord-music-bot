@@ -26,13 +26,14 @@ from src import config
 from src.guild_history import GuildHistory
 from src.guild_queue import (
     GuildQueue,
-    RemoveMatcher,
+    RemoveMode,
+    RemoveNeedle,
     RemoveOutcome,
     ShuffleOutcome,
+    best_tier,
     is_persisted,
     is_replay_of,
     item_label,
-    remove_matcher,
 )
 from src.guild_state import (
     DEFAULT_TIMEZONE,
@@ -1156,40 +1157,77 @@ class MusicPlayer:
             return too_few
         return "Shuffled!"
 
-    async def queue_remove(self, needle: str) -> RemoveOutcome:
-        """Remove every queued item matching `needle` — the resolved yt-dlp URL, or
-        what the user originally typed (see remove_matcher). The prefetch is
-        settled only when the head it claimed matches: remove() never touches a
-        claimed item, and an unrelated removal keeps the prefetched song."""
-        matcher = remove_matcher(needle)
-        settled = self._claimed_head_matches(matcher)
+    def removal_tier(self, needle: RemoveNeedle) -> Optional[RemoveMode]:
+        """The strongest tier this guild reaches: every queued item, claimed ones
+        included, the song playing, and the song a completed prefetch holds.
+        Synchronous by design — the command scores in-flight requests beside this
+        with no await between, so the tier it removes at is one state of the
+        world (docs/ARCHITECTURE.md#remove-matching)."""
+        playing = self.current_song
+        return best_tier(
+            (
+                self.queue.best_tier(needle),
+                needle.tier_of(playing.queued) if playing is not None else None,
+                self._prefetched_tier(needle),
+            )
+        )
+
+    async def queue_remove(
+        self, needle: RemoveNeedle, tier: RemoveMode
+    ) -> RemoveOutcome:
+        """Remove every queued item matching `needle` at `tier` — the tier the
+        caller scored over every candidate. The prefetch is settled only when the
+        head it claimed matches there: remove() never touches a claimed item, and
+        an unrelated removal keeps the prefetched song."""
+        settled = self._claimed_head_matches(needle, tier)
         if settled:
             # Neutralize, not cancel: a completed prefetch keeps its claim on the head.
             await self._neutralize_prefetch()
         try:
-            outcome = await self.queue.remove(matcher)
+            outcome = await self.queue.remove(needle, tier)
             await self._flush_played(outcome.removed)
             await self._dispose_orphaned_cards(outcome.removed)
         finally:
             if settled:
                 self._restart_prefetch()
-        return outcome
+        playing = self.current_song
+        blocked = outcome.blocked
+        if playing is not None and needle.tier_of(playing.queued) is tier:
+            # Named ahead of a claimed song: it is the one the reply can offer
+            # -skip for right now.
+            blocked = "playing"
+        return replace(outcome, blocked=blocked, prefetch_settled=settled)
 
-    def _claimed_head_matches(self, matcher: RemoveMatcher) -> bool:
-        """Whether a removal would take the song the prefetch holds: the claimed
+    def _prefetched_tier(self, needle: RemoveNeedle) -> Optional[RemoveMode]:
+        """The tier the song a COMPLETED prefetch holds reaches, scored on the
+        form its neutralize would requeue. A lazy search reaches the link it
+        resolved to only in that form.
+
+        Gated on the claim, like _claimed_head_matches: `-clear` retires a
+        completed prefetch's claim by resetting the cursor and leaves the task
+        holding its song, so without this the tier of a song that left the queue a
+        command ago would be reported as the removal's own."""
+        if self.queue.claimed_head() is None:
+            return None
+        song = self._prefetched_song()
+        return None if song is None else needle.tier_of(self._requeued_form(song))
+
+    def _claimed_head_matches(self, needle: RemoveNeedle, tier: RemoveMode) -> bool:
+        """Whether this removal takes the song the prefetch holds: the claimed
         item as queued, or, for a completed prefetch, the QueueObject its
-        neutralize requeues. A lazy search matches the link it resolved to only
-        in that second form."""
-        task = self._prefetch_task
+        neutralize requeues. Both are scored at the removal's own tier."""
         claimed = self.queue.claimed_head()
-        if task is None or claimed is None:
+        if self._prefetch_task is None or claimed is None:
             return False
-        if matcher(claimed) is not None:
-            return True
-        if not task.done() or task.cancelled() or task.exception() is not None:
-            return False
-        song = task.result()
-        return song is not None and matcher(self._requeued_form(song)) is not None
+        return needle.tier_of(claimed) is tier or self._prefetched_tier(needle) is tier
+
+    def _prefetched_song(self) -> Optional[YTDL]:
+        """The song a finished prefetch is holding, or None while it is still
+        resolving, was cancelled, or raised."""
+        task = self._prefetch_task
+        if task is None or not task.done() or task.cancelled():
+            return None
+        return None if task.exception() is not None else task.result()
 
     def _restart_prefetch(self) -> None:
         """Refill the prefetch slot a bulk mutation emptied, while a song plays.

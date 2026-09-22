@@ -3220,10 +3220,9 @@ class TestPlacementRevalidation:
         way the queue matches it."""
         gate = asyncio.Event()
         mp = self._resolving(music_bot, mock_ctx, gate)
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
-            return_value=RemoveOutcome(
-                removed=[], positions=[], mode=RemoveMode.RESOLVED
-            )
+            return_value=RemoveOutcome(removed=[], positions=[], mode=RemoveMode.ITEM)
         )
 
         with no_typing("src.commands.play.background_typing"):
@@ -3243,7 +3242,7 @@ class TestPlacementRevalidation:
             for c in mock_ctx.send.await_args_list
             if c.kwargs.get("embed") is not None
         ]
-        assert any("still being looked up" in t for t in said), said
+        assert any("Stopped 1 request that was still loading" in t for t in said), said
         assert any("`-remove` ran while it was resolving" in t for t in said), said
 
     async def test_remove_leaves_an_unrelated_request_alone(
@@ -3251,10 +3250,9 @@ class TestPlacementRevalidation:
     ) -> None:
         gate = asyncio.Event()
         mp = self._resolving(music_bot, mock_ctx, gate)
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
-            return_value=RemoveOutcome(
-                removed=[], positions=[], mode=RemoveMode.RESOLVED
-            )
+            return_value=RemoveOutcome(removed=[], positions=[], mode=RemoveMode.ITEM)
         )
 
         with no_typing("src.commands.play.background_typing"):
@@ -3269,6 +3267,108 @@ class TestPlacementRevalidation:
             await task
 
         mp.queue_put.assert_awaited_once()
+
+    async def test_a_request_below_the_removals_tier_survives(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A removal takes ONE tier, and the in-flight set is filtered by the same
+        one. Here the queue matched the paste exactly (ORIGIN) while the resolving
+        request only names the same video by another spelling (ITEM) — undoing
+        one's own paste must not cancel someone else's request. The mutation this
+        kills is filtering the in-flight set on "matched at all"."""
+        gate = asyncio.Event()
+        mp = self._resolving(music_bot, mock_ctx, gate)
+        typed = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ORIGIN)
+        mp.queue_remove = AsyncMock(
+            return_value=RemoveOutcome(
+                removed=[song(2, mock_ctx)], positions=[1], mode=RemoveMode.ORIGIN
+            )
+        )
+
+        with no_typing("src.commands.play.background_typing"):
+            task = asyncio.create_task(
+                command_callback(MusicBot.play)(music_bot, mock_ctx, url=typed)
+            )
+            await settle()
+            # The same video, spelled differently: ITEM, which is weaker than the
+            # ORIGIN the queue reached.
+            await command_callback(MusicBot.remove)(
+                music_bot, mock_ctx, needle="https://youtu.be/dQw4w9WgXcQ"
+            )
+            gate.set()
+            await task
+
+        mp.queue_put.assert_awaited_once()
+        said = [
+            c.kwargs["embed"].description or ""
+            for c in mock_ctx.send.await_args_list
+            if c.kwargs.get("embed") is not None
+        ]
+        assert not any("still loading" in t for t in said), said
+
+    async def test_a_song_link_never_drops_a_collection_still_loading(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A playlist takes up to 99s to read, and a request's contents are
+        exactly what it has not resolved yet — so one song's link cannot be
+        allowed to judge it. The mutation this kills is letting ITEM reach a
+        request that names a collection."""
+        gate = asyncio.Event()
+        mp = self._resolving(music_bot, mock_ctx, gate)
+        mp.removal_tier = MagicMock(return_value=None)  # nothing queued yet
+        # The hardest shape: the request names the video AND the list it expands,
+        # so only the collection half may keep it from being reached at ITEM.
+        asked = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest1234567"
+
+        with no_typing("src.commands.play.background_typing"):
+            task = asyncio.create_task(
+                command_callback(MusicBot.play)(music_bot, mock_ctx, url=asked)
+            )
+            await settle()
+            await command_callback(MusicBot.remove)(
+                music_bot, mock_ctx, needle="https://youtu.be/dQw4w9WgXcQ"
+            )
+            gate.set()
+            await task
+
+        mp.queue_remove.assert_not_called()
+        mp.queue_put.assert_awaited_once()  # it survived and placed
+
+    async def test_the_collection_link_drops_a_collection_still_loading(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The one input that names a collection in both states at once: a
+        re-spelling of the link cannot match what was typed, so the tier comes
+        from the request's own parse."""
+        gate = asyncio.Event()
+        mp = self._resolving(music_bot, mock_ctx, gate)
+        mp.removal_tier = MagicMock(return_value=None)
+        mp.queue_remove = AsyncMock(
+            return_value=RemoveOutcome(
+                removed=[], positions=[], mode=RemoveMode.COLLECTION
+            )
+        )
+        playlist = "https://www.youtube.com/playlist?list=PLtest1234567"
+
+        with no_typing("src.commands.play.background_typing"):
+            task = asyncio.create_task(
+                command_callback(MusicBot.play)(music_bot, mock_ctx, url=playlist)
+            )
+            await settle()
+            await command_callback(MusicBot.remove)(
+                music_bot, mock_ctx, needle=f"{playlist}&si=copied"
+            )
+            gate.set()
+            await task
+
+        mp.queue_put.assert_not_awaited()
+        said = [
+            c.kwargs["embed"].description or ""
+            for c in mock_ctx.send.await_args_list
+            if c.kwargs.get("embed") is not None
+        ]
+        assert any("Stopped 1 request that was still loading" in t for t in said), said
 
     async def test_a_placed_request_is_not_reported_as_dropped(
         self, music_bot: MusicBot, mock_ctx: MagicMock

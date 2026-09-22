@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from src.debug import DebugSettings, RuntimeSnapshot
 from src.guild_history import GuildHistory
 
-from src.guild_queue import GuildQueue, RemoveMode
+from src.guild_queue import GuildQueue, RemoveMode, remove_matcher
 from src.guild_state import (
     ANALYTICS_ZERO,
     Analytics,
@@ -62,6 +62,7 @@ from src.util import (
 )
 from src.youtube import NpHostRef, QueueObject, YTDL
 from tests.helpers import (
+    player_remove,
     REPLAY_ASK,
     described,
     give_queue_object,
@@ -1245,7 +1246,9 @@ class TestQueueRemove:
         qobj = QueueObject("https://yt.com/v=abc", "Song", mock_author)
         await music_player.queue_put(qobj)
 
-        positions = (await music_player.queue_remove("https://yt.com/v=abc")).positions
+        positions = (
+            await player_remove(music_player, "https://yt.com/v=abc")
+        ).positions
 
         assert positions == [1]
         assert music_player.queue.qsize() == 0
@@ -1262,7 +1265,7 @@ class TestQueueRemove:
         )
         await music_player.queue_put(qobj)
 
-        outcome = await music_player.queue_remove("my search query")
+        outcome = await player_remove(music_player, "my search query")
 
         assert outcome.positions == [1]
         assert outcome.mode is RemoveMode.ORIGIN
@@ -1296,7 +1299,7 @@ class TestQueueRemove:
             ]
         )
 
-        outcome = await music_player.queue_remove(album)
+        outcome = await player_remove(music_player, album)
 
         assert outcome.positions == [1, 2, 3]
         assert outcome.mode is RemoveMode.ORIGIN
@@ -1309,7 +1312,9 @@ class TestQueueRemove:
         qobj = QueueObject("https://yt.com/v=abc", "Song", mock_author)
         await music_player.queue_put(qobj)
 
-        positions = (await music_player.queue_remove("https://yt.com/v=xyz")).positions
+        positions = (
+            await player_remove(music_player, "https://yt.com/v=xyz")
+        ).positions
 
         assert positions == []
         assert music_player.queue.qsize() == 1
@@ -1318,7 +1323,7 @@ class TestQueueRemove:
     async def test_remove_empty_queue_returns_empty(
         self, music_player: MusicPlayer
     ) -> None:
-        positions = (await music_player.queue_remove("https://yt.com/v=x")).positions
+        positions = (await player_remove(music_player, "https://yt.com/v=x")).positions
         assert positions == []
 
     async def test_remove_returns_correct_1indexed_positions(
@@ -1328,7 +1333,7 @@ class TestQueueRemove:
             qobj = QueueObject(f"https://yt.com/v={i}", f"Song {i}", mock_author)
             await music_player.queue_put(qobj)
 
-        positions = (await music_player.queue_remove("https://yt.com/v=2")).positions
+        positions = (await player_remove(music_player, "https://yt.com/v=2")).positions
         assert positions == [3]
 
     async def test_removed_played_tail_is_recorded(
@@ -1352,7 +1357,7 @@ class TestQueueRemove:
         )
 
         positions = (
-            await music_player.queue_remove("https://yt.com/v=heard")
+            await player_remove(music_player, "https://yt.com/v=heard")
         ).positions
 
         assert positions == [1]
@@ -1366,9 +1371,9 @@ class TestQueueRemove:
             QueueObject("https://yt.com/v=abc", "Song", mock_author)
         )
 
-        assert (await music_player.queue_remove("https://yt.com/v=abc")).positions == [
-            1
-        ]
+        assert (
+            await player_remove(music_player, "https://yt.com/v=abc")
+        ).positions == [1]
         assert len(music_player.history) == 0
 
     async def test_remove_multiple_matches_returns_all_positions(
@@ -1378,7 +1383,7 @@ class TestQueueRemove:
         for url in urls:
             await music_player.queue_put(QueueObject(url, f"Song {url}", mock_author))
 
-        positions = (await music_player.queue_remove("https://yt.com/v=a")).positions
+        positions = (await player_remove(music_player, "https://yt.com/v=a")).positions
         assert positions == [1, 3]
 
     async def test_remove_keeps_non_matching_songs(
@@ -1389,7 +1394,7 @@ class TestQueueRemove:
                 QueueObject(f"https://yt.com/v={i}", f"Song {i}", mock_author)
             )
 
-        await music_player.queue_remove("https://yt.com/v=1")
+        await player_remove(music_player, "https://yt.com/v=1")
 
         remaining = list(music_player.queue._items)
         assert len(remaining) == 2
@@ -1410,7 +1415,7 @@ class TestQueueRemove:
                 QueueObject(f"https://yt.com/v={i}", f"Song {i}", mock_author)
             )
 
-        await music_player.queue_remove("https://yt.com/v=1")
+        await player_remove(music_player, "https://yt.com/v=1")
 
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         assert len(items) == 2
@@ -1437,7 +1442,7 @@ class TestQueueRemove:
             QueueObject("https://yt.com/v=b", "Song B", mock_author)
         )
 
-        positions = (await music_player.queue_remove("https://yt.com/v=a")).positions
+        positions = (await player_remove(music_player, "https://yt.com/v=a")).positions
 
         assert positions == [2]  # crashed(1), a(2), b(3) — 1-indexed
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
@@ -1462,7 +1467,7 @@ class TestQueueRemove:
             QueueObject("https://yt.com/v=only", "Only Song", mock_author)
         )
 
-        await music_player.queue_remove("https://yt.com/v=only")
+        await player_remove(music_player, "https://yt.com/v=only")
 
         exists = await fake_redis.exists(music_player.store.queue_key())
         assert exists == 0
@@ -1478,7 +1483,7 @@ class TestQueueRemove:
             QueueObject("https://yt.com/v=only", "Only Song", mock_author)
         )
 
-        await music_player.queue_remove("https://yt.com/v=only")
+        await player_remove(music_player, "https://yt.com/v=only")
 
         exists = await fake_redis.exists(music_player.store.queue_key())
         assert exists == 0
@@ -1494,7 +1499,7 @@ class TestQueueRemove:
             QueueObject("https://yt.com/v=abc", "Song", mock_author)
         )
 
-        await music_player.queue_remove("https://yt.com/v=xyz")
+        await player_remove(music_player, "https://yt.com/v=xyz")
 
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         assert len(items) == 1
@@ -1563,7 +1568,7 @@ class TestQueueRemoveWithAPrefetch:
         _completed_prefetch(music_player, song)
         music_player.current_song = live_song
 
-        outcome = await music_player.queue_remove("https://yt.com/v=0")
+        outcome = await player_remove(music_player, "https://yt.com/v=0")
 
         assert outcome.positions == [1]
         assert [i.webpage_url for i in music_player.queue.display_items()] == [
@@ -1596,7 +1601,7 @@ class TestQueueRemoveWithAPrefetch:
         finished = _completed_prefetch(music_player, song)
         music_player.current_song = live_song
 
-        outcome = await music_player.queue_remove("https://yt.com/v=5")
+        outcome = await player_remove(music_player, "https://yt.com/v=5")
 
         assert outcome.positions == [6]
         assert music_player._prefetch_task is finished
@@ -1641,7 +1646,7 @@ class TestQueueRemoveWithAPrefetch:
         assert music_player.store is not None
         calls = _spy_mirror_calls(music_player.store)
 
-        outcome = await music_player.queue_remove("https://yt.com/v=head")
+        outcome = await player_remove(music_player, "https://yt.com/v=head")
 
         assert outcome.positions == [1]
         assert calls == ["remove_queue_entries"]
@@ -1682,7 +1687,7 @@ class TestQueueRemoveWithAPrefetch:
         _completed_prefetch(music_player, song)
         music_player.current_song = live_song
 
-        outcome = await music_player.queue_remove("https://yt.com/v=head")
+        outcome = await player_remove(music_player, "https://yt.com/v=head")
 
         assert outcome.positions == [1]
         stored = await fake_redis.lrange(store.queue_key(), 0, -1)
@@ -1707,7 +1712,7 @@ class TestQueueRemoveWithAPrefetch:
         music_player.current_song = live_song
         music_player.mark_retired()
 
-        await music_player.queue_remove("https://yt.com/v=0")
+        await player_remove(music_player, "https://yt.com/v=0")
 
         assert music_player._prefetch_task is None
         assert spawned == []
@@ -1732,9 +1737,166 @@ class TestQueueRemoveWithAPrefetch:
             ),
             pytest.raises(RuntimeError),
         ):
-            await music_player.queue_remove("https://yt.com/v=0")
+            await player_remove(music_player, "https://yt.com/v=0")
 
         assert music_player._prefetch_task is not None
+
+
+class TestTheRemovalTierScoresTheWholeGuild:
+    """`removal_tier` is the score every removal runs at: the queue, the song
+    playing, and the song a completed prefetch holds. A candidate that cannot be
+    removed still decides the tier, which is what keeps a song's link from
+    reaching a separately queued copy while the playlist track it names is the one
+    playing or starting."""
+
+    _LIST = "PLtest1234567"
+    _VIDEO = "dQw4w9WgXcQ"
+
+    @pytest.fixture(autouse=True)
+    def _stub_prefetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from src import youtube
+
+        monkeypatch.setattr(youtube.YTDL, "prefetch_stream", AsyncMock())
+
+    @pytest.fixture
+    def spawned_prefetch(self) -> Generator[list[str]]:
+        """Stands in for the prefetch coroutine, so a re-spawn is observable
+        without resolving anything."""
+        spawned: list[str] = []
+
+        async def _prefetch(_self: Any) -> None:
+            spawned.append("prefetch")
+
+        with patch.object(MusicPlayer, "_prefetch_next_song", new=_prefetch):
+            yield spawned
+
+    def _track(self, video: str, requester: MagicMock) -> QueueObject:
+        """One track of the playlist, stamped as the walk stamps it."""
+        url = f"https://www.youtube.com/watch?v={video}"
+        return QueueObject(
+            url,
+            f"Track {video}",
+            requester,
+            user_input=f"https://www.youtube.com/playlist?list={self._LIST}",
+            source_id=video,
+            collection_id=self._LIST,
+        )
+
+    async def test_a_prefetch_clear_left_behind_scores_nothing(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        ytdl_instance: Callable[..., Any],
+    ) -> None:
+        """`-clear` retires a completed prefetch's claim by resetting the cursor and
+        leaves the task holding its song. Scored anyway, that song would name the
+        tier of a removal a command after it left the queue — and the reply would
+        say which tier matched while removing nothing."""
+        track = self._track(self._VIDEO, mock_author)
+        await music_player.queue.put([track])
+        song = ytdl_instance({"webpage_url": track.webpage_url, "title": "T"})
+        song.queued = track
+        _completed_prefetch(music_player, song)
+        assert music_player.queue.claimed_head() is track
+
+        await music_player.queue.clear()
+
+        assert music_player._prefetch_task is not None  # the ghost is still held
+        assert music_player.queue.claimed_head() is None
+        needle = remove_matcher(f"https://youtu.be/{self._VIDEO}")
+        assert music_player.removal_tier(needle) is None
+
+    async def test_the_playing_song_is_scored_and_never_removed(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        ytdl_instance: Callable[..., Any],
+    ) -> None:
+        """The playing song names the tier, the reply points at -skip, and the
+        standalone copy of that video stays queued."""
+        playing = self._track(self._VIDEO, mock_author)
+        song = ytdl_instance({"webpage_url": playing.webpage_url, "title": "T"})
+        song.queued = playing
+        music_player.current_song = song
+        standalone = QueueObject(
+            f"https://youtu.be/{self._VIDEO}",
+            "A copy",
+            mock_author,
+            source_id=self._VIDEO,
+        )
+        await music_player.queue.put([standalone])
+
+        needle = remove_matcher(
+            f"https://www.youtube.com/watch?v={self._VIDEO}&list={self._LIST}"
+        )
+        assert music_player.removal_tier(needle) is RemoveMode.ITEM_IN_COLLECTION
+
+        outcome = await player_remove(music_player, needle.text)
+
+        assert outcome.removed == []
+        assert outcome.blocked == "playing"
+        assert music_player.queue.display_items() == [standalone]
+
+    async def test_a_song_the_prefetch_holds_is_scored_on_what_it_resolved_to(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned_prefetch: list[str],
+    ) -> None:
+        """A lazy Spotify head carries no URL until the prefetch resolves it, so
+        the link a listing shows reaches it only through the form the neutralize
+        would requeue — scored there, the head is settled and removed."""
+        await music_player.queue.put(
+            [
+                unresolved("artist song", mock_author, user_input="https://sp/p"),
+                QueueObject("https://yt.com/v=next", "Next", mock_author),
+            ]
+        )
+        resolved = f"https://www.youtube.com/watch?v={self._VIDEO}"
+        song = ytdl_instance({"webpage_url": resolved, "title": "T"})
+        song.cleanup = MagicMock()
+        _completed_prefetch(music_player, song)
+        music_player.current_song = live_song
+
+        needle = remove_matcher(f"https://youtu.be/{self._VIDEO}")
+        assert music_player.removal_tier(needle) is RemoveMode.ITEM
+
+        outcome = await player_remove(music_player, needle.text)
+
+        assert outcome.prefetch_settled is True
+        assert [i.webpage_url for i in outcome.removed] == [resolved]
+        assert [i.title for i in music_player.queue.display_items()] == ["Next"]
+
+    async def test_the_prefetch_settles_only_at_the_removal_tier(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned_prefetch: list[str],
+    ) -> None:
+        """The claimed head matches the needle at ITEM, but the removal runs at
+        ORIGIN — the tier a pending track reached. Settling on any match would
+        kill a prefetch this removal never touches."""
+        head = self._track(self._VIDEO, mock_author)
+        pasted = f"https://www.youtube.com/playlist?list={self._LIST}&si=mine"
+        pending = dataclasses.replace(
+            self._track("bbbbbbbbbbb", mock_author), user_input=pasted
+        )
+        await music_player.queue.put([head, pending])
+        song = ytdl_instance({"webpage_url": head.webpage_url, "title": "T"})
+        song.cleanup = MagicMock()
+        _completed_prefetch(music_player, song)
+        music_player.current_song = live_song
+
+        outcome = await player_remove(music_player, pasted)
+
+        assert (outcome.mode, outcome.removed) == (RemoveMode.ORIGIN, [pending])
+        assert outcome.prefetch_settled is False
+        assert music_player._prefetch_task is not None
+        song.cleanup.assert_not_called()
 
 
 # ── GetQueue embed ────────────────────────────────────────────────────────────

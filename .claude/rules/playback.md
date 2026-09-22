@@ -290,9 +290,13 @@ Rules encoded in the class (violating any of these corrupts the queue or Redis):
   for every byte-exact write: the rebuild, the LREM and `_claimed_blobs()`. Without it a
   claimed swap hides from `_claimed_blobs()`, an LREM takes its entry instead of a
   byte-identical twin's, and the song start's LPOP retires the next song's.
-- `remove()` takes a **predicate**, and `remove_matcher()` beside the class owns the
-  policy: resolved yt-dlp URL first, then `user_input`. Links compare literally, text
-  casefolds — folding a link would let one Spotify playlist's base62 id match another's.
+- `remove()` takes a **needle and a tier**, and `remove_matcher()` beside the class owns
+  the policy: `RemoveNeedle` scores a candidate at ORIGIN, ITEM_IN_COLLECTION, COLLECTION
+  or ITEM, and the removal runs at the best tier ANY candidate reached — the playing song,
+  a claimed one and an in-flight `-play` included, none of which can be removed but each of
+  which can hold a weaker tier back. Text casefolds, ids do not: folding one would let one
+  Spotify playlist's base62 id match another's. See
+  `docs/ARCHITECTURE.md#remove-matching`.
 
 ### `-play --now` / `--next` / `--timestamp` placement, interjection and resume entries
 
@@ -341,7 +345,7 @@ interjecting would stop the song the user chose to keep.
 **Every placement takes a playlist in full.** `--now` interjects the head and puts the
 rest between it and the resume entry, so the interrupted song returns after the WHOLE
 playlist — deliberate, stated in the confirmation, and undone by one `-remove <the
-link>` (which matches on `user_input`, carried by every track). Only the head is
+link>`, which matches at ORIGIN on the `user_input` every track carries. Only the head is
 resolved and stream-warmed; a Spotify collection's tail stays unresolved `QueueObject`s.
 
 `--next` front-inserts without interrupting, via `MusicPlayer.queue_put_next` —

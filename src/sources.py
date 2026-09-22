@@ -211,7 +211,13 @@ class YTSource:
         """Canonical playlist URL for a type=PLAYLIST source: the pasted URL,
         else rebuilt from collection_id. One spelling for the
         enqueue/interject/resolve paths."""
-        return self.url or f"https://www.youtube.com/playlist?list={self.collection_id}"
+        return self.url or youtube_playlist_url(self.collection_id)
+
+
+def youtube_playlist_url(list_id: str) -> str:
+    """The playlist page a `list=` id names. Also what `-remove` offers when a
+    song's link took one track out of a collection that is still queued."""
+    return f"https://www.youtube.com/playlist?list={list_id}"
 
 
 @dataclass(frozen=True)
@@ -440,7 +446,7 @@ def _parse_link(
         stype=URLSource.OTHER,
         source_id=(
             _youtube_video_id(host, parts.path, args)
-            if _is_youtube_host(host)
+            if is_youtube_host(host)
             else _page_id(host, parts)
         ),
         query_source=normalize_query_host(host),
@@ -469,8 +475,10 @@ _YOUTUBE_DOMAINS: Final = (
 )
 
 
-def _is_youtube_host(host: str) -> bool:
-    """A YouTube domain or one subdomain of it (`m.`, `music.`, `gaming.`)."""
+def is_youtube_host(host: str) -> bool:
+    """A YouTube domain or one subdomain of it (`m.`, `music.`, `gaming.`). Only
+    `youtube.com` and `youtu.be` are ROUTED as YouTube — the rest go to yt-dlp as
+    any other link — so this answers what a host is, not how it is played."""
     return host in _YOUTUBE_DOMAINS or host.partition(".")[2] in _YOUTUBE_DOMAINS
 
 

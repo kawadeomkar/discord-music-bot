@@ -25,21 +25,34 @@ entries via SongQueueEntry.from_crashed_state).
 """
 
 import asyncio
+import functools
 import contextlib
 import random
 import sys
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
 from itertools import islice
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
-from typing import Optional, Union
+from typing import Final, Literal, Optional, Union
 
 import discord
 
 from src.guild_state import Analytics, QueueEntry, SearchQueueEntry, SongQueueEntry
 from src.redis_client import GuildRedisStore
-from src.sources import is_link, unwrap
+from src.sources import (
+    is_youtube_host,
+    ParsedSource,
+    SpotifySource,
+    URLSource,
+    UnsupportedSpotifyLinkError,
+    YTSource,
+    collection_noun,
+    is_link,
+    is_mix,
+    parse_input,
+    unwrap,
+)
 from src.util import get_logger
 from src.youtube import QueueObject
 
@@ -67,22 +80,43 @@ class ShuffleOutcome(Enum):
 
 
 class RemoveMode(StrEnum):
-    """How a removal matched, for the reply to explain itself with."""
+    """How a removal matched, for the reply to explain itself with. Declaration
+    order is the PRECEDENCE: a removal takes the candidates that reach the best
+    tier any candidate reached, and nothing below it, which is what stops a song
+    link from emptying the collection it names. See
+    docs/ARCHITECTURE.md#remove-matching."""
 
-    RESOLVED = "resolved"  # the yt-dlp URL, as the Now Playing card shows it
-    ORIGIN = "origin"  # what the user typed: a search term, or a source link
+    ORIGIN = "origin"  # what the user typed, as they typed it
+    ITEM_IN_COLLECTION = "item_in_collection"  # one song of a collection it names
+    COLLECTION = "collection"  # every item a collection link queued
+    ITEM = "item"  # that song, wherever it was queued from
 
 
-# One queue item → the mode it matched under, or None. Built by remove_matcher();
-# remove() only applies it.
-RemoveMatcher = Callable[[QueueObject], Optional[RemoveMode]]
+_TIER_RANK: Final = {tier: rank for rank, tier in enumerate(RemoveMode)}
 
 
+def best_tier(tiers: Iterable[Optional[RemoveMode]]) -> Optional[RemoveMode]:
+    """The strongest tier any candidate reached, or None when none matched. Every
+    candidate is scored before anything is removed — the playing song, a claimed
+    one and an in-flight request included — so one of those keeps a weaker tier
+    from firing."""
+    return min(
+        (tier for tier in tiers if tier is not None),
+        key=_TIER_RANK.__getitem__,
+        default=None,
+    )
+
+
+@functools.lru_cache(maxsize=512)
 def _normalize(s: str) -> str:
     """Collapse whitespace and casefold anything that is not a link. Links keep
     their case: a casefolded Spotify base62 id would match a different playlist.
     A link is unwrapped first, because -play takes one wrapped in Discord's markup
-    and the wrapper is still on the origin this matches against."""
+    and the wrapper is still on the origin this matches against.
+
+    Cached because the scan calls it once per item and a collection's items all
+    carry one `user_input` — the same interned string 10,000 times, whose hash
+    Python already has."""
     s = " ".join(s.split())
     link = unwrap(s)
     if is_link(link):
@@ -90,39 +124,141 @@ def _normalize(s: str) -> str:
     return s.strip("<>").casefold()
 
 
-def matches_origin(needle: str, origin: str) -> bool:
-    """Whether one `-remove` argument matches an input by ORIGIN — what the user
-    typed — under the queue's own fold. Also applied to the `-play` requests still
-    resolving, whose query is that origin before any queue item carries it."""
-    needle = needle.strip().strip("<>")
-    return bool(needle) and _normalize(origin) == _normalize(needle)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RemoveNeedle:
+    """One `-remove` argument, parsed once: `text` as the user typed it with
+    Discord's wrappers off, `folded` under the queue's fold, and the two ids the
+    link named — `""` each for a search, or for a link that names neither.
 
+    Built by remove_matcher(); the callers only score with it."""
 
-def remove_matcher(needle: str) -> RemoveMatcher:
-    """Match a queue item against one `-remove` argument: the resolved yt-dlp URL
-    first, then what the user typed. An origin match takes out every item sharing
-    it, so one playlist link removes the tracks it queued. Links compare literally
-    — youtu.be/x does not match an entry stored as youtube.com/watch?v=x."""
-    # Stripped for BOTH legs: Discord wraps a link in angle brackets when a user
-    # suppresses its embed, and the resolved leg compares literally.
-    needle = needle.strip().strip("<>")
-    folded = _normalize(needle)
+    text: str
+    folded: str
+    source_id: str = ""
+    collection_id: str = ""
+    # What kind of link it is, for the reply to name and the span to count.
+    kind: URLSource = URLSource.SEARCH
+    # What the replies call the collection this needle names: "playlist", "album"
+    # or "Mix". Empty when it names none.
+    noun: str = ""
 
-    def match(item: QueueObject) -> Optional[RemoveMode]:
-        if not needle:
+    def tier_of(self, item: QueueObject) -> Optional[RemoveMode]:
+        """The best tier `item` reaches, or None. Scored for every candidate,
+        including the ones that can never be removed."""
+        if not self.text:
             # An unresolved search may carry no URL at all, which an empty needle
-            # would match as "" and take out every Spotify collection track.
+            # would match as "" and take out every collection track.
             return None
-        # A search gains its webpage_url once a Spotify walk has named its track,
-        # and that is the link -queue shows for it, so -remove accepts it too.
-        if item.webpage_url == needle:
-            return RemoveMode.RESOLVED
         origin = item.user_input
-        if origin is not None and _normalize(origin) == folded:
+        if origin is not None and _normalize(origin) == self.folded:
             return RemoveMode.ORIGIN
+        if self.source_id:
+            if (
+                self.collection_id
+                and item.collection_id == self.collection_id
+                and self._names(item)
+            ):
+                return RemoveMode.ITEM_IN_COLLECTION
+            # No fall-through to COLLECTION: a link naming a song means that song,
+            # whichever list it also names.
+            if self._names(item):
+                return RemoveMode.ITEM
+        elif self.collection_id and item.collection_id == self.collection_id:
+            return RemoveMode.COLLECTION
+        # The link a listing shows for a track it could not identify by id — an
+        # unstamped entry, or a site whose canonical URL is nothing like the input.
+        if item.webpage_url == self.text:
+            return RemoveMode.ITEM
         return None
 
-    return match
+    def tier_of_ask(
+        self, query: str, source: Optional[ParsedSource]
+    ) -> Optional[RemoveMode]:
+        """The best tier a `-play` still resolving reaches, scored off what was
+        typed and the parse of it. Never ITEM_IN_COLLECTION: what the request will
+        insert is exactly what it has not resolved yet. COLLECTION only for a
+        needle that names a list alone, and ITEM only for a request that names one
+        item and no collection — so one song's link never drops a playlist that is
+        still loading."""
+        if not self.text:
+            return None
+        if _normalize(query) == self.folded:
+            return RemoveMode.ORIGIN
+        if source is None:
+            return None
+        if not self.source_id:
+            if self.collection_id and source.collection_id == self.collection_id:
+                return RemoveMode.COLLECTION
+            return None
+        if not source.collection_id and source.source_id == self.source_id:
+            return RemoveMode.ITEM
+        return None
+
+    def _names(self, item: QueueObject) -> bool:
+        """Whether this needle's `source_id` is what `item` was asked for or what
+        it plays as. `played_id` parses a URL, so it is read only for an item whose
+        URL holds the id at all: at 10,000 items that is a substring test each,
+        not a parse each."""
+        if item.source_id == self.source_id:
+            return True
+        return self.source_id in item.webpage_url and item.played_id == self.source_id
+
+
+def _needle_kind(source: ParsedSource) -> URLSource:
+    """Which service the needle names, for the reply's wording alone. `YTSource`
+    carries it; the other two are one service each.
+
+    A YouTube SUBDOMAIN — the `m.` link a phone copies, `music.` — parses as an
+    ordinary link, since only `youtube.com` and `youtu.be` are routed as YouTube.
+    The reply still calls it a YouTube video, because that is what the person
+    pasted."""
+    if isinstance(source, YTSource):
+        if source.stype is URLSource.OTHER and is_youtube_host(source.query_source):
+            return URLSource.YOUTUBE
+        return source.stype
+    if isinstance(source, SpotifySource):
+        return URLSource.SPOTIFY
+    return URLSource.SOUNDCLOUD
+
+
+def _collection_noun(source: ParsedSource, collection_id: str) -> str:
+    """What to call the collection this needle names, or "" for a needle that
+    names none. A YouTube Mix is a Mix: yt-dlp walks it window by window, and
+    calling it a playlist would promise a list nobody can see the end of."""
+    if not collection_id:
+        return ""
+    if isinstance(source, YTSource) and is_mix(collection_id):
+        return "Mix"
+    return collection_noun(source)
+
+
+def remove_matcher(needle: str) -> RemoveNeedle:
+    """Parse one `-remove` argument, once, into what every candidate is scored
+    against. A link contributes the ids it names; anything else is text, and text
+    reaches ORIGIN alone. A Spotify link the parser refuses keeps its text, so a
+    re-paste of it still matches what it queued."""
+    # The link out of the markup a message wraps one in, as -play reads it: the
+    # ids come from the link itself, and the literal leg compares it exactly.
+    collapsed = " ".join(needle.split())
+    link = unwrap(collapsed)
+    folded = _normalize(collapsed)
+    if not is_link(link):
+        return RemoveNeedle(text=collapsed.strip("<>"), folded=folded)
+    try:
+        source = parse_input(link)
+    except UnsupportedSpotifyLinkError:
+        # A Spotify link the parser will not use names nothing, but its text is
+        # still what someone typed: ORIGIN, and the literal leg, remain.
+        return RemoveNeedle(text=link, folded=folded, kind=URLSource.SPOTIFY)
+    collection_id = source.collection_id
+    return RemoveNeedle(
+        text=link,
+        folded=folded,
+        source_id=source.source_id,
+        collection_id=collection_id,
+        kind=_needle_kind(source),
+        noun=_collection_noun(source, collection_id),
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -133,8 +269,16 @@ class RemoveOutcome:
 
     removed: list[QueueObject]
     positions: list[int]  # 1-indexed, as the queue embed numbers them
-    # ORIGIN when anything matched on what the user typed; None when nothing did.
+    # The tier the removal ran at; None when nothing was removed.
     mode: Optional[RemoveMode] = None
+    # What matched at that tier and could not be removed, for the reply to point
+    # at -skip: the song playing, or one a consumer has claimed.
+    blocked: Optional[Literal["playing", "claimed"]] = None
+    # Items of the needle's collection still queued after an ITEM_IN_COLLECTION
+    # removal — what the reply offers the collection link for.
+    collection_left: int = 0
+    # Whether the prefetch was settled for this removal, for telemetry.
+    prefetch_settled: bool = False
 
 
 def _to_entry(item: QueueObject) -> QueueEntry:
@@ -434,33 +578,60 @@ class GuildQueue:
 
         return ShuffleOutcome.SHUFFLED
 
-    async def remove(self, match: RemoveMatcher) -> RemoveOutcome:
-        """Remove every queued item `match` accepts. Returns the removed items
-        with their 1-indexed positions as the queue embed shows them. An in-flight
-        dequeue is never removed (stopping it is -skip's job) but still occupies a
-        display position."""
+    def best_tier(self, needle: RemoveNeedle) -> Optional[RemoveMode]:
+        """The strongest tier anything in this queue reaches — claimed items
+        included, which are scored and never removed, so the song starting now
+        keeps a weaker tier from firing. Synchronous, so nothing is queued between
+        the score and the removal it decides."""
+        return best_tier(needle.tier_of(item) for item in self._items)
+
+    async def remove(self, needle: RemoveNeedle, tier: RemoveMode) -> RemoveOutcome:
+        """Remove every pending item `needle` matches AT `tier` — the tier the
+        caller scored over every candidate, so an item queued since that score is
+        judged by the same rule. Returns the removed items with their 1-indexed
+        positions as the queue embed shows them. An in-flight dequeue is never
+        removed (stopping it is -skip's job) but still occupies a display
+        position."""
         removed_positions: list[int] = []
         removed_items: list[QueueObject] = []
         kept: list[QueueObject] = []
-        modes: list[RemoveMode] = []
+        blocked = False
 
         async with self._mutex:
             # The position contract: the embed numbers every item from 1 including
             # the in-flight head, so a pending item sits at _cursor + 1 and up.
             for pos, item in enumerate(self._items, start=1):
+                matched = needle.tier_of(item) is tier
                 if pos <= self._cursor:
+                    blocked = blocked or matched
                     kept.append(item)
                     continue
-                mode = match(item)
-                if mode is not None:
+                if matched:
                     removed_positions.append(pos)
                     removed_items.append(item)
-                    modes.append(mode)
                 else:
                     kept.append(item)
 
+            # Still counted after the removal, for the reply that offers the
+            # collection link: the tracks this song's link left behind.
+            collection_left = (
+                sum(
+                    1
+                    for item in kept
+                    if item.collection_id and item.collection_id == needle.collection_id
+                )
+                if tier is RemoveMode.ITEM_IN_COLLECTION
+                else 0
+            )
+
             if not removed_positions:
-                return RemoveOutcome(removed=[], positions=[], mode=None)
+                return RemoveOutcome(
+                    removed=[],
+                    positions=[],
+                    mode=None,
+                    blocked="claimed" if blocked else None,
+                    collection_left=collection_left,
+                )
 
             self._items = deque(kept)
             self._sync_wake()  # cursor unchanged — nothing before it can move
@@ -474,11 +645,9 @@ class GuildQueue:
         return RemoveOutcome(
             removed=removed_items,
             positions=removed_positions,
-            # ORIGIN if anywhere in the run: the argument reached items the
-            # resolved URL alone would not have.
-            mode=RemoveMode.ORIGIN
-            if RemoveMode.ORIGIN in modes
-            else RemoveMode.RESOLVED,
+            mode=tier,
+            blocked="claimed" if blocked else None,
+            collection_left=collection_left,
         )
 
     # ── Crash recovery ────────────────────────────────────────────────────────

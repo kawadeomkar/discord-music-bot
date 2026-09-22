@@ -1,15 +1,24 @@
 """Tests for `-remove` (src/commands/remove.py) and its label helpers."""
 
+import logging
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+import pytest
 
 from src.guild_queue import RemoveMode, RemoveOutcome, item_label
 from src.musicbot import MusicBot
 from src.commands._common import echo
 from src.util import EMBED_FIELD_LIMIT
 from src.youtube import QueueObject
-from tests.helpers import command_callback, mocked, unresolved
+from tests.helpers import command_callback, mocked, recording_span, unresolved
+
+
+@pytest.fixture
+def span() -> Any:
+    with recording_span() as current:
+        yield current
 
 
 def _removed_song(n: int, query_source: str = "") -> QueueObject:
@@ -91,9 +100,10 @@ async def _run_remove(
 ) -> None:
     """Drive -remove through the cog wrapper over a stubbed removal outcome."""
     mp = MagicMock()
+    mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
     mp.queue_remove = AsyncMock(
         return_value=RemoveOutcome(
-            removed=removed, positions=positions, mode=RemoveMode.RESOLVED
+            removed=removed, positions=positions, mode=RemoveMode.ITEM
         )
     )
     mp.wait_for_restore = AsyncMock(return_value=True)
@@ -154,9 +164,10 @@ class TestRemoveReplyStaysInsideDiscordsCaps:
         positions: list[int],
     ) -> None:
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
-                removed=removed, positions=positions, mode=RemoveMode.RESOLVED
+                removed=removed, positions=positions, mode=RemoveMode.ITEM
             )
         )
         mp.wait_for_restore = AsyncMock(return_value=True)
@@ -260,6 +271,7 @@ class TestRemoveCommand:
         answered with nothing the user could act on or quote. _command_error is
         what renders the embed and puts the trace id in its footer."""
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(side_effect=RuntimeError("queue exploded"))
         mp.wait_for_restore = AsyncMock(return_value=True)
         music_bot.get_mp = MagicMock(return_value=mp)
@@ -289,6 +301,7 @@ class TestRemoveCommand:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(removed=[], positions=[])
         )
@@ -301,17 +314,18 @@ class TestRemoveCommand:
 
         mock_ctx.send.assert_awaited_once()
         embed = mock_ctx.send.call_args[1]["embed"]
-        assert "No queued songs found" in embed.description
+        assert "No queued song is that link" in embed.description
 
     async def test_match_sends_removal_embed(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[_removed_song(i) for i in range(1)],
                 positions=[2],
-                mode=RemoveMode.RESOLVED,
+                mode=RemoveMode.ITEM,
             )
         )
         mp.wait_for_restore = AsyncMock(return_value=True)
@@ -334,11 +348,12 @@ class TestRemoveCommand:
     ) -> None:
         queue_embed = discord.Embed(title="Queue")
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[_removed_song(i) for i in range(1)],
                 positions=[1],
-                mode=RemoveMode.RESOLVED,
+                mode=RemoveMode.ITEM,
             )
         )
         mp.wait_for_restore = AsyncMock(return_value=True)
@@ -359,11 +374,12 @@ class TestRemoveCommand:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[_removed_song(i) for i in range(1)],
                 positions=[1],
-                mode=RemoveMode.RESOLVED,
+                mode=RemoveMode.ITEM,
             )
         )
         mp.wait_for_restore = AsyncMock(return_value=True)
@@ -384,6 +400,7 @@ class TestRemoveCommand:
         album = "https://open.spotify.com/album/abc123"
         removed: list[QueueObject] = [_removed_song(i, "spotify.com") for i in range(8)]
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=removed,
@@ -400,9 +417,7 @@ class TestRemoveCommand:
         fields = {
             f.name: f.value for f in mock_ctx.send.await_args_list[0][1]["embed"].fields
         }
-        assert (
-            fields["Matched"] == f"{album} — the spotify.com link you queued them with"
-        )
+        assert fields["Matched"] == f"{album} — the Spotify link you queued them with"
 
     async def test_a_search_match_is_quoted_not_linked(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -411,6 +426,7 @@ class TestRemoveCommand:
         link, and "them" would be wrong for the single song it took."""
         song = _removed_song(1, "search")
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[song], positions=[2], mode=RemoveMode.ORIGIN
@@ -435,11 +451,12 @@ class TestRemoveCommand:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[_removed_song(i) for i in range(1)],
                 positions=[3],
-                mode=RemoveMode.RESOLVED,
+                mode=RemoveMode.ITEM,
             )
         )
         mp.wait_for_restore = AsyncMock(return_value=True)
@@ -454,17 +471,18 @@ class TestRemoveCommand:
         # Escaped, and deliberately NOT wrapped in a code span: escaping inside
         # one renders the backslashes literally, and a bare URL auto-links —
         # which the angle-bracket form this replaced also did.
-        assert fields["Matched"] == url
+        assert fields["Matched"] == f"{url} — that link, wherever it was queued from"
 
     async def test_removal_embed_shows_positions(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[_removed_song(i) for i in range(2)],
                 positions=[1, 4],
-                mode=RemoveMode.RESOLVED,
+                mode=RemoveMode.ITEM,
             )
         )
         mp.wait_for_restore = AsyncMock(return_value=True)
@@ -483,11 +501,12 @@ class TestRemoveCommand:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[_removed_song(i) for i in range(1)],
                 positions=[1],
-                mode=RemoveMode.RESOLVED,
+                mode=RemoveMode.ITEM,
             )
         )
         mp.wait_for_restore = AsyncMock(return_value=True)
@@ -508,6 +527,7 @@ class TestRemoveCommand:
         no `title`, so the Songs field rendered `?` for every track — the case the
         field exists for, since there is no undo."""
         mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ITEM)
         mp.queue_remove = AsyncMock(
             return_value=RemoveOutcome(
                 removed=[unresolved(f"Track {i} Artist") for i in range(3)],
@@ -531,3 +551,311 @@ class TestRemoveCommand:
         assert "Track 0 Artist" in (songs.value or "")
         assert "ytsearch:" not in (songs.value or "")
         assert "?" not in (songs.value or "")
+
+
+_LIST = "PLtest1234567"
+_PLAYLIST = f"https://www.youtube.com/playlist?list={_LIST}"
+
+
+def _asker(mention: str) -> MagicMock:
+    """A requester the reply can name."""
+    requester = MagicMock()
+    requester.mention = mention
+    return requester
+
+
+async def _drive(
+    music_bot: MusicBot,
+    mock_ctx: MagicMock,
+    *,
+    needle: str,
+    outcome: RemoveOutcome,
+    tier: RemoveMode | None = None,
+) -> MagicMock:
+    """Drive -remove over a stubbed score and outcome, and hand back the `mp` the
+    command drove so a test can read what it was asked for."""
+    mp = MagicMock()
+    mp.removal_tier = MagicMock(return_value=tier if tier is not None else outcome.mode)
+    mp.queue_remove = AsyncMock(return_value=outcome)
+    mp.wait_for_restore = AsyncMock(return_value=True)
+    mp.queue_embed = MagicMock(return_value=discord.Embed(title="Queue"))
+    music_bot.get_mp = MagicMock(return_value=mp)
+    await command_callback(MusicBot.remove)(music_bot, mock_ctx, needle=needle)
+    return mp
+
+
+def _first_embed(mock_ctx: MagicMock) -> discord.Embed:
+    return mock_ctx.send.await_args_list[0][1]["embed"]
+
+
+def _matched(mock_ctx: MagicMock) -> str:
+    fields = {f.name: f.value for f in _first_embed(mock_ctx).fields}
+    return fields["Matched"] or ""
+
+
+class TestTheReplyNamesTheTier:
+    """One argument can take one track or ninety-six, and there is no undo — so
+    the reply says which of those it did, and offers the link for the other."""
+
+    async def test_a_song_from_a_collection_offers_the_collection_link(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The deliberate narrowness is surprising unless the reply says so: the
+        link that would take the rest is rebuilt from the id the needle named."""
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle=f"https://www.youtube.com/watch?v=dQw4w9WgXcQ&list={_LIST}",
+            outcome=RemoveOutcome(
+                removed=[_removed_song(1)],
+                positions=[4],
+                mode=RemoveMode.ITEM_IN_COLLECTION,
+                collection_left=95,
+            ),
+        )
+        description = _first_embed(mock_ctx).description or ""
+        assert "95 more from that playlist are still queued" in description
+        assert f"-remove {_PLAYLIST}" in description
+        assert _matched(mock_ctx).endswith("— that song from the playlist")
+
+    @pytest.mark.parametrize(
+        "host", ["m.youtube.com", "music.youtube.com", "www.youtube-nocookie.com"]
+    )
+    async def test_a_youtube_subdomain_link_is_called_a_youtube_video(
+        self, host: str, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """Only `youtube.com` and `youtu.be` are ROUTED as YouTube, so the link a
+        phone copies parses as an ordinary one — but the reply names the service
+        the person actually pasted rather than calling it "that link"."""
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle=f"https://{host}/watch?v=dQw4w9WgXcQ",
+            outcome=RemoveOutcome(
+                removed=[_removed_song(1)], positions=[2], mode=RemoveMode.ITEM
+            ),
+        )
+        assert _matched(mock_ctx).endswith(
+            "— that YouTube video, wherever it was queued from"
+        )
+
+    async def test_a_collection_link_that_matched_one_item_names_the_collection(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A playlist link naming no song reaches ITEM only through the literal
+        leg — an entry whose own listing URL is that playlist link, which is what
+        an unstamped or oddly-canonicalised entry looks like. The reply calls it
+        the playlist, not "that link"."""
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle=_PLAYLIST,
+            outcome=RemoveOutcome(
+                removed=[_removed_song(1)], positions=[3], mode=RemoveMode.ITEM
+            ),
+        )
+        assert _matched(mock_ctx).endswith(
+            "— that playlist, wherever it was queued from"
+        )
+
+    async def test_a_link_to_another_site_is_just_a_link(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The other half of the same branch: a host the bot knows nothing about
+        has no service to name."""
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle="https://vimeo.com/123456789",
+            outcome=RemoveOutcome(
+                removed=[_removed_song(1)], positions=[2], mode=RemoveMode.ITEM
+            ),
+        )
+        assert _matched(mock_ctx).endswith("— that link, wherever it was queued from")
+
+    async def test_a_mix_is_called_a_mix(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """yt-dlp walks a Mix window by window, so calling it a playlist would
+        promise a list with a visible end."""
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle="https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDabcdef",
+            outcome=RemoveOutcome(
+                removed=[_removed_song(1)],
+                positions=[2],
+                mode=RemoveMode.ITEM_IN_COLLECTION,
+                collection_left=3,
+            ),
+        )
+        assert _matched(mock_ctx).endswith("— that song from the Mix")
+        assert "from that Mix" in (_first_embed(mock_ctx).description or "")
+
+    async def test_a_collection_removal_names_an_album_as_an_album(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle="https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl?si=q",
+            outcome=RemoveOutcome(
+                removed=[
+                    QueueObject("https://yt.com/v=1", "A", _asker("@Ann")),
+                    QueueObject("https://yt.com/v=2", "B", _asker("@Ann")),
+                ],
+                positions=[1, 2],
+                mode=RemoveMode.COLLECTION,
+            ),
+        )
+        assert _matched(mock_ctx).endswith("— that album")
+
+    async def test_a_collection_removal_names_whose_pastes_went(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A collection link crosses pastes, so it can take out songs the caller
+        did not queue. Naming them is what makes that legible."""
+        mine = QueueObject("https://yt.com/v=1", "A", _asker("@Ann"))
+        theirs = QueueObject("https://yt.com/v=2", "B", _asker("@Bo"))
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle=f"{_PLAYLIST}&si=q",
+            outcome=RemoveOutcome(
+                removed=[mine, theirs], positions=[1, 2], mode=RemoveMode.COLLECTION
+            ),
+        )
+        assert _matched(mock_ctx).endswith("— that playlist (queued by @Ann and @Bo)")
+
+    async def test_one_requester_is_not_named(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """Every ordinary removal is one person's own songs, and naming them back
+        to themselves reads as an accusation."""
+        asker = _asker("@Ann")
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle=f"{_PLAYLIST}&si=q",
+            outcome=RemoveOutcome(
+                removed=[
+                    QueueObject("https://yt.com/v=1", "A", asker),
+                    QueueObject("https://yt.com/v=2", "B", asker),
+                ],
+                positions=[1, 2],
+                mode=RemoveMode.COLLECTION,
+            ),
+        )
+        assert _matched(mock_ctx).endswith("— that playlist")
+
+    @pytest.mark.parametrize(
+        "blocked, said",
+        [
+            ("playing", "That's playing now; `-skip` stops it."),
+            ("claimed", "That song is starting now; `-skip` once it plays."),
+        ],
+    )
+    async def test_what_could_not_be_removed_points_at_skip(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, blocked: str, said: str
+    ) -> None:
+        """The song playing or starting is never taken from under the loop, so a
+        needle that named it gets an answer rather than silence."""
+        await _drive(
+            music_bot,
+            mock_ctx,
+            needle="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            outcome=RemoveOutcome(
+                removed=[],
+                positions=[],
+                mode=None,
+                blocked=cast(Any, blocked),
+            ),
+            tier=RemoveMode.ITEM,
+        )
+        assert said in (_first_embed(mock_ctx).description or "")
+
+    @pytest.mark.parametrize(
+        "needle, said",
+        [
+            (
+                "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+                "No queued song is that Spotify track",
+            ),
+            (
+                f"{_PLAYLIST}&si=q",
+                "Nothing queued came from that playlist",
+            ),
+            ("never gonna give you up", "No queued song was asked for with"),
+        ],
+        ids=["item", "collection", "search"],
+    )
+    async def test_a_no_match_reads_as_what_it_looked_for(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, needle: str, said: str
+    ) -> None:
+        """A collection link did not fail to find a song — it found nothing from
+        that collection, which is a different sentence."""
+        mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=None)
+        mp.wait_for_restore = AsyncMock(return_value=True)
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await command_callback(MusicBot.remove)(music_bot, mock_ctx, needle=needle)
+
+        assert said in (_first_embed(mock_ctx).description or "")
+
+    async def test_a_quoted_search_reaches_what_play_queued(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """discord.py hands a quoted argument through with its quotes, and -play
+        unquotes its own. Without the same unquote here, `-remove "some song"`
+        misses the song `-play "some song"` queued."""
+        mp = await _drive(
+            music_bot,
+            mock_ctx,
+            needle='"never gonna give you up"',
+            outcome=RemoveOutcome(
+                removed=[_removed_song(1)], positions=[1], mode=RemoveMode.ORIGIN
+            ),
+        )
+        assert mp.queue_remove.await_args is not None
+        assert mp.queue_remove.await_args.args[0].text == "never gonna give you up"
+        assert _matched(mock_ctx).startswith("never gonna give you up")
+
+    async def test_the_span_and_the_log_carry_the_removal(
+        self,
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        span: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """What says, after the rollout, whether the pre-identity entries are gone:
+        one line per removal, with the tier and the unstamped count on it."""
+        stamped = QueueObject(
+            "https://yt.com/v=1", "A", MagicMock(), source_id="dQw4w9WgXcQ"
+        )
+        unstamped = QueueObject("https://yt.com/v=2", "B", MagicMock())
+        with caplog.at_level(logging.INFO, logger="src.commands.remove"):
+            await _drive(
+                music_bot,
+                mock_ctx,
+                needle="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                outcome=RemoveOutcome(
+                    removed=[stamped, unstamped],
+                    positions=[1, 2],
+                    mode=RemoveMode.ITEM,
+                    prefetch_settled=True,
+                ),
+            )
+
+        recorded = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+        assert recorded == {
+            "remove.tier": "item",
+            "remove.count": 2,
+            "remove.needle_kind": "youtube",
+            "remove.unstamped_hits": 1,
+            "remove.inflight_dropped": 0,
+            "remove.blocked": "none",
+            "remove.prefetch_settled": True,
+        }
+        assert "tier=item, count=2" in caplog.text
+        assert "unstamped_hits=1" in caplog.text

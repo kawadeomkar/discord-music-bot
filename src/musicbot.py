@@ -924,13 +924,14 @@ class MusicBot(commands.Cog):
         help=(
             "Removes every queued song matching what you give it and reports the "
             "queue positions that were dropped, followed by the updated queue.\n\n"
-            "Three things match: the YouTube link shown in the **Now Playing** "
-            "card, the search text you queued with, and the link you queued with "
-            "— so removing an album or playlist link takes back out every track it "
-            "added. "
+            "**A link removes the narrowest thing it names.** The exact text or "
+            "link you queued with removes that request and nothing else — so a "
+            "playlist link takes back out every track it added. A song's own link "
+            "removes that song however it was spelled: any copy of a YouTube link, "
+            "a Spotify track link against the song it resolved to, or the link "
+            "`-queue` shows. A song link copied out of a playlist takes that one "
+            "track, never the playlist.\n\n"
             "Run it with no argument for a reminder.\n\n"
-            "Links are matched as typed, so a `youtu.be` short link will not "
-            "match a song queued from a full `youtube.com` one.\n\n"
             "Play requests still being looked up match the same way and are "
             "dropped before they can be queued, so a link you have only just "
             "typed can be taken back during the wait."
@@ -941,10 +942,17 @@ class MusicBot(commands.Cog):
                 "-remove https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "-remove never gonna give you up",
                 "-remove https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl",
+                "-remove https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabc",
             ],
             "note": (
-                "A search term removes what that exact search queued, not "
-                "anything that only looks similar."
+                "A search term removes what that exact search queued, not anything "
+                "that only looks similar. Some things it cannot match: a Spotify "
+                "link to a different release of the same recording, a YouTube link "
+                "against a Spotify track that has not been looked up yet, a "
+                "SoundCloud track whose uploader renamed it, and a song queued "
+                "before this version — for those, use the link `-queue` shows, or "
+                "the collection link. The song playing or starting is never "
+                "removed; `-skip` stops it."
             ),
         },
     )

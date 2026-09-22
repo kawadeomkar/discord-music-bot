@@ -313,7 +313,7 @@ Every command also accepts a `--help` flag anywhere in its message: `MusicBotApp
 | `-join` | `summon` | — | Join the user's voice channel (`connect(timeout=10.0)`). Saves channel IDs to Redis. |
 | `-shuffle` | — | — | Shuffle all songs currently in the queue (requires 4+ songs). |
 | `-clear` | `c` | — | Empty the queue and its mirror, reporting the removed songs (or "already empty"). |
-| `-remove` | `rm` | `<link or search text>` | Remove **all** queued songs matching, by the resolved yt-dlp URL **or** by what the user originally typed — a search term or a source link, so one album or playlist link takes back out every track it added. Reports the removed positions and names which of the two matched. Consume-rest, so a multi-word search works. Without an argument, prints usage. |
+| `-remove` | `rm` | `<link or search text>` | Remove **all** queued songs the argument names, at the narrowest tier anything reaches: what was typed, one song of a collection, a whole collection, or a song wherever it was queued ([Remove matching](#remove-matching)). Reports the removed positions and names which tier matched. Consume-rest, so a multi-word search works. Without an argument, prints usage. |
 | `-now` | `np`, `rn`, `nowplaying` | — | Display the now-playing embed, rebuilt live for the current song. |
 | `-queue` | `q` | — | Display the next 10 songs with per-song ETA. |
 | `-history` | `h` | `[--limit N]` | Display the last N played songs (default 10, max 50). Served from the capped Redis list alone, in both archive modes — see [History read path](#history-read-path). |
@@ -518,7 +518,7 @@ Playlists (both kinds) enqueue with `prefetch=False` so a 100-track playlist doe
 
 ### -play --now Interjection
 
-`-play --now` plays a song **immediately**, parking the current one to resume from its exact position afterward. A playlist arrives whole: the head interrupts, `follow_on` sits between it and the resume entry, and the parked song therefore returns after the LAST track — on a long link, in practice never. That is a deliberate call rather than an oversight; the confirmation states it and names `-remove <the same link>`, which takes every track back out because `remove_matcher` matches on the `user_input` each one carries.
+`-play --now` plays a song **immediately**, parking the current one to resume from its exact position afterward. A playlist arrives whole: the head interrupts, `follow_on` sits between it and the resume entry, and the parked song therefore returns after the LAST track — on a long link, in practice never. That is a deliberate call rather than an oversight; the confirmation states it and names `-remove <the same link>`, which takes every track back out at the ORIGIN tier — the `user_input` each one carries ([Remove matching](#remove-matching)).
 
 `-play --next` is the third placement: front-insert, interrupt nothing. It routes through `MusicPlayer.queue_put_next`, which calls `_neutralize_prefetch()` before `put_front` — `loop()` spawns `_prefetch_next_song()` every iteration and its `get_nowait()` holds a claim for the rest of the current song, so a bare `put_front` inserts at `_cursor`, BEHIND that claim, and the song plays second. Nothing may go ahead of the claim (I6 makes the claimed items a prefix because Redis retires them by `LPOP`), so handing it back is the only correct move. It deliberately does not re-spawn the prefetch: `_prefetch_task` is a single slot under a claim-then-null protocol with `loop()`, and a re-spawn racing the loop's own would orphan one task holding a claim nothing settles, drifting `_cursor` permanently.
 
@@ -574,7 +574,11 @@ let the loop's ordinary dequeue do the rest — and differs in four decided ways
 - **The replay is the caller's ask.** `requester` and the ask-time `analytics` both
   name whoever ran `-replay`, not the original requester, or `-leaderboard` credits
   a play to someone who did not ask for it. `query_source` and `user_input` stay with
-  the song: they classify how the song was *found*, which a replay does not change.
+  the song: they classify how the song was *found*, which a replay does not change —
+  and so do `source_id` and `collection_id`, so a replayed playlist track is still
+  removable by that playlist's link, alongside the tracks the original paste queued
+  ([Remove matching](#remove-matching)). `user_input` already reached it at ORIGIN
+  before the ids existed; this only widens the same overlap.
 - **A paused song comes back playing**, on `-play`'s precedent ("`-play` means
   play") and `-skip`'s: the ask is for the song to sound.
   Nothing sets `start_paused`, so the flag keeps its single `--now` producer.
@@ -772,6 +776,49 @@ field HDELs everything else at song end and writes the next song's fields withou
 value can outlive the song it describes — recovery reads it only when that url equals
 `current_song_url`, which every build writes. An in-flight `-play` carries its parse on
 `PlayRequest.source`, so a removal never parses a query twice.
+
+#### Remove matching
+
+**A link removes the narrowest thing it names.** `remove_matcher()` parses one `-remove`
+argument into a `RemoveNeedle` — the text as the queue folds it, plus the two ids the link
+named — and every candidate is scored against it. The tiers, in precedence order:
+
+| Tier | Needle | A candidate matches when |
+|---|---|---|
+| `ORIGIN` | anything | its `user_input` equals the needle under the queue's fold: whitespace collapsed, Discord's wrappers and quotes stripped, text casefolded, ids not |
+| `ITEM_IN_COLLECTION` | a link naming a song INSIDE an expanding collection (`watch?v=V&list=L`) | `collection_id == L` and (`source_id == V` or `played_id == V`) |
+| `COLLECTION` | a link naming only a collection | `collection_id` equals the needle's |
+| `ITEM` | any other link | `source_id` equals the needle's, or `played_id` does, or `webpage_url` equals the needle exactly |
+
+The removal runs at **the best tier any candidate reached**, and takes only the candidates
+that reach it. The rules around the table:
+
+- **A song link never falls through to `COLLECTION`.** A needle with both ids tries
+  `ITEM_IN_COLLECTION`, then `ITEM`; nothing is ever removed at `COLLECTION` for it.
+- **A text needle has only `ORIGIN`** — today's search match, so a partial search still
+  removes nothing.
+- **An empty id never matches**, on either side: two unstamped items share `""`.
+- **`ITEM` reaches unstamped items too.** `played_id` and the literal `webpage_url` compare
+  read a field every resolved item has, so an entry queued before the identity fields
+  existed loses only the two id legs. `played_id` parses a URL, so it is read only for an
+  item whose URL holds the needle's id at all.
+- **A link that parses but names no id** (`youtube.com/@channel`, a refused Spotify link)
+  reaches `ORIGIN` and `ITEM`'s literal leg only.
+
+**Candidates.** The pending items, which are the only ones that can be removed; the claimed
+ones (the prefetch's head and the loop's own claim); the playing song, through the
+`QueueObject` it holds; and each in-flight `-play`, scored on its query and its
+`PlayRequest.source`. One that cannot be removed still keeps a weaker tier from firing —
+that is what stops a song's link from removing a separately queued copy while the playlist
+it names is still loading or playing. A request is scored at `ORIGIN`, at `COLLECTION` when
+the needle names a list alone, and at `ITEM` only when it names one item and no collection;
+never at `ITEM_IN_COLLECTION`, because what it will insert is what it has not resolved yet.
+
+**One state of the world.** `commands/remove.py` scores the requests (`PlayRegistry.scan`,
+a read that drops nothing), the queue, the playing song and the prefetch with **no await
+between them**, so the tier it decides on is one snapshot. It then drops the requests that
+reach that tier and calls `queue_remove(needle, tier)`, which settles the prefetch only when
+the claimed head matches THERE, and judges an item queued since the score by the same tier.
 
 `test_yt_dlp_reads_the_same_video_id` compares the video id with `YoutubeIE.get_temp_id` on
 canonical links only. A disagreement is an xfail rather than a failure, since a yt-dlp bump
@@ -1062,7 +1109,7 @@ Every mutation that touches the Redis mirror (put, clear, shuffle, remove, `fini
 
 - **Shuffle**: islices the pending tail under the mutex, `random.shuffle`, re-enqueues, rebuilds the mirror. Returns a `ShuffleOutcome` enum. The too-few guard counts `display_size()`, the number `-queue` and `-debug` render, so a refusal quoting 4 cannot land on a queue the user sees four songs in — only the pending tail is reordered, but a claimed head still counts toward the threshold.
 - **Clear**: empties the deque, resets the cursor, bumps the generation, returns the removed titles for the report embed. Those two are the whole invalidation signal — a prefetched song the loop holds is discarded because its commit finds nothing claimed. There is no cleared-flag; one existed and was read a whole song too late.
-- **Remove**: takes a **predicate** (`RemoveMatcher`), not a URL, and returns a `RemoveOutcome` — the removed items, their 1-based positions, and the `RemoveMode` that matched. The items are in it because a removed entry can be the last record of a song that already played (`MusicPlayer._flush_played`). The policy lives in `remove_matcher()` beside the class rather than inside it, so it is testable without a queue.
+- **Remove**: takes a **needle and the tier to run at** (`RemoveNeedle`, `RemoveMode`), not a URL, and returns a `RemoveOutcome` — the removed items, their 1-based positions, and the `RemoveMode` that matched. The items are in it because a removed entry can be the last record of a song that already played (`MusicPlayer._flush_played`). The policy lives in `remove_matcher()` beside the class rather than inside it, so it is testable without a queue.
 
 **One writer for the mirror.** `_write_mirror(items, *, removed=())` owns the rebuild-vs-delete-vs-LREM choice for all three bulk mutations; before, each of them inlined its own copy and they disagreed about the empty case. Empty means `DELETE`, not skip — a queue whose every persisted entry just went would otherwise leave the old list behind for the next restore to find. The rebuild is `MULTI/EXEC` (`DEL` + `RPUSH` atomically, so a concurrent LPOP never sees an empty-key window).
 
@@ -1696,10 +1743,11 @@ inherits one rather than inventing one at merge, where two mechanisms would both
 Two questions this deliberately leaves to the branch, with the constraint each answer
 has to meet. **What the page-1 confirmation may claim**, given `playlist_count` is
 extractor-dependent and `None` on a channel page under a bounded call — whatever it
-says must stay true after a mid-stream `-clear`, which rules out a bare total. And
-**what `-remove <link>` means against a running stream**, which is the one input that
-names a collection in both states at once: tracks already queued, and more still
-coming.
+says must stay true after a mid-stream `-clear`, which rules out a bare total.
+
+What `-remove <link>` means against a running stream is settled: a collection link
+scores the tracks already queued and the request still resolving at the same tier, and
+takes both ([Remove matching](#remove-matching)).
 
 Per-guild in-memory state is shard-safe — a guild lives on exactly one shard — so none
 of this reaches for Redis coordination. The exclusion is a rolling deploy, where two

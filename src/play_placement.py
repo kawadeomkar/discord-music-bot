@@ -667,6 +667,20 @@ class PlayRegistry:
             if req.mp is mp and not req.placed:
                 req.settled.set()
 
+    def scan(
+        self,
+        guild_id: int,
+        matches: Callable[[PlayRequest], bool] = lambda _r: True,
+    ) -> list[PlayRequest]:
+        """The guild's resolving requests, READ and left alone — `-remove` scores
+        them before it knows which tier it removes at, and a request it decides
+        against must keep resolving. Synchronous, like inflight(), so the two see
+        one state of the world."""
+        plays = self._guilds.get(guild_id)
+        if plays is None:
+            return []
+        return [r for r in plays.inflight if not r.placed and matches(r)]
+
     def inflight(
         self,
         guild_id: int,

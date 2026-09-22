@@ -17,7 +17,7 @@ import discord
 from discord.ext import commands
 from discord.utils import MISSING as _DISCORD_MISSING
 
-from src.guild_queue import GuildQueue
+from src.guild_queue import GuildQueue, RemoveMode, RemoveOutcome, remove_matcher
 from src.guild_state import Analytics, GuildConfig
 from src.redis_client import GuildRedisStore, iter_guild_configs
 from src.settings import GuildSettings
@@ -447,6 +447,32 @@ def add_settings_state(cog: Any) -> None:
     cog.guild_settings = GuildSettings(cog)
     cog._hydrate_retries = set()
     cog._orphan_sweep_claimed = False
+
+
+async def remove_by(
+    queue: GuildQueue, needle: str, tier: Optional[RemoveMode] = None
+) -> RemoveOutcome:
+    """`GuildQueue.remove` driven the way the command drives it: score the queue
+    for the tier, then remove at it. `tier` forces one, for a test about a tier
+    this queue alone would not have chosen (the command scores the playing song
+    and the requests still resolving too)."""
+    parsed = remove_matcher(needle)
+    scored = tier if tier is not None else queue.best_tier(parsed)
+    # ITEM when nothing matched: the tier is unused, and the command would not
+    # have called remove() at all.
+    return await queue.remove(parsed, scored if scored is not None else RemoveMode.ITEM)
+
+
+async def player_remove(
+    mp: Any, needle: str, tier: Optional[RemoveMode] = None
+) -> RemoveOutcome:
+    """`MusicPlayer.queue_remove` driven the way the command drives it, scoring
+    the whole guild — queue, playing song and prefetch — for the tier."""
+    parsed = remove_matcher(needle)
+    scored = tier if tier is not None else mp.removal_tier(parsed)
+    return await mp.queue_remove(
+        parsed, scored if scored is not None else RemoveMode.ITEM
+    )
 
 
 def members(cls: type) -> set[str]:

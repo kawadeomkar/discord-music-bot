@@ -11,7 +11,7 @@ from discord.ext import commands
 
 from src.guild_state import DEFAULT_ALONE_TIMEOUT_SECS, ConfigField
 from src.settings import card_name, format_value, server_spec
-from src.util import notice_embed
+from src.util import EMBED_FIELD_LIMIT, notice_embed, truncate
 
 HELP_COLOR = discord.Color.blurple()
 
@@ -258,9 +258,15 @@ class MusicHelpCommand(commands.HelpCommand):
             ),
             inline=False,
         )
+        # Truncated because an over-length field value 400s the whole send, which
+        # would answer `-help <command>` with "Command failed" and nothing else.
+        # test_every_command_has_help_metadata holds the copy itself under the cap;
+        # this is what keeps a miss there from reaching a user.
         embed.add_field(
             name="DESCRIPTION",
-            value=command.help or command.brief or "no description",
+            value=truncate(
+                command.help or command.brief or "no description", EMBED_FIELD_LIMIT
+            ),
             inline=False,
         )
         examples: list[str] = extras.get("examples", [])
@@ -268,7 +274,9 @@ class MusicHelpCommand(commands.HelpCommand):
             embed.add_field(name="EXAMPLES", value=self._fence(examples), inline=False)
         note: Optional[str] = extras.get("note")
         if note:
-            embed.add_field(name="NOTES", value=note, inline=False)
+            embed.add_field(
+                name="NOTES", value=truncate(note, EMBED_FIELD_LIMIT), inline=False
+            )
         embed.set_footer(text=f"{category} · {prefix}help for the full command list")
         await self.context.send(embed=embed)
 

@@ -17,6 +17,36 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.54.0 — 2026-09-24
+
+**`-remove` matches differently: a link now removes the narrowest thing it names.** No
+configuration, no data migration, and a rollback is only a redeploy — a queued entry from
+this version reads back on the old one.
+
+- **A song's own link removes that song however it was spelled.** `youtu.be/<video>`,
+  `m.youtube.com`, `/shorts/`, a `?si=` or `&t=` copy, or the full `watch?v=` link all
+  reach the same queued song. So does a Spotify track link against the song it resolved
+  to, and the link `-queue` shows against a song queued from a short or api link.
+- **A song link copied out of a playlist takes that one track.** `watch?v=<video>&list=<id>`
+  — what YouTube's playlist panel copies — used to remove nothing; it now removes that
+  track and says how many more of the playlist are still queued.
+- **The exact text or link you queued with still removes that request alone.** The undo the
+  bot prints after `-play --now <playlist>` takes out that paste, not another person's copy
+  of the same playlist and not the interrupted song's resume tail.
+- **A collection link removes everything queued from that collection**, across pastes and
+  requesters, and the reply names them.
+- **A `-play` still being looked up is dropped only at the tier that matched.** One song's
+  link no longer cancels a playlist that is still loading; the playlist's own link does.
+- **The song playing or starting is never removed.** When that is what the argument named,
+  the reply says so and points at `-skip`.
+
+Songs queued **before** this version keep everything that needs no stamp: what you typed,
+the link `-queue` shows, and any spelling of a YouTube video's link, which is read from the
+link the song plays. What they cannot answer is a Spotify or short link against the song it
+resolved to, or a collection link spelled differently from the paste — for those, use the
+link `-queue` shows, or re-paste the original. Each identity rides the queue entry, adding
+about 80 bytes to a stamped track.
+
 ## 2.53.4 — 2026-09-26
 
 **Crash recovery keeps the flags of the song that was actually playing.** The parked entry's

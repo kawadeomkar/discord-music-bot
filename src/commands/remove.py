@@ -1,23 +1,27 @@
-"""`-remove` — drop queued songs matching what the user typed, and say which went."""
+"""`-remove` — drop the queued songs a link or a search names, and say which went."""
 
 from typing import TYPE_CHECKING, Optional
 
 import discord
 from discord.ext import commands
+from opentelemetry import trace
 
 from src.guild_queue import (
     RemoveMode,
+    RemoveNeedle,
     RemoveOutcome,
+    best_tier,
     item_label,
-    matches_origin,
+    remove_matcher,
 )
 from src.musicplayer import MusicPlayer
-from src.play_placement import play_key
-from src.sources import QUERY_SOURCE_SEARCH
+from src.play_placement import PlayRequest, play_key
+from src.sources import URLSource, unquote_argument, youtube_playlist_url
 from src.util import (
     ECHO_ROW_MAX,
     EMBED_FIELD_LIMIT,
     QUEUE_MESSAGE_ROWS_PLUS_ONE,
+    get_logger,
     notice_embed,
     pluralize,
     queue_message,
@@ -31,9 +35,27 @@ if TYPE_CHECKING:
     # is only named in annotations. Same guard recovery.py and musicplayer.py use.
     from src.musicbot import MusicBot
 
+log = get_logger(__name__)
+
 
 # The most dropped positions worth spelling out.
 _MAX_SHOWN_POSITIONS = 60
+
+# What each kind of link names, for a reply that says what it looked for. A
+# search names no item, so it never reaches these.
+_WHAT_IT_NAMES = {
+    URLSource.YOUTUBE: "that YouTube video",
+    URLSource.SPOTIFY: "that Spotify track",
+    URLSource.SOUNDCLOUD: "that SoundCloud track",
+    URLSource.OTHER: "that link",
+}
+
+# The service a link belongs to, for the ORIGIN reply that names what was typed.
+_SERVICE = {
+    URLSource.YOUTUBE: "YouTube ",
+    URLSource.SPOTIFY: "Spotify ",
+    URLSource.SOUNDCLOUD: "SoundCloud ",
+}
 
 
 def _field(value: str) -> str:
@@ -42,59 +64,169 @@ def _field(value: str) -> str:
     return truncate(value, EMBED_FIELD_LIMIT)
 
 
-def _matched_label(outcome: RemoveOutcome, needle: str) -> str:
-    """How the removal matched, for the reply's "Matched" field. An origin
-    match names which of the user's inputs did it."""
+def _what_it_names(needle: RemoveNeedle) -> str:
+    """The thing the needle points at, in a reply's own words: the collection when
+    it names one alone, else the item."""
+    if needle.noun and not needle.source_id:
+        return f"that {needle.noun}"
+    return _WHAT_IT_NAMES.get(needle.kind, "that link")
+
+
+def _requester_names(outcome: RemoveOutcome) -> str:
+    """ " (queued by @A and @B)" when one collection link took out more than one
+    person's paste, and "" when they are all one person's — which is every
+    ordinary removal."""
+    seen: list[str] = []
+    for item in outcome.removed:
+        mention = item.requester.mention
+        if mention not in seen:
+            seen.append(mention)
+    if len(seen) < 2:
+        return ""
+    return f" (queued by {', '.join(seen[:-1])} and {seen[-1]})"
+
+
+def _matched_label(outcome: RemoveOutcome, needle: RemoveNeedle) -> str:
+    """How the removal matched, for the reply's "Matched" field: the tier in the
+    user's own terms, so a song link that took one track out of a playlist reads
+    differently from the playlist link that emptied it."""
     # Not a code span: inside one Discord renders safe_label's backslashes literally.
-    shown = echo(needle)
-    if outcome.mode is not RemoveMode.ORIGIN:
-        return shown
-    kinds = {item.query_source for item in outcome.removed if item.query_source}
-    # Only when every removed item agrees.
-    kind = kinds.pop() if len(kinds) == 1 else ""
+    shown = echo(needle.text)
     them = "them" if len(outcome.removed) > 1 else "it"
-    if kind == QUERY_SOURCE_SEARCH:
-        return f"{shown} — the search you queued {them} with"
-    return f"{shown} — the {kind + ' ' if kind else ''}link you queued {them} with"
+    if outcome.mode is RemoveMode.ORIGIN:
+        if needle.kind is URLSource.SEARCH:
+            return f"{shown} — the search you queued {them} with"
+        service = _SERVICE.get(needle.kind, "")
+        return f"{shown} — the {service}link you queued {them} with"
+    if outcome.mode is RemoveMode.ITEM_IN_COLLECTION:
+        return f"{shown} — that song from the {needle.noun}"
+    if outcome.mode is RemoveMode.COLLECTION:
+        return f"{shown} — that {needle.noun}{_requester_names(outcome)}"
+    return f"{shown} — {_what_it_names(needle)}, wherever it was queued from"
+
+
+def _still_queued(outcome: RemoveOutcome, needle: RemoveNeedle) -> str:
+    """The line under an ITEM_IN_COLLECTION removal that offers the whole
+    collection, since a song's link deliberately took only the song."""
+    left = outcome.collection_left
+    if not left or outcome.mode is not RemoveMode.ITEM_IN_COLLECTION:
+        return ""
+    link = youtube_playlist_url(needle.collection_id)
+    return (
+        f"\n\n{left} more from that {needle.noun} {pluralize(left, 'is', 'are')} "
+        f"still queued — `-remove {link}` removes them all."
+    )
+
+
+def _blocked_line(outcome: RemoveOutcome) -> str:
+    """What matched but could not be removed. A claimed song is the one Redis
+    LPOPs next, so neither it nor the playing song is ever taken out from under
+    the loop."""
+    if outcome.blocked == "playing":
+        return "\n\nThat's playing now; `-skip` stops it."
+    if outcome.blocked == "claimed":
+        return "\n\nThat song is starting now; `-skip` once it plays."
+    return ""
+
+
+def _no_match_line(needle: RemoveNeedle) -> str:
+    """Why nothing went, in terms of what was looked for: a link says what it
+    named, and a search says it matched no ask."""
+    if needle.kind is URLSource.SEARCH:
+        return f"No queued song was asked for with: {echo(needle.text)}"
+    if needle.noun and not needle.source_id:
+        return f"Nothing queued came from that {needle.noun}: {echo(needle.text)}"
+    return f"No queued song is {_what_it_names(needle)}: {echo(needle.text)}"
+
+
+def _record(
+    needle: RemoveNeedle,
+    tier: Optional[RemoveMode],
+    outcome: Optional[RemoveOutcome],
+    dropped: list[PlayRequest],
+) -> None:
+    """One span and one log line per removal. `unstamped` is what says when the
+    entries queued before the identity fields existed are finally gone."""
+    removed = outcome.removed if outcome is not None else []
+    unstamped = sum(1 for i in removed if not i.source_id and not i.collection_id)
+    attributes = {
+        "remove.tier": tier.value if tier is not None else "none",
+        "remove.count": len(removed),
+        "remove.needle_kind": needle.kind.value,
+        "remove.unstamped_hits": unstamped,
+        "remove.inflight_dropped": len(dropped),
+        "remove.blocked": (
+            outcome.blocked if outcome is not None and outcome.blocked else "none"
+        ),
+        "remove.prefetch_settled": (
+            outcome.prefetch_settled if outcome is not None else False
+        ),
+    }
+    span = trace.get_current_span()
+    for key, value in attributes.items():
+        span.set_attribute(key, value)
+    log.info(
+        "-remove: " + ", ".join(f"{k.split('.')[1]}={v}" for k, v in attributes.items())
+    )
 
 
 async def run(
     ctx: commands.Context, needle: Optional[str], *, mp: MusicPlayer, cog: MusicBot
 ) -> None:
-    """`-remove` — drop every queued song matching a link or the text it was queued
-    with, then report the positions that went and the queue that is left."""
+    """`-remove` — drop every queued song the argument names, at the one tier it
+    names them: the exact ask, one song of a collection, a whole collection, or a
+    song wherever it was queued. Then report the positions that went and the queue
+    that is left."""
     if needle is None:
         await ctx.send(
             embed=notice_embed(
                 "`-remove <link or search text>` — removes every queued "
-                "song that matches. Give it the YouTube link from the "
-                "**Now Playing** card, or the search text or link you "
-                "queued with; a collection link removes every track it "
-                "added.",
+                "song that matches. Give it the link from the **Now Playing** "
+                "card or `-queue`, the text or link you queued with, or a "
+                "collection link to remove every track it added.",
                 discord.Color.blue(),
             )
         )
         return
     if not await await_restore(ctx, mp):
         return
-    # Matched the way the queue matches — a link literally, text case-folded
-    # — so one argument takes out the pending request and the queued song.
-    dropped = cog._plays.inflight(
-        play_key(ctx), "remove", lambda r: matches_origin(needle, r.query)
-    )
-    outcome = await mp.queue_remove(needle)
+    # Unquoted like -play's own argument: discord.py hands a quoted search through
+    # with its quotes, and `-remove "some song"` has to reach what -play queued.
+    parsed = remove_matcher(unquote_argument(needle))
+    key = play_key(ctx)
+
+    # Scored with no await in between, so the tier is one state of the world: the
+    # requests still resolving, then the queue, the playing song and the prefetch.
+    def ask_tier(request: PlayRequest) -> Optional[RemoveMode]:
+        return parsed.tier_of_ask(request.query, request.source)
+
+    scored = cog._plays.scan(key, lambda r: ask_tier(r) is not None)
+    tier = best_tier([ask_tier(r) for r in scored] + [mp.removal_tier(parsed)])
+
+    if tier is None:
+        _record(parsed, None, None, [])
+        await send_embed(ctx, "", _no_match_line(parsed), discord.Color.red())
+        return
+    # Only the requests that reach the removal's own tier: a song's link never
+    # cancels a collection that is still loading.
+    dropped = cog._plays.inflight(key, "remove", lambda r: ask_tier(r) is tier)
+    outcome = await mp.queue_remove(parsed, tier)
+    _record(parsed, tier, outcome, dropped)
     positions = outcome.positions
     if not positions:
+        stopped = (
+            f"Stopped {len(dropped)} {pluralize(len(dropped), 'request')} that "
+            f"{pluralize(len(dropped), 'was', 'were')} still loading."
+            if dropped
+            else _no_match_line(parsed)
+        )
         await send_embed(
             ctx,
             "",
-            (
-                f"No queued songs found matching: {echo(needle)}"
-                if not dropped
-                else f"Nothing queued matched {echo(needle)} yet — "
-                "it was still being looked up."
-            ),
-            discord.Color.red() if not dropped else discord.Color.orange(),
+            stopped + _blocked_line(outcome),
+            discord.Color.orange()
+            if dropped or outcome.blocked
+            else discord.Color.red(),
             fields=dropped_request_field(dropped),
         )
         return
@@ -110,10 +242,10 @@ async def run(
     await send_embed(
         ctx,
         f"Removed {count} {noun} from the queue",
-        "",
+        _still_queued(outcome, parsed) + _blocked_line(outcome),
         discord.Color.orange(),
         fields=[
-            ("Matched", _field(_matched_label(outcome, needle)), False),
+            ("Matched", _field(_matched_label(outcome, parsed)), False),
             (f"{pos_label} removed", _field(pos_str), False),
             # Titles, like -clear: there is no undo, so a bare count cannot
             # tell whether it took what the user meant.
@@ -130,6 +262,7 @@ async def run(
                 ),
                 False,
             ),
+            *(dropped_request_field(dropped) or []),
         ],
     )
     await ctx.send(embed=mp.queue_embed())
