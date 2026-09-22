@@ -89,7 +89,7 @@ class StateField:
     CURRENT_SONG_QUEUE_POSITION: Final[str] = "current_song_queue_position"
     CURRENT_SONG_QUERY_SOURCE: Final[str] = "current_song_query_source"
     # What the user typed, so -remove <collection link> can take out a
-    # crash-recovered head.
+    # crash-recovered head. Its two ids ride the CURRENT_SONG blob.
     CURRENT_SONG_USER_INPUT: Final[str] = "current_song_user_input"
     # The parked song as one SongQueueEntry blob, the shape its queue entry had.
     # The prefixed fields below are dual-written beside it for one release and win
@@ -225,6 +225,18 @@ _PARKED_FIELDS: Final[tuple[str, ...]] = (
     "user_input",
     "played_at",
 )
+
+
+def _identity_fields(source_id: str, collection_id: str) -> dict[str, str]:
+    """The identity keys to write, omitting each empty one. An unstamped entry
+    round-trips byte-identical this way, so an LREM keeps hitting entries queued
+    before the fields existed — see QueueEntryField.SOURCE_ID."""
+    fields: dict[str, str] = {}
+    if source_id:
+        fields[QueueEntryField.SOURCE_ID] = source_id
+    if collection_id:
+        fields[QueueEntryField.COLLECTION_ID] = collection_id
+    return fields
 
 
 def _parked_fields(raw: dict[bytes, bytes], url: str) -> SongQueueEntry:
@@ -691,6 +703,12 @@ class QueueEntryField:
     NP_MESSAGE_ID: Final[str] = "np_message_id"
     NP_CHANNEL_ID: Final[str] = "np_channel_id"
     NP_DEDICATED: Final[str] = "np_dedicated"
+    # What the ask NAMED, on both entry types. Written ONLY when non-empty, the
+    # one exception to writing every field: an entry queued before they existed
+    # has to serialize to the bytes already on the list, or its LREM misses it
+    # and the whole mirror is rebuilt. Absent → "".
+    SOURCE_ID: Final[str] = "source_id"
+    COLLECTION_ID: Final[str] = "collection_id"
     # "ytsource" entries
     YTSEARCH: Final[str] = "ytsearch"
     URL: Final[str] = "url"
@@ -734,6 +752,10 @@ class SongQueueEntry:
     # interrupted by an interjection or recovered from a crash records the start
     # of the play, not of its last fragment.
     played_at: float = 0.0
+    # What the ask named (QueueEntryField.SOURCE_ID). "" = a search, or a link
+    # naming neither.
+    source_id: str = ""
+    collection_id: str = ""
     # The interrupted fragment's frozen NP card. The live np_host_ref cannot be
     # serialized, so a rehydrated tail can only DELETE a dedicated card.
     np_message_id: int = 0
@@ -759,6 +781,8 @@ class SongQueueEntry:
             queued_at=item.analytics.queued_at,
             queue_position=item.analytics.queue_position,
             query_source=item.query_source,
+            source_id=item.source_id,
+            collection_id=item.collection_id,
             played_at=item.played_at,
             np_message_id=item.np_message_id,
             np_channel_id=item.np_channel_id,
@@ -807,31 +831,32 @@ class SongQueueEntry:
 
     def to_redis(self) -> bytes:
         """Serialize to the wire format; the table pins the schema to
-        QueueEntryField, not to attribute names."""
-        return orjson.dumps(
-            {
-                QueueEntryField.TYPE: _ENTRY_TYPE_SONG,
-                QueueEntryField.WEBPAGE_URL: self.webpage_url,
-                QueueEntryField.TITLE: self.title,
-                QueueEntryField.REQUESTER_ID: self.requester_id,
-                QueueEntryField.TS: self.ts,
-                QueueEntryField.USER_INPUT: self.user_input,
-                QueueEntryField.DURATION: self.duration,
-                QueueEntryField.UPLOADER: self.uploader,
-                QueueEntryField.THUMBNAIL: self.thumbnail,
-                QueueEntryField.PERSISTED: self.persisted,
-                QueueEntryField.INTERJECTED: self.interjected,
-                QueueEntryField.IS_RESUME: self.is_resume,
-                QueueEntryField.START_PAUSED: self.start_paused,
-                QueueEntryField.QUEUED_AT: self.queued_at,
-                QueueEntryField.QUEUE_POSITION: self.queue_position,
-                QueueEntryField.QUERY_SOURCE: self.query_source,
-                QueueEntryField.PLAYED_AT: self.played_at,
-                QueueEntryField.NP_MESSAGE_ID: self.np_message_id,
-                QueueEntryField.NP_CHANNEL_ID: self.np_channel_id,
-                QueueEntryField.NP_DEDICATED: self.np_dedicated,
-            }
-        )
+        QueueEntryField, not to attribute names. The two identity keys are the
+        exception to writing every field — see QueueEntryField.SOURCE_ID."""
+        fields: dict[str, object] = {
+            QueueEntryField.TYPE: _ENTRY_TYPE_SONG,
+            QueueEntryField.WEBPAGE_URL: self.webpage_url,
+            QueueEntryField.TITLE: self.title,
+            QueueEntryField.REQUESTER_ID: self.requester_id,
+            QueueEntryField.TS: self.ts,
+            QueueEntryField.USER_INPUT: self.user_input,
+            QueueEntryField.DURATION: self.duration,
+            QueueEntryField.UPLOADER: self.uploader,
+            QueueEntryField.THUMBNAIL: self.thumbnail,
+            QueueEntryField.PERSISTED: self.persisted,
+            QueueEntryField.INTERJECTED: self.interjected,
+            QueueEntryField.IS_RESUME: self.is_resume,
+            QueueEntryField.START_PAUSED: self.start_paused,
+            QueueEntryField.QUEUED_AT: self.queued_at,
+            QueueEntryField.QUEUE_POSITION: self.queue_position,
+            QueueEntryField.QUERY_SOURCE: self.query_source,
+            QueueEntryField.PLAYED_AT: self.played_at,
+            QueueEntryField.NP_MESSAGE_ID: self.np_message_id,
+            QueueEntryField.NP_CHANNEL_ID: self.np_channel_id,
+            QueueEntryField.NP_DEDICATED: self.np_dedicated,
+        }
+        fields.update(_identity_fields(self.source_id, self.collection_id))
+        return orjson.dumps(fields)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -862,6 +887,9 @@ class SearchQueueEntry:
     uploader: str | None = None
     duration: int | None = None
     webpage_url: str | None = None
+    # What the ask named (QueueEntryField.SOURCE_ID).
+    source_id: str = ""
+    collection_id: str = ""
 
     @classmethod
     def from_queue_object(cls, item: QueueObject) -> Self:
@@ -888,6 +916,8 @@ class SearchQueueEntry:
             uploader=item.uploader,
             duration=item.duration,
             webpage_url=item.webpage_url or None,
+            source_id=item.source_id,
+            collection_id=item.collection_id,
         )
 
     def to_redis(self) -> bytes:
@@ -914,6 +944,7 @@ class SearchQueueEntry:
         ):
             if value is not None:
                 fields[key] = value
+        fields.update(_identity_fields(self.source_id, self.collection_id))
         return orjson.dumps(fields)
 
 
@@ -938,6 +969,10 @@ def parse_queue_entry(data: bytes | str) -> QueueEntry | None:
                 queued_at=d.get(QueueEntryField.QUEUED_AT, 0.0),
                 queue_position=d.get(QueueEntryField.QUEUE_POSITION, 0),
                 query_source=d.get(QueueEntryField.QUERY_SOURCE, ""),
+                # `or ""`, not a default: an older build's rebuild can write these
+                # keys back as JSON null, which is not a str.
+                source_id=d.get(QueueEntryField.SOURCE_ID) or "",
+                collection_id=d.get(QueueEntryField.COLLECTION_ID) or "",
                 # No default: absent stays None, which is not requester 0.
                 requester_id=d.get(QueueEntryField.REQUESTER_ID),
                 title=d.get(QueueEntryField.TITLE),
@@ -961,6 +996,9 @@ def parse_queue_entry(data: bytes | str) -> QueueEntry | None:
             queued_at=d.get(QueueEntryField.QUEUED_AT, 0.0),
             queue_position=d.get(QueueEntryField.QUEUE_POSITION, 0),
             query_source=d.get(QueueEntryField.QUERY_SOURCE, ""),
+            # `or ""`: see the search branch above.
+            source_id=d.get(QueueEntryField.SOURCE_ID) or "",
+            collection_id=d.get(QueueEntryField.COLLECTION_ID) or "",
             played_at=d.get(QueueEntryField.PLAYED_AT, 0.0),
             np_message_id=d.get(QueueEntryField.NP_MESSAGE_ID, 0),
             np_channel_id=d.get(QueueEntryField.NP_CHANNEL_ID, 0),

@@ -742,6 +742,37 @@ The rules that keep an id honest:
   `is_from_webapp` and `sender_device` are dropped. Anything else can be access rather than
   noise, like Vimeo's `h=`.
 
+**Stamped once, at enqueue.** A queued item carries the same two fields, taken from the
+parse of what the user typed — never from what the resolve returned, because a Spotify link
+becomes a YouTube URL and a search becomes whatever YouTube ranked first. Every stamping
+helper (`yt_source`, `yt_playlist`, `_queue_object_from_identity`,
+`_queue_object_from_flat_entry`, `_searches_for`) takes the ids as keyword-only arguments
+with **no default**, so a new call site that forgets them fails pyright rather than writing
+a plausible `""`. Nothing is written into `ytdl:source`, `ytdl:playlist` or `SourceIdentity`:
+those entries are shared across asks, and a stored id would leak one ask's identity into
+another's.
+
+Two ids are read rather than stamped. A collection's tracks each carry the collection's id
+and their own: a YouTube walk reads each track's video id off the canonical `webpage_url`
+it returned, and a Spotify track's id comes out of the link its own walk row carries, which
+is already cached beside the title (a local file has no link and stamps `""`, removable by
+the collection link alone). And `QueueObject.played_id` is a property over `webpage_url`
+— what the item PLAYS as, which differs from what was asked for exactly when the ask was a
+search, a Spotify link or a short link.
+
+**At rest** both ids are written only when non-empty, the one exception to writing every
+field: an entry queued before they existed serializes byte-identically, so an LREM keeps
+hitting it and no removal during the rollout rebuilds the whole mirror. A JSON null reads
+back as `""`. `_rehydrate` interns `collection_id`, `user_input` and `query_source`, since a
+restored 10,000-track playlist repeats one value of each.
+
+The playing song's identity lives in the state hash as one `current_song_identity` value,
+`[url, source_id, collection_id]`. The url is the guard: a build that does not know the
+field HDELs everything else at song end and writes the next song's fields without it, so the
+value can outlive the song it describes — recovery reads it only when that url equals
+`current_song_url`, which every build writes. An in-flight `-play` carries its parse on
+`PlayRequest.source`, so a removal never parses a query twice.
+
 `test_yt_dlp_reads_the_same_video_id` compares the video id with `YoutubeIE.get_temp_id` on
 canonical links only. A disagreement is an xfail rather than a failure, since a yt-dlp bump
 is usually urgent and an id read differently need not change what plays.

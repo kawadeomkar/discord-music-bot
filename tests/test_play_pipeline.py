@@ -6,6 +6,7 @@ import pathlib
 import contextlib
 import inspect
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,7 @@ from src.musicplayer import MusicPlayer
 from src.play_placement import (
     PlaceResult,
     Placement,
+    PlayMode,
     PlayRequest,
     ResolveMode,
     resolve_mode_for,
@@ -48,7 +50,7 @@ from src.sources import (
     timestamp_warning,
 )
 from src.spotify import SpotifyPlaylist, SpotifyTrack
-from src.youtube import YTDL, QueueObject
+from src.youtube import YTDL, QueueObject, YoutubePlaylist
 from tests.helpers import (
     admit,
     command_callback,
@@ -1590,6 +1592,184 @@ class TestTimestampWarningReachesTheUser:
         assert "bogus" in said
 
 
+class TestIdentityIsStampedAtEnqueue:
+    """§4.3's table: what a queued item says the ask NAMED. The ids reach the
+    resolve as required keyword arguments, so a stamping site that forgets them
+    fails pyright; what these pin is that the right ones arrive — the parse's,
+    never the result's, since a Spotify link resolves to a YouTube URL and a
+    search resolves to whatever YouTube ranked first."""
+
+    @staticmethod
+    def _ids(spy: AsyncMock) -> tuple[str, str]:
+        assert spy.await_args is not None
+        return (
+            spy.await_args.kwargs["source_id"],
+            spy.await_args.kwargs["collection_id"],
+        )
+
+    async def _resolved(
+        self, source: Any, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> tuple[str, str]:
+        fake = QueueObject("https://yt.com/watch?v=resolved", "R", mock_ctx.author)
+        spy = AsyncMock(return_value=fake)
+        with patch("src.play_pipeline.YTDL.yt_source", new=spy):
+            await play_pipeline.queue_source(
+                mock_ctx,
+                source,
+                analytics=_ANALYTICS,
+                origin=_ORIGIN,
+                mode=ResolveMode.FLAT_OK,
+                cog=music_bot,
+            )
+        return self._ids(spy)
+
+    @pytest.mark.parametrize(
+        "typed, expected",
+        [
+            # A YouTube link -play queues as ONE video: the video id, and no
+            # collection even when the link carries a list.
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", ("dQw4w9WgXcQ", "")),
+            ("https://youtu.be/dQw4w9WgXcQ?t=30", ("dQw4w9WgXcQ", "")),
+            (
+                "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabc123",
+                ("dQw4w9WgXcQ", ""),
+            ),
+            # SoundCloud: a track, and a set, which queues its first track only.
+            ("https://soundcloud.com/user/slug", ("user/slug", "")),
+            ("https://soundcloud.com/user/sets/slug", ("user/sets/slug", "")),
+            # Any other site: the normalized page.
+            ("https://vimeo.com/12345", ("vimeo.com/12345", "")),
+            # A search names nothing.
+            ("never gonna give you up", ("", "")),
+        ],
+    )
+    async def test_a_parsed_input_stamps_what_it_named(
+        self,
+        typed: str,
+        expected: tuple[str, str],
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+    ) -> None:
+        assert await self._resolved(parse_input(typed), music_bot, mock_ctx) == expected
+
+    async def test_a_spotify_track_stamps_its_track_id(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The id of the LINK, not of the YouTube video the title resolves to —
+        which is the only thing `-remove <spotify track link>` can match."""
+        assert music_bot.spotify is not None
+        music_bot.spotify.track = AsyncMock(return_value="My Track Artist")
+        source = parse_input("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC")
+        assert await self._resolved(source, music_bot, mock_ctx) == (
+            "4uLU6hMCjMI75M1A2tKUQC",
+            "",
+        )
+
+    async def test_a_youtube_playlist_stamps_the_list_on_every_track(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The walk's own tracks carry the video id each resolved URL names, and
+        the list id the link named — so the link removes the playlist and one
+        song's link removes that song."""
+        source = parse_input("https://www.youtube.com/playlist?list=PLtest123")
+        with patch("src.play_pipeline.YTDL.yt_playlist", new=AsyncMock()) as walk:
+            walk.return_value = YoutubePlaylist(
+                title=None,
+                tracks=[
+                    QueueObject(
+                        "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                        "T1",
+                        mock_ctx.author,
+                        source_id="aaaaaaaaaaa",
+                        collection_id="PLtest123",
+                    )
+                ],
+                unavailable=0,
+            )
+            await play_pipeline.queue_source(
+                mock_ctx,
+                source,
+                analytics=_ANALYTICS,
+                origin=_ORIGIN,
+                mode=ResolveMode.FLAT_OK,
+                cog=music_bot,
+            )
+        assert walk.await_args is not None
+        assert walk.await_args.kwargs["collection_id"] == "PLtest123"
+
+    async def test_a_spotify_playlist_stamps_each_track_and_the_playlist(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        assert music_bot.spotify is not None
+        music_bot.spotify.playlist = AsyncMock(
+            return_value=_walk(["Song A", "Song B"], ["spA", "spB"])
+        )
+        source = parse_input("https://open.spotify.com/playlist/pid123")
+
+        result = await play_pipeline.queue_source(
+            mock_ctx,
+            source,
+            analytics=_ANALYTICS,
+            origin=_ORIGIN,
+            mode=ResolveMode.FLAT_OK,
+            cog=music_bot,
+        )
+
+        assert isinstance(result, ResolvedPlaylist)
+        assert [(t.source_id, t.collection_id) for t in result.tracks] == [
+            ("spA", "pid123"),
+            ("spB", "pid123"),
+        ]
+
+    async def test_a_local_file_in_a_spotify_playlist_stamps_no_track_id(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A local file has a name and no id: it is queued as a search like any
+        other track, and only the collection link can take it out."""
+        assert music_bot.spotify is not None
+        music_bot.spotify.playlist = AsyncMock(
+            return_value=_walk(["Local Thing", "Song B"], ["", "spB"])
+        )
+        source = parse_input("https://open.spotify.com/playlist/pid123")
+
+        result = await play_pipeline.queue_source(
+            mock_ctx,
+            source,
+            analytics=_ANALYTICS,
+            origin=_ORIGIN,
+            mode=ResolveMode.FLAT_OK,
+            cog=music_bot,
+        )
+
+        assert isinstance(result, ResolvedPlaylist)
+        assert [(t.source_id, t.collection_id) for t in result.tracks] == [
+            ("", "pid123"),
+            ("spB", "pid123"),
+        ]
+
+    async def test_the_interjection_head_keeps_the_ask_its_tail_carries(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """`--now` resolves the head through the full path and leaves the rest as
+        searches; all of them are one ask, so the head is stamped like its tail."""
+        assert music_bot.spotify is not None
+        music_bot.spotify.playlist = AsyncMock(
+            return_value=_walk(["Song A", "Song B"], ["spA", "spB"])
+        )
+        head = QueueObject("https://yt.com/watch?v=1", "Song A", mock_ctx.author)
+        spy = AsyncMock(return_value=head)
+        with patch("src.play_pipeline.YTDL.yt_source", new=spy):
+            _, rest = await play_pipeline._resolve_interjection_source(
+                mock_ctx,
+                parse_input("https://open.spotify.com/playlist/pid123"),
+                origin=_ORIGIN,
+                cog=music_bot,
+            )
+
+        assert self._ids(spy) == ("spA", "pid123")
+        assert [(t.source_id, t.collection_id) for t in rest] == [("spB", "pid123")]
+
+
 class TestQuerySourceClassification:
     """Every path from parsed input to an enqueueable object hands the token to
     the extraction call, which REQUIRES it. yt_source cannot derive it: it is
@@ -2204,6 +2384,7 @@ class TestSpotifyDisabled:
             query_source="",
             analytics=_ANALYTICS,
             user_input=_ORIGIN,
+            collection_id="PLtest123",
             redis=music_bot.redis,
             on_progress=None,
             pool_slot=None,
@@ -2290,10 +2471,39 @@ class TestSpotifyDisabled:
             query_source="",
             analytics=_ANALYTICS,
             user_input=_ORIGIN,
+            collection_id="RDXfHbPIx42uo",
             redis=music_bot.redis,
             on_progress=None,
             pool_slot=None,
         )
+
+
+class TestTheInterjectionStampsItsAsk:
+    """`-remove` scores an in-flight `-play` off `PlayRequest.source`. An
+    interjection is in flight as long as any other request and resolves its own
+    input, so it makes the same stamp."""
+
+    async def test_the_parse_lands_on_the_request_before_the_resolve(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """Before, not after: a removal arriving mid-resolve is exactly the case
+        the field exists for, and an unstamped request is reachable only by a
+        byte-identical paste."""
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        req = music_bot._plays.register(
+            mock_ctx, query=url, mp=MagicMock(), mode=PlayMode.NOW
+        )
+        assert req.source is None
+        with patch.object(
+            play_pipeline, "_resolve_interjection_source", side_effect=RuntimeError
+        ):
+            with pytest.raises(RuntimeError):
+                await play_pipeline.interject_flow(
+                    mock_ctx, url, MagicMock(), MagicMock(), req, cog=music_bot
+                )
+
+        assert isinstance(req.source, YTSource)
+        assert req.source.source_id == "dQw4w9WgXcQ"
 
 
 class TestInterjectionCollectionHandling:
@@ -2774,6 +2984,29 @@ class TestCollectionNote:
         assert url not in note
 
 
+def _walk(titles: list[str], ids: list[str] | None = None) -> SpotifyPlaylist:
+    """A finished Spotify walk over `titles`, each row linking the track id asked
+    for — an id per track unless the test supplies its own (a local file has none,
+    and its row carries no link)."""
+    track_ids = ids if ids is not None else [f"sp{i}" for i in range(len(titles))]
+    return SpotifyPlaylist(
+        name="A Playlist",
+        titles=titles,
+        tracks=[
+            SpotifyTrack(
+                name=title,
+                artists=[],
+                duration_secs=None,
+                url=f"https://open.spotify.com/track/{tid}" if tid else None,
+            )
+            for title, tid in zip(titles, track_ids)
+        ],
+        duration_secs=0,
+        duration_partial=False,
+        unavailable=0,
+    )
+
+
 class TestSearchesForAPlaylist:
     """What a Spotify playlist is queued as. These were sources.py's tests, back
     when the same shape was a YTSource: the ask is set here because this is the
@@ -2794,6 +3027,7 @@ class TestSearchesForAPlaylist:
             analytics=self._ASK,
             origin=self._ORIGIN_LINK,
             rows=rows,
+            collection_id="pl123",
         )
 
     async def test_every_title_becomes_a_search_to_resolve(self) -> None:
@@ -2805,6 +3039,21 @@ class TestSearchesForAPlaylist:
             ("", "ytsearch:Bohemian Rhapsody", ""),
         ]
         assert all(t.unresolved for t in tracks)
+
+    async def test_a_row_with_no_artists_has_no_byline(self) -> None:
+        """What a local file added to a playlist gives: an empty artist list is a
+        missing byline, not an empty one a listing would render as a blank line."""
+        rows = [
+            SpotifyTrack(name="Local File", artists=[], duration_secs=None, url=None),
+            SpotifyTrack(
+                name="Real Track",
+                artists=["Someone"],
+                duration_secs=None,
+                url="https://open.spotify.com/track/sp1",
+            ),
+        ]
+        tracks = await self._built(["Local File", "Real Track"], rows=rows)
+        assert [t.uploader for t in tracks] == [None, "Someone"]
 
     async def test_a_walks_rows_become_the_items_display_fields(self) -> None:
         """What a listing shows until the resolve lands, paired index for index."""
@@ -2894,6 +3143,48 @@ class TestSearchesForAPlaylist:
         tracks = await self._built(["song one", "song two"])
         assert [t.query_source for t in tracks] == [QUERY_SOURCE_SPOTIFY] * 2
 
+    async def test_each_track_is_stamped_from_its_own_rows_link(self) -> None:
+        """The track id comes off the row's own link, so the ids cannot slide by
+        one; a row Spotify gave no link for stamps "" and stays removable by the
+        collection link the whole walk shares."""
+        rows = _walk(["a", "b", "c"], ["sp1", "", "sp3"]).tracks
+        tracks = await self._built(["a", "b", "c"], rows=rows)
+        assert [(t.source_id, t.collection_id) for t in tracks] == [
+            ("sp1", "pl123"),
+            ("", "pl123"),
+            ("sp3", "pl123"),
+        ]
+
+    async def test_a_row_linking_anything_but_a_track_stamps_nothing(self) -> None:
+        """One odd row must not fail a 10,000-track enqueue, and the collection
+        link still removes it."""
+        rows = [
+            replace(
+                _walk(["a"]).tracks[0],
+                url="https://open.spotify.com/artist/4tZwfgrHOc3mvqYlEYSur",
+            ),
+            replace(
+                _walk(["b"]).tracks[0],
+                url="https://open.spotify.com/track/sp9?si=abc123",
+            ),
+        ]
+        tracks = await self._built(["a", "b"], rows=rows)
+        assert [t.source_id for t in tracks] == ["", "sp9"]
+
+    async def test_the_rows_link_is_read_without_parsing_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`parse_input` runs once per ASK. Reaching it once per track put a URL
+        parse and a log line on every row of a 10,000-track walk, inside a pass
+        that yields once a chunk."""
+        monkeypatch.setattr(
+            play_pipeline,
+            "parse_input",
+            MagicMock(side_effect=AssertionError("parsed a walk row")),
+        )
+        tracks = await self._built(["a", "b"], rows=_walk(["a", "b"]).tracks)
+        assert [t.source_id for t in tracks] == ["sp0", "sp1"]
+
     async def test_built_a_chunk_per_loop_turn_with_positions_that_count_on(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2916,6 +3207,7 @@ class TestSearchesForAPlaylist:
                 requester=stub_requester(),
                 analytics=Analytics(queued_at=1.0, queue_position=7),
                 origin="https://open.spotify.com/playlist/x",
+                collection_id="pl123",
             )
         finally:
             ticker.cancel()
@@ -2945,6 +3237,7 @@ class TestSearchesForAPlaylist:
             requester=stub_requester(),
             analytics=_ANALYTICS,
             origin=_ORIGIN,
+            collection_id="pl123",
             rows=rows,
         )
         assert [t.title for t in tracks] == [f"T{n}" for n in range(5)]
@@ -2961,6 +3254,7 @@ class TestSearchesForAPlaylist:
             requester=stub_requester(),
             analytics=_ANALYTICS,
             origin=_ORIGIN,
+            collection_id="pl123",
             rows=[SpotifyTrack(name="T0", artists=["A"], duration_secs=1, url=None)],
         )
         assert [t.title for t in tracks] == ["", "", ""]

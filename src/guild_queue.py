@@ -27,6 +27,7 @@ entries via SongQueueEntry.from_crashed_state).
 import asyncio
 import contextlib
 import random
+import sys
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from itertools import islice
@@ -779,6 +780,13 @@ class GuildQueue:
         analytics = Analytics(
             queued_at=entry.queued_at, queue_position=entry.queue_position
         )
+        # Interned: a restored 10,000-track playlist repeats one collection id, one
+        # pasted link and one query source, and orjson hands each row its own copy.
+        collection_id = sys.intern(entry.collection_id)
+        user_input = (
+            sys.intern(entry.user_input) if entry.user_input is not None else None
+        )
+        query_source = sys.intern(entry.query_source)
         if isinstance(entry, SearchQueueEntry):
             return QueueObject(
                 # What a listing shows for it until the resolve lands, as the walk
@@ -788,19 +796,21 @@ class GuildQueue:
                 entry.title or "",
                 requester,
                 ts=entry.ts,
-                user_input=entry.user_input,
+                user_input=user_input,
                 duration=entry.duration,
                 uploader=entry.uploader,
                 analytics=analytics,
-                query_source=entry.query_source,
+                query_source=query_source,
                 search=entry.ytsearch or entry.url or "",
+                source_id=entry.source_id,
+                collection_id=collection_id,
             )
         return QueueObject(
             entry.webpage_url,
             entry.title,
             requester,
             ts=entry.ts,
-            user_input=entry.user_input,
+            user_input=user_input,
             duration=entry.duration,
             uploader=entry.uploader,
             thumbnail=entry.thumbnail,
@@ -809,7 +819,9 @@ class GuildQueue:
             is_resume=entry.is_resume,
             start_paused=entry.start_paused,
             analytics=analytics,
-            query_source=entry.query_source,
+            query_source=query_source,
+            source_id=entry.source_id,
+            collection_id=collection_id,
             played_at=entry.played_at,
             # No np_host_ref: a live Message cannot survive a restart, so a
             # rehydrated tail can only delete a dedicated card by id.

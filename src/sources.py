@@ -238,6 +238,39 @@ class SoundcloudSource:
         return ""
 
 
+# What a parse of one input is. Named because it travels: -play hands it to the
+# resolve, and a PlayRequest carries it so -remove never parses a query twice.
+ParsedSource = Union[SpotifySource, YTSource, SoundcloudSource]
+
+
+# The shape every YouTube identity this bot mints carries — `_flat_entry_fields`
+# builds it from the entry's own id — so the id is the whole tail.
+_MINTED_WATCH_URL: Final = "https://www.youtube.com/watch?v="
+
+
+def played_id_of(webpage_url: str) -> str:
+    """The id a RESOLVED url plays as, in `source_id`'s format: a YouTube watch
+    page gives its video id, a SoundCloud permalink its `user/slug`, anything else
+    "". What an item plays as is not what was asked for whenever the ask was a
+    search, a Spotify link or a short link, which is why this is read from the url
+    rather than stamped. See docs/ARCHITECTURE.md#source-identity.
+
+    The minted shape is answered by a prefix test and one regex: a 5,000-track
+    playlist walk reads this once per track, and the full parse is a urlsplit and a
+    query parse for an id already sitting at the end of the string."""
+    tail = webpage_url[len(_MINTED_WATCH_URL) :]
+    if webpage_url.startswith(_MINTED_WATCH_URL) and _YOUTUBE_VIDEO_ID.fullmatch(tail):
+        return tail
+    if not is_link(webpage_url):
+        return ""
+    source = parse_url(webpage_url)
+    if isinstance(source, YTSource):
+        return source.source_id if source.stype is URLSource.YOUTUBE else ""
+    if isinstance(source, SoundcloudSource):
+        return source.source_id
+    return ""
+
+
 def query_source_of(
     source: Union[SpotifySource, YTSource, SoundcloudSource],
 ) -> str:

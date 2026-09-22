@@ -216,6 +216,9 @@ async def _run_placed(
                 )
 
         source = parse_input(url)
+        # Before the resolve: -remove reads it off the in-flight request and never
+        # parses `query` itself.
+        req.source = source
         # Before the join below, not after the resolve: a refusal that has already
         # pulled the bot into a channel has to tear that back down.
         if args.start_offset is not None:

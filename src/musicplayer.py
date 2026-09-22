@@ -2062,6 +2062,8 @@ class MusicPlayer:
             redis=self.store.redis if self.store is not None else None,
             query_source=source.query_source,
             analytics=source.analytics,
+            source_id=source.source_id,
+            collection_id=source.collection_id,
             user_input=source.user_input,
         )
         return replace(

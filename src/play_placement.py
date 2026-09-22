@@ -26,6 +26,7 @@ from src.sources import (
     MAX_START_OFFSET_SECS,
     START_OFFSET_FORMATS,
     TIMESTAMP_ECHO_MAX,
+    ParsedSource,
     parse_start_offset,
 )
 from src.util import (
@@ -541,6 +542,11 @@ class PlayRequest:
     # the put raises. A placed request is past the point any command can drop it,
     # but it stays in the registry until its reply is sent.
     placed: bool = False
+    # The dispatch-time parse of `query`, set as soon as -play has it. `-remove`
+    # matches an in-flight request on this rather than parsing the query again,
+    # and a request still before its parse matches on what was typed alone.
+    # See docs/ARCHITECTURE.md#source-identity.
+    source: Optional[ParsedSource] = None
 
 
 class _GuildPlays:

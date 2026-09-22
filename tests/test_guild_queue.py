@@ -2268,6 +2268,34 @@ class TestARestoredSearchReSerializesToItself:
             assert (first, second) == (written, written)
 
 
+class TestRestoreInternsWhatEveryTrackRepeats:
+    async def test_a_restored_collection_shares_one_copy_of_each(
+        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
+    ) -> None:
+        """orjson hands every row its own str, so a 10,000-track playlist restores
+        10,000 copies of one collection id, one pasted link and one token. Interned
+        at the one construction path, they are one object each."""
+        mock_guild.get_member.return_value = mock_author
+        entries = [
+            SearchQueueEntry(
+                ytsearch=f"ytsearch:T{n}",
+                requester_id=mock_author.id,
+                user_input="https://open.spotify.com/playlist/pid123",
+                query_source="spotify.com",
+                collection_id="pid123",
+            )
+            for n in range(3)
+        ]
+
+        assert await gq.restore_entries(entries) == 3
+
+        items = gq.display_items()
+        first = items[0]
+        assert all(i.collection_id is first.collection_id for i in items)
+        assert all(i.user_input is first.user_input for i in items)
+        assert all(i.query_source is first.query_source for i in items)
+
+
 class TestRestoreCrashed:
     def _crashed_entry(self, requester_id: int | None) -> SongQueueEntry:
         return SongQueueEntry(

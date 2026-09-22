@@ -27,6 +27,7 @@ from src.sources import (
     normalize_query_host,
     parse_input,
     parse_start_offset,
+    played_id_of,
     parse_timestamp,
     parse_url,
     query_source_of,
@@ -1602,3 +1603,37 @@ def test_yt_dlp_reads_the_same_video_id(link: str) -> None:
     theirs = YoutubeIE.get_temp_id(link)
     if ours != theirs:
         pytest.xfail(f"yt-dlp reads {link} as {theirs!r}, the parser as {ours!r}")
+
+
+class TestThePlayedId:
+    """What a resolved url plays as, read off the url because a search, a Spotify
+    link or a short link never named it."""
+
+    @pytest.mark.parametrize(
+        "url,expected",
+        [
+            (f"https://www.youtube.com/watch?v={_VIDEO}", _VIDEO),
+            (f"https://youtu.be/{_VIDEO}", _VIDEO),
+            (f"https://www.youtube.com/watch?v={_VIDEO}&list=PLabc", _VIDEO),
+            # A resolved url is always yt-dlp's canonical one, so the subdomain
+            # spellings a person pastes are out of scope here.
+            (f"https://m.youtube.com/watch?v={_VIDEO}", ""),
+            ("https://soundcloud.com/artist/song", "artist/song"),
+            # Read from the url, and these urls name no id of their own.
+            (f"https://open.spotify.com/track/{'a' * 22}", ""),
+            ("not a link at all", ""),
+            ("", ""),
+            ("https://www.youtube.com/watch?v=tooshort", ""),
+        ],
+    )
+    def test_it_reads_the_id_the_url_plays_as(self, url: str, expected: str) -> None:
+        assert played_id_of(url) == expected
+
+    def test_the_minted_shape_answers_what_the_parser_would(self) -> None:
+        """The shape a playlist walk mints is answered by a prefix test, once per
+        track. It has to agree with the parse for every id character, or a cached
+        walk and a fresh one would stamp different ids for the same track."""
+        for video_id in (_VIDEO, "aB-_09xyzAB", "___________", "-----------"):
+            minted = f"https://www.youtube.com/watch?v={video_id}"
+            assert played_id_of(minted) == video_id
+            assert played_id_of(minted) == parse_input(minted).source_id

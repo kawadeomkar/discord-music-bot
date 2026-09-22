@@ -514,6 +514,69 @@ _FULL_ENTRY = SongQueueEntry(
 )
 
 
+class TestIdentityOnTheWire:
+    """The identity keys are written only when non-empty — the one exception to
+    writing every field. An entry queued before they existed has to serialize to
+    the bytes already on the Redis list, or its LREM misses it and the whole
+    mirror is rebuilt on every removal during the rollout."""
+
+    def test_an_unstamped_entry_is_byte_identical_to_the_old_shape(self) -> None:
+        bare = SongQueueEntry(
+            webpage_url="https://yt.com/v=2", title="Bare", requester_id=42
+        )
+        assert b"source_id" not in bare.to_redis()
+        assert b"collection_id" not in bare.to_redis()
+
+    def test_an_unstamped_search_entry_writes_neither_key(self) -> None:
+        assert b"source_id" not in SearchQueueEntry(ytsearch="x").to_redis()
+
+    @pytest.mark.parametrize(
+        "source_id, collection_id",
+        [("vid00000001", ""), ("", "PLtest"), ("vid00000001", "PLtest")],
+    )
+    def test_what_is_stamped_round_trips(
+        self, source_id: str, collection_id: str
+    ) -> None:
+        entry = SongQueueEntry(
+            webpage_url="https://yt.com/v=1",
+            title="T",
+            requester_id=42,
+            source_id=source_id,
+            collection_id=collection_id,
+        )
+        assert parse_queue_entry(entry.to_redis()) == entry
+
+    def test_a_search_entrys_identity_round_trips(self) -> None:
+        entry = SearchQueueEntry(
+            ytsearch="ytsearch:x", source_id="spA", collection_id="pid123"
+        )
+        assert parse_queue_entry(entry.to_redis()) == entry
+
+    @pytest.mark.parametrize("entry_type", ["qobj", "ytsource"])
+    def test_a_json_null_reads_as_unstamped(self, entry_type: str) -> None:
+        """An older build's mirror rebuild writes every key it knows and can leave
+        these as null. `or ""` is what keeps that a str — a None here would reach
+        the matcher and the Redis writer as one."""
+        raw: dict[str, Any] = {
+            "type": entry_type,
+            "source_id": None,
+            "collection_id": None,
+        }
+        if entry_type == "qobj":
+            raw |= {
+                "webpage_url": "https://yt.com/v=1",
+                "title": "T",
+                "requester_id": 4,
+            }
+        else:
+            raw |= {"ytsearch": "ytsearch:x"}
+
+        parsed = parse_queue_entry(orjson.dumps(raw))
+
+        assert parsed is not None
+        assert (parsed.source_id, parsed.collection_id) == ("", "")
+
+
 class TestSongQueueEntryWire:
     def test_writer_matches_golden_bytes(self) -> None:
         assert _FULL_ENTRY.to_redis() == _GOLDEN_QOBJ_FULL
@@ -1871,6 +1934,21 @@ class TestTheParkedSongSurvivesACrash:
         assert entry is not None
         assert entry.thumbnail == "https://img/1.jpg"
         assert (entry.ts, entry.persisted) == (95, False)
+
+    def test_the_recovered_entry_carries_the_ids(self) -> None:
+        """The other thing the prefixed fields never had: a crash-recovered head is
+        re-queued, so it has to be removable by the same link that queued it. The
+        ids ride the blob like any other entry field — there is no fourteenth and
+        fifteenth prefixed field to write."""
+        parked = self._entry(
+            "https://yt.com/v=1", source_id="vid1", collection_id="PLx"
+        )
+        state = GuildStateData.from_redis(self._hash("https://yt.com/v=1", parked))
+
+        entry = SongQueueEntry.from_crashed_state(state, position=95)
+
+        assert entry is not None
+        assert (entry.source_id, entry.collection_id) == ("vid1", "PLx")
 
 
 class TestFromCrashedState:
