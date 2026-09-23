@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import functools
 import random
+import re
 import sys
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
@@ -53,7 +54,7 @@ from src.sources import (
     parse_input,
     unwrap,
 )
-from src.util import get_logger
+from src.util import get_logger, near_flag
 from src.youtube import QueueObject
 
 log = get_logger(__name__)
@@ -204,6 +205,51 @@ class RemoveNeedle:
         return self.source_id in item.webpage_url and item.played_id == self.source_id
 
 
+# ── The argument grammar, beside the matcher it feeds ─────────────────────────
+# `-play`'s equivalent lives with its own domain in play_placement.py; the
+# command body keeps the replies.
+POS_FLAG: Final[str] = "--pos"
+
+# ASCII digits only, and short: str.isdigit() accepts "²", which int() rejects, and
+# int() refuses a string past 4,300 digits. Anything past the rows shown is refused
+# later, by the queue's own length.
+_POSITION_RE: Final[re.Pattern[str]] = re.compile(r"[0-9]{1,6}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RemoveArgs:
+    """How `-remove` reads its argument. Both None: the argument is a needle.
+    `positions` follows a leading `--pos`, empty when the flag carried anything but
+    positive integers; `dash_typo` names the flag a misspelt leading token meant."""
+
+    positions: Optional[tuple[int, ...]] = None
+    dash_typo: Optional[str] = None
+
+
+def split_remove_args(argument: str) -> RemoveArgs:
+    """Split a leading `--pos` off `-remove`'s argument, the way split_play_args
+    splits `-play`'s flags. Only the first token counts, so text after a needle is
+    still part of it. Repeated positions count once, in the order given.
+
+    Commas separate as well as spaces: every reply this command sends prints
+    positions as `#3, #5`, so that is the form a user copies back."""
+    parts = argument.split()
+    head = parts[0].lower() if parts else ""
+    if head == POS_FLAG:
+        tokens = [t for token in parts[1:] for t in token.split(",") if t]
+        if tokens and all(_POSITION_RE.fullmatch(t) and int(t) > 0 for t in tokens):
+            return RemoveArgs(positions=tuple(dict.fromkeys(int(t) for t in tokens)))
+        return RemoveArgs(positions=())
+    return RemoveArgs(dash_typo=near_flag(head, (POS_FLAG,)))
+
+
+def as_position(text: str) -> Optional[int]:
+    """The queue position a bare needle could have meant, or None. A number is a
+    SEARCH to `-remove`, and a search for "3" matches nothing in almost any queue,
+    so the reply offers `--pos` instead."""
+    return int(text) if _POSITION_RE.fullmatch(text) and int(text) > 0 else None
+
+
 def _needle_kind(source: ParsedSource) -> URLSource:
     """Which service the needle names, for the reply's wording alone. `YTSource`
     carries it; the other two are one service each.
@@ -295,6 +341,14 @@ class RemoveOutcome:
     collection_left: int = 0
     # Whether the prefetch was settled for this removal, for telemetry.
     prefetch_settled: bool = False
+    # By position only: asked-for positions a consumer holds (never removed), and
+    # positions past the end of the queue (which remove nothing at all).
+    starting: tuple[int, ...] = ()
+    missing: tuple[int, ...] = ()
+    # How long the queue was when `missing` was decided, under the mutex. The
+    # reply quotes it rather than re-reading: between the removal and the send a
+    # `-play` can land, and a size read after it would contradict the refusal.
+    size: int = 0
 
 
 def _to_entry(item: QueueObject) -> QueueEntry:
@@ -608,8 +662,7 @@ class GuildQueue:
         positions as the queue embed shows them. An in-flight dequeue is never
         removed (stopping it is -skip's job) but still occupies a display
         position."""
-        removed_positions: list[int] = []
-        removed_items: list[QueueObject] = []
+        picked: list[tuple[int, QueueObject]] = []
         kept: list[QueueObject] = []
         blocked = False
 
@@ -623,8 +676,7 @@ class GuildQueue:
                     kept.append(item)
                     continue
                 if matched:
-                    removed_positions.append(pos)
-                    removed_items.append(item)
+                    picked.append((pos, item))
                 else:
                     kept.append(item)
 
@@ -640,7 +692,7 @@ class GuildQueue:
                 else 0
             )
 
-            if not removed_positions:
+            if not picked:
                 return RemoveOutcome(
                     removed=[],
                     positions=[],
@@ -648,23 +700,72 @@ class GuildQueue:
                     blocked="claimed" if blocked else None,
                     collection_left=collection_left,
                 )
-
-            self._items = deque(kept)
-            self._sync_wake()  # cursor unchanged — nothing before it can move
-            try:
-                await self._write_mirror(self._items, removed=removed_items)
-            finally:
-                # After the write, which LREMs by these records.
-                for item in removed_items:
-                    self._listed.pop(id(item), None)
+            await self._remove_picked(picked, kept)
 
         return RemoveOutcome(
-            removed=removed_items,
-            positions=removed_positions,
+            removed=[item for _, item in picked],
+            positions=[pos for pos, _ in picked],
             mode=tier,
             blocked="claimed" if blocked else None,
             collection_left=collection_left,
         )
+
+    async def remove_positions(self, positions: Sequence[int]) -> RemoveOutcome:
+        """Remove the items at these 1-indexed display positions. Every position is
+        read from the same state under the mutex, so removing one cannot shift
+        another. A claimed position is kept and reported in `starting`; any
+        position past the end removes nothing and is reported in `missing`."""
+        async with self._mutex:
+            missing = tuple(sorted(p for p in set(positions) if p > len(self._items)))
+            if missing:
+                return RemoveOutcome(
+                    removed=[],
+                    positions=[],
+                    missing=missing,
+                    size=len(self._items),
+                )
+            wanted = set(positions)
+            starting = tuple(sorted(p for p in wanted if p <= self._cursor))
+            picked = [
+                (pos, item)
+                for pos, item in enumerate(self._items, start=1)
+                if pos in wanted and pos > self._cursor
+            ]
+            if picked:
+                await self._remove_picked(picked)
+        return RemoveOutcome(
+            removed=[item for _, item in picked],
+            positions=[pos for pos, _ in picked],
+            starting=starting,
+        )
+
+    async def _remove_picked(
+        self,
+        picked: Sequence[tuple[int, QueueObject]],
+        kept: Optional[Sequence[QueueObject]] = None,
+    ) -> None:
+        """Take these (position, item) pairs, all pending, out of the deque and the
+        mirror, inside the caller's mutex hold.
+
+        `kept` is the survivors in order, for a caller that already walked the deque
+        to choose `picked`: at 10,000 items the walk IS the cost, and walking twice
+        holds the event loop for twice as long under the mutex."""
+        removed = [item for _, item in picked]
+        if kept is None:
+            dropped = {pos for pos, _ in picked}
+            kept = [
+                item
+                for pos, item in enumerate(self._items, start=1)
+                if pos not in dropped
+            ]
+        self._items = deque(kept)
+        self._sync_wake()  # cursor unchanged — nothing before it can move
+        try:
+            await self._write_mirror(self._items, removed=removed)
+        finally:
+            # After the write, which LREMs by these records.
+            for item in removed:
+                self._listed.pop(id(item), None)
 
     # ── Crash recovery ────────────────────────────────────────────────────────
 

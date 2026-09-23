@@ -81,7 +81,7 @@ details, aliases, and examples.
 | `-analytics [--days N]` | `an` | A six-panel chart of this server's listening — plays per day by source, when it listens, listening time, how much of each song gets played, song lengths and queue wait — plus top listeners, artists and songs. `--days` is one of 7, 30, 90, 365; the window covers COMPLETE UTC days, so today is not included — needs the [play-history archive](#operating-the-play-history-archive) |
 | `-shuffle` | — | Randomly reorder the queue (needs 4+ queued songs) |
 | `-clear` | `c` | Empty the queue (the current song keeps playing) |
-| `-remove <url\|search>` | `rm` | Remove the narrowest thing the argument names: the exact text or link you queued with removes that request (so one album or playlist link takes back out every track it queued), a collection link removes everything queued from that collection, and a song's own link removes that song however it was spelled |
+| `-remove <url\|search>` / `-remove --pos <positions>` | `rm` | Remove the narrowest thing the argument names: the exact text or link you queued with removes that request (so one album or playlist link takes back out every track it queued), a collection link removes everything queued from that collection, and a song's own link removes that song however it was spelled. `--pos 3` removes the song at that queue position, `--pos 3 5` two of them, as the queue stands when the command runs |
 | `-jump <position>` | `j` | Jump to a queue position *(in development)* |
 
 ### Utility

@@ -20,11 +20,13 @@ from src.guild_queue import (
     _LREM_MAX_SHARE,
     _PUT_CHUNK,
     GuildQueue,
+    RemoveArgs,
     RemoveMode,
     ShuffleOutcome,
     is_persisted,
     item_label,
     remove_matcher,
+    split_remove_args,
 )
 from src.guild_state import SearchQueueEntry, SongQueueEntry, parse_queue_entry
 from src.redis_client import GUILD_TTL, GuildRedisStore
@@ -2124,6 +2126,39 @@ class TestRemoveTiers:
         assert gq.display_items() == []
 
 
+class TestSplitRemoveArgs:
+    """The argument grammar, beside the matcher it feeds. `-play`'s equivalent is
+    tested in test_play_placement.py for the same reason."""
+
+    @pytest.mark.parametrize(
+        ("argument", "expected"),
+        [
+            ("--pos 3", RemoveArgs(positions=(3,))),
+            ("--pos 3 5 7", RemoveArgs(positions=(3, 5, 7))),
+            ("--POS 3", RemoveArgs(positions=(3,))),
+            ("--pos 3 3 5", RemoveArgs(positions=(3, 5))),
+            ("  --pos   03  ", RemoveArgs(positions=(3,))),
+            ("--pos", RemoveArgs(positions=())),
+            ("--pos 0", RemoveArgs(positions=())),
+            ("--pos 3 x", RemoveArgs(positions=())),
+            ("--pos -1", RemoveArgs(positions=())),
+            # str.isdigit() accepts it; int() does not.
+            ("--pos ²", RemoveArgs(positions=())),
+            # int() refuses a digit string past 4,300 characters.
+            ("--pos " + "9" * 5000, RemoveArgs(positions=())),
+            ("-pos 3", RemoveArgs(dash_typo="--pos")),
+            ("—pos 3", RemoveArgs(dash_typo="--pos")),
+            ("never gonna give you up", RemoveArgs()),
+            ("3", RemoveArgs()),
+            ("song --pos 3", RemoveArgs()),
+        ],
+    )
+    def test_reads_the_leading_flag_only(
+        self, argument: str, expected: RemoveArgs
+    ) -> None:
+        assert split_remove_args(argument) == expected
+
+
 class TestTheTierAnInflightAskReaches:
     """A `-play` still being looked up is scored off what was typed and the parse
     of it, never off a queue item — it has none yet. The tiers it can reach are
@@ -3332,6 +3367,102 @@ class TestRequeueFrontSwap:
             await gq.clear()
 
         assert gq._listed == {}
+
+
+class TestRemovePositions:
+    """`-remove --pos`: positions are the queue's numbers when the removal runs,
+    claimed head included, all read from one state."""
+
+    async def test_the_last_position_is_removable(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """The boundary the other cases never name: with three queued, #3 is the
+        last one and is inside the queue, not past its end."""
+        items = [_qobj(n, mock_author) for n in range(1, 4)]
+        await gq.put(items)
+
+        outcome = await gq.remove_positions([3])
+
+        assert outcome.removed == [items[2]]
+        assert outcome.positions == [3]
+        assert outcome.missing == ()
+        assert gq.display_items() == items[:2]
+
+    async def test_every_position_is_read_from_the_same_state(
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        fake_redis: aioredis.Redis,
+        mock_author: MagicMock,
+    ) -> None:
+        """Removing #3 must not shift #5 onto what was #6."""
+        items = [_qobj(n, mock_author) for n in range(1, 8)]
+        await gq.put(items)
+
+        outcome = await gq.remove_positions([3, 5])
+
+        assert outcome.removed == [items[2], items[4]]
+        assert outcome.positions == [3, 5]
+        await _assert_mirror_matches(gq, fake_redis, store)
+
+    async def test_a_repeated_position_removes_one_song(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        items = [_qobj(n, mock_author) for n in range(1, 4)]
+        await gq.put(items)
+
+        outcome = await gq.remove_positions([2, 2])
+
+        assert outcome.removed == [items[1]]
+        assert gq.display_items() == [items[0], items[2]]
+
+    async def test_a_claimed_position_is_kept_and_reported(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        items = [_qobj(n, mock_author) for n in range(1, 4)]
+        await gq.put(items)
+        gq.get_nowait()
+
+        outcome = await gq.remove_positions([1, 2])
+
+        assert outcome.removed == [items[1]]
+        assert outcome.starting == (1,)
+        assert gq.display_items() == [items[0], items[2]]
+        assert gq._cursor == 1
+
+    async def test_a_position_past_the_end_removes_nothing(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """All or nothing: a mistyped position must not let the rest go through."""
+        items = [_qobj(n, mock_author) for n in range(1, 4)]
+        await gq.put(items)
+
+        outcome = await gq.remove_positions([2, 4])
+
+        assert outcome.removed == []
+        assert outcome.missing == (4,)
+        assert gq.display_items() == items
+
+    async def test_a_front_insert_that_lands_first_moves_what_a_position_names(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """Positions are taken at face value: a `-p --next` whose put wins the
+        mutex makes the old #1 the new #2, and #2 removes it."""
+        items = [_qobj(n, mock_author) for n in range(1, 4)]
+        await gq.put(items)
+        inserted = _qobj(99, mock_author)
+
+        await gq._mutex.acquire()
+        inserting = asyncio.create_task(gq.put_front([inserted]))
+        await asyncio.sleep(0)
+        removing = asyncio.create_task(gq.remove_positions([2]))
+        await asyncio.sleep(0)
+        gq._mutex.release()
+        await inserting
+        outcome = await removing
+
+        assert outcome.removed == [items[0]]
+        assert gq.display_items() == [inserted, items[1], items[2]]
 
 
 # ── bulk mutations vs in-flight dequeue ───────────────────────────────────────

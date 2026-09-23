@@ -1,9 +1,10 @@
 import asyncio
+import functools
 import contextlib
 import re
 import time
 from typing import Any, Final, Optional
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator
 
 import discord
 import structlog
@@ -443,6 +444,27 @@ def truncate_embed_title(title: str) -> str:
 # Every dash Unicode offers that a keyboard or a paste substitutes for ASCII `-`.
 # iOS turns a typed `--` into a single em dash.
 DASHES: Final[str] = "-‐‑‒–—―−"
+
+
+@functools.lru_cache(maxsize=8)
+def _near_flag_re(flags: tuple[str, ...]) -> re.Pattern[str]:
+    """The near-miss pattern for one command's flags. Cached on them: every
+    `-play` and every `-remove` builds it, and there are two callers in the
+    process. Longest stem first, so `timestamp` is not read as `ts` plus trailing
+    text."""
+    stems = sorted({flag.lstrip(DASHES) for flag in flags}, key=len, reverse=True)
+    return re.compile(
+        f"[{DASHES}]{{1,2}}({'|'.join(re.escape(stem) for stem in stems)})"
+    )
+
+
+def near_flag(token: str, flags: Iterable[str]) -> Optional[str]:
+    """The flag a leading token one dash off names (`-now`, an autocorrected
+    `—next`), or None, with the dashes it should have had. Callers match their
+    exact flags first: a real `--now` fits this pattern too. Shared by every
+    command with `--` flags, so each hints alike."""
+    match = _near_flag_re(tuple(flags)).fullmatch(token)
+    return f"--{match.group(1)}" if match else None
 
 
 def codeblock_fields(name: str, lines: list[str]) -> list[tuple[str, str]]:

@@ -920,11 +920,11 @@ class MusicBot(commands.Cog):
     @commands.command(
         name="remove",
         aliases=["rm"],
-        brief="remove queued songs by link or by what you typed",
-        usage="<link or search text>",
+        brief="remove queued songs by link, by what you typed, or by position",
+        usage="<link or search text> | --pos <positions>",
         help=(
-            "Removes every queued song matching what you give it and reports the "
-            "queue positions that were dropped, followed by the updated queue.\n\n"
+            "Removes every queued song matching what you give it, reporting the "
+            "positions that went and the queue that is left.\n\n"
             "**A link removes the narrowest thing it names.** The exact text or "
             "link you queued with removes that request and nothing else — so a "
             "playlist link takes back out every track it added. A song's own link "
@@ -935,8 +935,11 @@ class MusicBot(commands.Cog):
             "short link removes what the link it stands for queued.\n\n"
             "Run it with no argument for a reminder.\n\n"
             "Play requests still being looked up match the same way and are "
-            "dropped before they can be queued, so a link you have only just "
-            "typed can be taken back during the wait."
+            "dropped before they can be queued, so a link you just typed can be "
+            "taken back during the wait.\n\n"
+            "`--pos` removes by position instead: `-remove --pos 3` takes out "
+            "whatever is #3 when the command runs. Several at once with spaces or "
+            "commas: `-remove --pos 3, 5`."
         ),
         extras={
             "category": "Queue",
@@ -945,6 +948,7 @@ class MusicBot(commands.Cog):
                 "-remove never gonna give you up",
                 "-remove https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl",
                 "-remove https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabc",
+                "-remove --pos 3",
             ],
             "note": (
                 "A search term removes what that exact search queued, not anything "
@@ -954,7 +958,9 @@ class MusicBot(commands.Cog):
                 "SoundCloud track whose uploader renamed it, and a song queued "
                 "before this version — for those, use the link `-queue` shows, or "
                 "the collection link. The song playing or starting is never "
-                "removed; `-skip` stops it."
+                "removed; `-skip` stops it. A position is the song's number in the "
+                "queue when the command runs, which moves as songs end and others "
+                "are added."
             ),
         },
     )

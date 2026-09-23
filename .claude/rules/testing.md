@@ -21,7 +21,9 @@ plus the traps that make a green run mean nothing if they are broken.
   `test_debug.py` likewise owns `MusicBot.debug_suffix` and the `-debug` card's
   end-to-end assertions, for the same reason — what the footer says and what puts it
   there are one behavior; `play_placement.py`'s grammar and registry are tested in
-  `test_play_placement.py`, the placement itself in `commands/test_play.py`),
+  `test_play_placement.py`, the placement itself in `commands/test_play.py`;
+  `-remove`'s grammar and tier rule likewise live in `test_guild_queue.py`, with
+  its replies in `commands/test_remove.py`),
   plus `conftest.py` (shared fixtures/seams),
   `helpers.py` (builders), `test_context.py` (Discord context doubles). `config.py` is
   the intentionally-least-covered module.

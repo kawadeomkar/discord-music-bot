@@ -958,3 +958,182 @@ class TestAShortLinkNeedle:
         recorded = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
         assert recorded["remove.short_link"] == "resolved"
         assert recorded["remove.needle_kind"] == "spotify"
+
+
+class TestRemoveByPosition:
+    @staticmethod
+    def _mp(outcome: RemoveOutcome, *, size: int = 7) -> MagicMock:
+        mp = MagicMock()
+        mp.queue_remove = AsyncMock()
+        mp.queue_remove_positions = AsyncMock(return_value=outcome)
+        mp.wait_for_restore = AsyncMock(return_value=True)
+        mp.queue_embed = MagicMock(return_value=discord.Embed(title="Queue"))
+        mp.queue.display_size = MagicMock(return_value=size)
+        return mp
+
+    async def _run(self, music_bot: MusicBot, mock_ctx: MagicMock, needle: str) -> None:
+        mock_ctx.message.add_reaction = AsyncMock()
+        await command_callback(MusicBot.remove)(music_bot, mock_ctx, needle=needle)
+
+    async def test_a_partly_claimed_removal_names_what_stayed(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """`--pos 1 3` while #1 is starting: #3 goes, #1 cannot, and the only place
+        that is explained is this field — without it the reply reads as though the
+        whole ask succeeded."""
+        mp = self._mp(
+            RemoveOutcome(removed=[_removed_song(3)], positions=[3], starting=(1,))
+        )
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "--pos 1 3")
+
+        reply = mock_ctx.send.await_args_list[0].kwargs["embed"]
+        fields = {f.name: f.value or "" for f in reply.fields}
+        assert "#1 is starting now" in fields["Not removed"]
+        assert "#3: Song 3" in fields["Song"]
+
+    async def test_a_positional_removal_waits_for_the_restore(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A restore re-queues from Redis, so removing a position mid-restore would
+        number against a queue that is still filling."""
+        mp = self._mp(RemoveOutcome(removed=[], positions=[]))
+        mp.wait_for_restore = AsyncMock(return_value=False)
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "--pos 3")
+
+        mp.queue_remove_positions.assert_not_awaited()
+
+    async def test_the_positional_path_records_what_it_did(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The needle half puts eight attributes on the span; this half put none, so
+        half of one command was invisible to a trace."""
+        mp = self._mp(
+            RemoveOutcome(removed=[_removed_song(3)], positions=[3], starting=(1,))
+        )
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        with recording_span() as span:
+            await self._run(music_bot, mock_ctx, "--pos 1 3")
+
+        recorded = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+        assert recorded["remove.tier"] == "position"
+        assert recorded["remove.count"] == 1
+        assert recorded["remove.asked"] == 2
+        assert recorded["remove.blocked"] == "starting"
+
+    async def test_names_what_went_at_the_position_it_held(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        mp = self._mp(RemoveOutcome(removed=[_removed_song(3)], positions=[3]))
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "--pos 3")
+
+        mp.queue_remove_positions.assert_awaited_once_with((3,))
+        mp.queue_remove.assert_not_awaited()
+        reply, queue = (c.kwargs["embed"] for c in mock_ctx.send.await_args_list)
+        assert reply.title == "Removed 1 song from the queue"
+        assert reply.fields[0].value == "#3: Song 3"
+        assert queue is mp.queue_embed.return_value
+        mock_ctx.message.add_reaction.assert_awaited_once_with("🗑️")
+
+    async def test_a_position_deeper_than_the_listing_still_reaches_the_queue(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """`-queue` renders ten rows, but a queued confirmation names `#12` off the
+        real depth — so the listing's window is not how deep a position can be. The
+        queue itself answers what is past the end."""
+        mp = self._mp(RemoveOutcome(removed=[], positions=[], missing=(11,), size=4))
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "--pos 3 11")
+
+        mp.queue_remove_positions.assert_awaited_once_with((3, 11))
+        described = mock_ctx.send.await_args_list[0].kwargs["embed"].description
+        assert "the queue has 4 songs" in described and "#11 is" in described
+
+    @pytest.mark.parametrize("argument", ["--pos 3,5", "--pos 3, 5", "--pos 3 ,5"])
+    async def test_commas_separate_positions_as_well_as_spaces(
+        self, argument: str, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """Every reply prints them as `#3, #5`, so that is the form a user copies
+        back into the command."""
+        mp = self._mp(RemoveOutcome(removed=[], positions=[]))
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, argument)
+
+        mp.queue_remove_positions.assert_awaited_once_with((3, 5))
+
+    @pytest.mark.parametrize("needle", ["--pos", "--pos 0", "--pos x"])
+    async def test_anything_but_positions_gets_the_usage(
+        self, needle: str, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        mp = self._mp(RemoveOutcome(removed=[], positions=[]))
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, needle)
+
+        mp.queue_remove_positions.assert_not_awaited()
+        assert (
+            "--pos <positions>" in mock_ctx.send.await_args.kwargs["embed"].description
+        )
+
+    async def test_a_single_dash_gets_the_hint(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        mp = self._mp(RemoveOutcome(removed=[], positions=[]))
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "-pos 3")
+
+        mp.queue_remove_positions.assert_not_awaited()
+        mp.queue_remove.assert_not_awaited()
+        assert "`--pos`" in mock_ctx.send.await_args.kwargs["embed"].description
+
+    async def test_a_position_past_the_end_says_so_and_shows_the_queue(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        mp = self._mp(RemoveOutcome(removed=[], positions=[], missing=(9,), size=7))
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "--pos 9")
+
+        notice, queue = (c.kwargs["embed"] for c in mock_ctx.send.await_args_list)
+        assert "the queue has 7 songs, and #9 is past the end" in notice.description
+        assert queue is mp.queue_embed.return_value
+
+    async def test_the_starting_song_is_named_with_the_command_that_stops_it(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        mp = self._mp(RemoveOutcome(removed=[], positions=[], starting=(1,)))
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "--pos 1")
+
+        described = mock_ctx.send.await_args.kwargs["embed"].description
+        assert "#1 is starting now" in described and "-skip" in described
+
+    async def test_a_bare_number_is_still_a_needle_and_suggests_the_flag(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """`-remove 3` still removes a song queued by searching "3"."""
+        mp = self._mp(RemoveOutcome(removed=[], positions=[]))
+        # A needle goes through the tier score, unlike a position.
+        mp.removal_tier = MagicMock(return_value=RemoveMode.ORIGIN)
+        mp.queue_remove = AsyncMock(
+            return_value=RemoveOutcome(removed=[], positions=[])
+        )
+        music_bot.get_mp = MagicMock(return_value=mp)
+
+        await self._run(music_bot, mock_ctx, "3")
+
+        assert mp.queue_remove.await_args.args[0].text == "3"
+        mp.queue_remove_positions.assert_not_awaited()
+        assert (
+            "`-remove --pos 3`" in mock_ctx.send.await_args.kwargs["embed"].description
+        )

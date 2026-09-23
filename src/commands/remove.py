@@ -7,12 +7,15 @@ from discord.ext import commands
 from opentelemetry import trace
 
 from src.guild_queue import (
+    POS_FLAG,
     RemoveMode,
     RemoveNeedle,
     RemoveOutcome,
+    as_position,
     best_tier,
     item_label,
     remove_matcher,
+    split_remove_args,
 )
 from src.musicplayer import MusicPlayer
 from src.play_placement import PlayRequest, play_key
@@ -50,6 +53,29 @@ _WHAT_IT_NAMES = {
     URLSource.SOUNDCLOUD: "that SoundCloud track",
     URLSource.OTHER: "that link",
 }
+
+
+def _position_hint(text: str) -> str:
+    """The `--pos` nudge for a needle that is a bare number, or "".
+
+    A bare number is a search, and a search for "3" matches nothing in almost every
+    queue — so the reply that carries this is usually the no-match one, and both
+    replies a number can reach offer it."""
+    position = as_position(text)
+    return (
+        ""
+        if position is None
+        else f"\nTo remove by position: `-remove {POS_FLAG} {position}`."
+    )
+
+
+def _positions_label(positions: tuple[int, ...]) -> str:
+    return ", ".join(f"#{p}" for p in positions)
+
+
+def _is(positions: tuple[int, ...]) -> str:
+    return "is" if len(positions) == 1 else "are"
+
 
 # The service a link belongs to, for the ORIGIN reply that names what was typed.
 _SERVICE = {
@@ -177,6 +203,25 @@ def _record(
     )
 
 
+def _record_positions(asked: tuple[int, ...], outcome: RemoveOutcome) -> None:
+    """The positional half's span and log line. The needle half records eight
+    attributes and this recorded none, so one command was observable two ways."""
+    attributes: dict[str, object] = {
+        "remove.tier": "position",
+        "remove.count": len(outcome.removed),
+        "remove.asked": len(asked),
+        "remove.missing": len(outcome.missing),
+        "remove.blocked": "starting" if outcome.starting else "none",
+        "remove.prefetch_settled": outcome.prefetch_settled,
+    }
+    span = trace.get_current_span()
+    for key, value in attributes.items():
+        span.set_attribute(key, value)  # pyright: ignore[reportArgumentType]
+    log.info(
+        "-remove: " + ", ".join(f"{k.split('.')[1]}={v}" for k, v in attributes.items())
+    )
+
+
 async def run(
     ctx: commands.Context, needle: Optional[str], *, mp: MusicPlayer, cog: MusicBot
 ) -> None:
@@ -190,10 +235,25 @@ async def run(
                 "`-remove <link or search text>` — removes every queued "
                 "song that matches. Give it the link from the **Now Playing** "
                 "card or `-queue`, the text or link you queued with, or a "
-                "collection link to remove every track it added.",
+                "collection link to remove every track it added."
+                "\n\n"
+                f"`-remove {POS_FLAG} <positions>` — removes the songs at those "
+                "positions in `-queue`, as the queue stands when you send it.",
                 discord.Color.blue(),
             )
         )
+        return
+    args = split_remove_args(needle)
+    if args.dash_typo is not None:
+        await ctx.send(
+            embed=notice_embed(
+                f"Did you mean `{args.dash_typo}`? Options take two dashes.",
+                discord.Color.orange(),
+            )
+        )
+        return
+    if args.positions is not None:
+        await _run_positions(ctx, args.positions, mp=mp)
         return
     if not await await_restore(ctx, mp):
         return
@@ -216,7 +276,12 @@ async def run(
 
     if tier is None:
         _record(parsed, None, None, [], short)
-        await send_embed(ctx, "", _no_match_line(parsed, short), discord.Color.red())
+        await send_embed(
+            ctx,
+            "",
+            _no_match_line(parsed, short) + _position_hint(parsed.text),
+            discord.Color.red(),
+        )
         return
     # Only the requests that reach the removal's own tier: a song's link never
     # cancels a collection that is still loading.
@@ -231,6 +296,7 @@ async def run(
             if dropped
             else _no_match_line(parsed, short)
         )
+        stopped += _position_hint(parsed.text)
         await send_embed(
             ctx,
             "",
@@ -275,6 +341,72 @@ async def run(
             ),
             *(dropped_request_field(dropped) or []),
         ],
+    )
+    await ctx.send(embed=mp.queue_embed())
+    await ctx.message.add_reaction("🗑️")
+
+
+async def _run_positions(
+    ctx: commands.Context, positions: tuple[int, ...], *, mp: MusicPlayer
+) -> None:
+    """`-remove --pos`: remove whatever sits at those positions now, and show the
+    queue as it stands after, so the reply says what went and where things moved."""
+    if not positions:
+        await ctx.send(
+            embed=notice_embed(
+                f"`-remove {POS_FLAG} <positions>` takes the numbers `-queue` "
+                f"shows, separated by spaces or commas — e.g. "
+                f"`-remove {POS_FLAG} 3` or `-remove {POS_FLAG} 3, 5`.",
+                discord.Color.red(),
+            )
+        )
+        return
+    if not await await_restore(ctx, mp):
+        return
+    outcome = await mp.queue_remove_positions(positions)
+    _record_positions(positions, outcome)
+    starting = (
+        f"{_positions_label(outcome.starting)} {_is(outcome.starting)} starting "
+        "now; `-skip` once it plays."
+        if outcome.starting
+        else ""
+    )
+    if outcome.missing:
+        size = outcome.size
+        await ctx.send(
+            embed=notice_embed(
+                f"Nothing removed: the queue has {size} {pluralize(size, 'song')}, "
+                f"and {_positions_label(outcome.missing)} {_is(outcome.missing)} "
+                "past the end.",
+                discord.Color.red(),
+            )
+        )
+        await ctx.send(embed=mp.queue_embed())
+        return
+    if not outcome.removed:
+        await ctx.send(embed=notice_embed(starting, discord.Color.orange()))
+        return
+    count = len(outcome.removed)
+    fields: list[tuple[str, str, bool]] = [
+        (
+            pluralize(count, "Song"),
+            _field(
+                "\n".join(
+                    f"#{pos}: {echo(item_label(item), ECHO_ROW_MAX)}"
+                    for pos, item in zip(outcome.positions, outcome.removed)
+                )
+            ),
+            False,
+        )
+    ]
+    if starting:
+        fields.append(("Not removed", _field(starting), False))
+    await send_embed(
+        ctx,
+        f"Removed {count} {pluralize(count, 'song')} from the queue",
+        "Positions are the queue's numbers when the command ran.",
+        discord.Color.orange(),
+        fields=fields,
     )
     await ctx.send(embed=mp.queue_embed())
     await ctx.message.add_reaction("🗑️")

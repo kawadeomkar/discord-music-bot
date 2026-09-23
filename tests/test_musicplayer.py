@@ -1717,6 +1717,91 @@ class TestQueueRemoveWithAPrefetch:
         assert music_player._prefetch_task is None
         assert spawned == []
 
+    async def test_pos_1_removes_the_head_a_completed_prefetch_holds(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned: list[str],
+    ) -> None:
+        await self._queue(music_player, mock_author)
+        song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
+        song.cleanup = MagicMock()
+        _completed_prefetch(music_player, song)
+        music_player.current_song = live_song
+
+        outcome = await music_player.queue_remove_positions([1])
+
+        assert outcome.positions == [1]
+        assert [queue_object(i).webpage_url for i in outcome.removed] == [
+            "https://yt.com/v=0"
+        ]
+        assert music_player._prefetch_task is not None
+        await music_player._prefetch_task
+        assert spawned == ["prefetch"]
+
+    async def test_a_position_past_the_end_leaves_the_prefetch_alone(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned: list[str],
+    ) -> None:
+        """`--pos 1 99` removes nothing — remove_positions refuses the whole ask —
+        so settling would kill a warmed stream and re-resolve it for no removal at
+        all. A stale `-queue`, or a typo beside a real position, is how that
+        arrives."""
+        await self._queue(music_player, mock_author)
+        song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
+        song.cleanup = MagicMock()
+        _completed_prefetch(music_player, song)
+        music_player.current_song = live_song
+        held = music_player._prefetch_task
+
+        outcome = await music_player.queue_remove_positions([1, 99])
+
+        assert outcome.removed == []
+        assert outcome.missing == (99,)
+        # Untouched: the same task, and its FFmpeg never cleaned up.
+        assert music_player._prefetch_task is held
+        song.cleanup.assert_not_called()
+        assert spawned == []
+
+    async def test_pos_1_over_the_loops_own_claim_removes_nothing(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        """The loop's claim, from its dequeue to the start commit, is what the
+        start transaction LPOPs: it is reported, never removed."""
+        await self._queue(music_player, mock_author)
+        music_player.queue.get_nowait()
+        music_player._prefetch_task = None
+
+        outcome = await music_player.queue_remove_positions([1])
+
+        assert outcome.removed == []
+        assert outcome.starting == (1,)
+        assert music_player.queue.display_size() == 8
+
+    async def test_a_song_ending_moves_what_a_position_names(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        """No record of an earlier -queue: once a song starts, #3 is the song that
+        was #4."""
+        await self._queue(music_player, mock_author)
+        music_player.queue.get_nowait()
+        async with music_player.queue.commit_dequeue(
+            music_player.queue.generation
+        ) as committed:
+            assert committed
+
+        outcome = await music_player.queue_remove_positions([3])
+
+        assert [queue_object(i).webpage_url for i in outcome.removed] == [
+            "https://yt.com/v=3"
+        ]
+
     async def test_the_slot_is_refilled_when_the_removal_raises(
         self,
         music_player: MusicPlayer,

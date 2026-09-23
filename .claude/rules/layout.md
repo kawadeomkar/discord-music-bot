@@ -29,7 +29,11 @@ src/
 │                     # in-flight set and the place lock its inserts serialize on (the cog
 │                     # keeps the commands; the grammar and the registry are tested in
 │                     # test_play_placement.py, the placement itself in commands/test_play.py)
-├── guild_queue.py    # GuildQueue — one deque + cursor, the mirror writer, bulk-mutation mutex
+├── guild_queue.py    # GuildQueue — one deque + cursor, the mirror writer, bulk-mutation
+│                     # mutex; and everything `-remove` DECIDES: the tier rule, the needle
+│                     # a paste parses to, and its `--pos` argument grammar, as
+│                     # play_placement.py holds `-play`'s (the command body keeps the
+│                     # replies, and the grammar is tested in test_guild_queue.py)
 ├── queue_rows.py     # one queued item as a row of text, and the ETA walk down a listing (pure);
 │                     # -queue and the queued-collection cards list through it
 ├── guild_history.py  # GuildHistory — played-song history (capped Redis list + in-memory cache; writes feed the outbox while the archive is enabled, reads never touch Postgres) and its embeds; the command body is commands/history.py

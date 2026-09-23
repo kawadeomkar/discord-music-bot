@@ -10,7 +10,7 @@ from typing import (
     Union,
     cast,
 )
-from collections.abc import AsyncGenerator, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from zoneinfo import ZoneInfo
 
 import async_timeout
@@ -1179,24 +1179,53 @@ class MusicPlayer:
         caller scored over every candidate. The prefetch is settled only when the
         head it claimed matches there: remove() never touches a claimed item, and
         an unrelated removal keeps the prefetched song."""
-        settled = self._claimed_head_matches(needle, tier)
-        if settled:
-            # Neutralize, not cancel: a completed prefetch keeps its claim on the head.
-            await self._neutralize_prefetch()
-        try:
-            outcome = await self.queue.remove(needle, tier)
-            await self._flush_played(outcome.removed)
-            await self._dispose_orphaned_cards(outcome.removed)
-        finally:
-            if settled:
-                self._restart_prefetch()
+        outcome = await self._remove_from_queue(
+            lambda: self.queue.remove(needle, tier),
+            settle=self._claimed_head_matches(needle, tier),
+        )
         playing = self.current_song
-        blocked = outcome.blocked
         if playing is not None and needle.tier_of(playing.queued) is tier:
             # Named ahead of a claimed song: it is the one the reply can offer
             # -skip for right now.
-            blocked = "playing"
-        return replace(outcome, blocked=blocked, prefetch_settled=settled)
+            return replace(outcome, blocked="playing")
+        return outcome
+
+    async def queue_remove_positions(self, positions: Sequence[int]) -> RemoveOutcome:
+        """Remove whatever sits at these `-queue` positions when this runs. #1 held
+        by the prefetch is settled first, so the next song is removable.
+
+        Nothing is settled for a removal that cannot happen: settling kills a
+        completed prefetch's FFmpeg and re-resolves from scratch, and
+        remove_positions removes NOTHING when any position is past the end — so a
+        typo beside a real position would have spent a warmed stream for no
+        removal at all. The authoritative check is remove_positions' own, under the
+        mutex; this one only decides whether to disturb the prefetch."""
+        removable = all(p <= self.queue.display_size() for p in positions)
+        return await self._remove_from_queue(
+            lambda: self.queue.remove_positions(positions),
+            settle=removable
+            and 1 in positions
+            and self._prefetch_task is not None
+            and self.queue.claimed_head() is not None,
+        )
+
+    async def _remove_from_queue(
+        self, remove: Callable[[], Awaitable[RemoveOutcome]], *, settle: bool
+    ) -> RemoveOutcome:
+        """Run one queue removal and record what left, settling the prefetch first
+        when the removal wants the head it holds. `prefetch_settled` rides the
+        outcome for the command's telemetry."""
+        if settle:
+            # Neutralize, not cancel: a completed prefetch keeps its claim on the head.
+            await self._neutralize_prefetch()
+        try:
+            outcome = await remove()
+            await self._flush_played(outcome.removed)
+            await self._dispose_orphaned_cards(outcome.removed)
+        finally:
+            if settle:
+                self._restart_prefetch()
+        return replace(outcome, prefetch_settled=settle)
 
     def _prefetched_tier(self, needle: RemoveNeedle) -> Optional[RemoveMode]:
         """The tier the song a COMPLETED prefetch holds reaches, scored on the

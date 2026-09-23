@@ -17,6 +17,22 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.56.0 — 2026-09-24
+
+**`-remove` takes queue positions.** `-remove --pos 3` removes whatever is third in
+`-queue` when the command runs, and `-remove --pos 3 5` takes several at once. Nothing to
+configure, no data touched, and rolling back is only a redeploy.
+
+- **Positions are the numbers `-queue` prints**, read when the command runs — so a `-play`
+  landing between the listing and the command moves them, exactly as it moves the listing.
+  Separate several with spaces or commas. A confirmation that says "Queued song — #12"
+  names a position too, so `--pos` is not limited to the ten rows a listing shows.
+- **Several positions are read from one snapshot**, so removing #3 cannot shift what #5
+  meant. Asking twice for the same position removes it once.
+- **The song starting now is never removed.** When `--pos 1` names it, the reply says so
+  and points at `-skip`, the same answer a link naming it already gets.
+- **A position past the end removes nothing** and says how many songs are queued.
+
 ## 2.55.0 — 2026-09-24
 
 **Spotify and SoundCloud short links play.** A `spotify.link`, `spotify.app.link` or

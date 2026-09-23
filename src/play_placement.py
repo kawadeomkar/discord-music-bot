@@ -8,7 +8,6 @@ See docs/ARCHITECTURE.md#play-placement and #where-the-resolve-bound-is-taken.
 
 import asyncio
 import contextlib
-import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -30,7 +29,7 @@ from src.sources import (
     parse_start_offset,
 )
 from src.util import (
-    DASHES,
+    near_flag,
     ECHO_ROW_MAX,
     get_logger,
     PoolSlotUnavailable,
@@ -181,11 +180,6 @@ _OPTION_STEMS: Final[dict[str, _PlayOption]] = {
     spelling.lstrip("-"): option for spelling, option in _OPTIONS.items()
 }
 
-# Longest stem first, so `timestamp` is not consumed as `ts` + trailing text.
-_NEAR_FLAG_RE: Final[re.Pattern[str]] = re.compile(
-    f"[{DASHES}]{{1,2}}({'|'.join(sorted(_OPTION_STEMS, key=len, reverse=True))})"
-)
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlayArgs:
@@ -250,15 +244,17 @@ def split_play_args(argument: str) -> PlayArgs:
         tail = parts[1] if len(parts) > 1 else ""
         option = _OPTIONS.get(head)
         if option is None:
-            typo = _NEAR_FLAG_RE.fullmatch(head)
+            typo = near_flag(head, _OPTION_STEMS)
             if typo is None:
                 break
             # The whole argument, unconsumed: nothing is queued, so what the run
-            # had taken so far says nothing the did-you-mean needs.
+            # had taken so far says nothing the did-you-mean needs. The registry
+            # answers in the option's own name, so a near-miss on `ts` suggests
+            # `--timestamp`.
             return PlayArgs(
                 mode=PlayMode.NORMAL,
                 query=argument.strip(),
-                dash_typo=_OPTION_STEMS[typo.group(1)].name,
+                dash_typo=_OPTION_STEMS[typo[2:]].name,
             )
         prior = chosen.get(option.field)
         if prior is not None:
