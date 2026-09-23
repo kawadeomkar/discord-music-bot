@@ -1341,7 +1341,11 @@ class TestBotKnobDeclarations:
 
     def test_the_count_knobs(self) -> None:
         counts = {field for field, knob in config.KNOBS.items() if knob.kind is int}
-        assert counts == {"play_inflight_max", "play_resolve_concurrency"}
+        assert counts == {
+            "play_inflight_max",
+            "play_resolve_concurrency",
+            "short_link_concurrency",
+        }
 
     def test_baseline_is_read_at_call_time(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1377,7 +1381,7 @@ class TestKnobHandle:
         assert config.KNOBS[knob.field] is knob
 
     def test_every_handle_is_the_module_global_named_as_its_field(self) -> None:
-        assert len(config.KNOBS) == 15
+        assert len(config.KNOBS) == 17
         for field, knob in config.KNOBS.items():
             assert getattr(config, field) is knob, field
 

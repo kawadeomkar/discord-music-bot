@@ -232,11 +232,17 @@ def _collection_noun(source: ParsedSource, collection_id: str) -> str:
     return collection_noun(source)
 
 
-def remove_matcher(needle: str) -> RemoveNeedle:
+def remove_matcher(
+    needle: str, *, target: Optional[ParsedSource] = None
+) -> RemoveNeedle:
     """Parse one `-remove` argument, once, into what every candidate is scored
     against. A link contributes the ids it names; anything else is text, and text
     reaches ORIGIN alone. A Spotify link the parser refuses keeps its text, so a
-    re-paste of it still matches what it queued."""
+    re-paste of it still matches what it queued.
+
+    `target` is what a short link leads to (short_links.resolve_needle): its ids
+    are what the needle names, while the text stays what was typed, so the paste
+    still matches at ORIGIN."""
     # The link out of the markup a message wraps one in, as -play reads it: the
     # ids come from the link itself, and the literal leg compares it exactly.
     collapsed = " ".join(needle.split())
@@ -244,6 +250,16 @@ def remove_matcher(needle: str) -> RemoveNeedle:
     folded = _normalize(collapsed)
     if not is_link(link):
         return RemoveNeedle(text=collapsed.strip("<>"), folded=folded)
+    if target is not None:
+        collection_id = target.collection_id
+        return RemoveNeedle(
+            text=link,
+            folded=folded,
+            source_id=target.source_id,
+            collection_id=collection_id,
+            kind=_needle_kind(target),
+            noun=_collection_noun(target, collection_id),
+        )
     try:
         source = parse_input(link)
     except UnsupportedSpotifyLinkError:

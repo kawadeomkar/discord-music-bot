@@ -27,6 +27,7 @@ from src.play_placement import (
     TIMESTAMP_FLAG,
     slow_resolve_notice,
 )
+from src.short_links import resolve_input
 from src.sources import (
     QUERY_SOURCE_SPOTIFY,
     SoundcloudSource,
@@ -35,7 +36,6 @@ from src.sources import (
     YTSource,
     CollectionNoun,
     collection_noun,
-    parse_input,
     query_source_of,
     timestamp_warning,
 )
@@ -993,7 +993,7 @@ async def interject_flow(
     Every refusal `start_offset` can draw is settled before interject(), so a
     rejected offset leaves the current song playing.
     """
-    source = parse_input(url)
+    source = await resolve_input(url, redis=cog.redis)
     # The same stamp `-play`'s other entry point makes, for the same reason: an
     # interjection is in flight for as long as any request, and a removal scores
     # it off this parse rather than re-parsing the query.

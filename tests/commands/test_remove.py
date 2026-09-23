@@ -2,7 +2,7 @@
 
 import logging
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
@@ -852,6 +852,7 @@ class TestTheReplyNamesTheTier:
             "remove.tier": "item",
             "remove.count": 2,
             "remove.needle_kind": "youtube",
+            "remove.short_link": "none",
             "remove.unstamped_hits": 1,
             "remove.inflight_dropped": 0,
             "remove.blocked": "none",
@@ -859,3 +860,101 @@ class TestTheReplyNamesTheTier:
         }
         assert "tier=item, count=2" in caplog.text
         assert "unstamped_hits=1" in caplog.text
+
+
+class TestAShortLinkNeedle:
+    """`-remove <short link>` resolves once, then matches the song its target
+    names — while the paste itself still matches at ORIGIN, which is what makes a
+    re-paste of the message that queued the song work."""
+
+    _SHORT = "https://spotify.link/AbCdEfGhIjK"
+    _TRACK = "4uLU6hMCjMI75M1A2tKUQC"
+
+    @staticmethod
+    def _session(status: int = 307, location: str | None = None) -> MagicMock:
+        response = MagicMock()
+        response.status = status
+        response.headers = {} if location is None else {"Location": location}
+        session = MagicMock()
+        session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+        session.get.return_value.__aexit__ = AsyncMock(return_value=False)
+        return session
+
+    async def _run(
+        self,
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        *,
+        session: MagicMock,
+        tier: RemoveMode | None,
+    ) -> MagicMock:
+        mp = MagicMock()
+        mp.removal_tier = MagicMock(return_value=tier)
+        mp.queue_remove = AsyncMock(
+            return_value=RemoveOutcome(
+                removed=[_removed_song(1)] if tier else [],
+                positions=[2] if tier else [],
+                mode=tier,
+            )
+        )
+        mp.wait_for_restore = AsyncMock(return_value=True)
+        mp.queue_embed = MagicMock(return_value=discord.Embed(title="Queue"))
+        music_bot.get_mp = MagicMock(return_value=mp)
+        with patch("src.short_links._get_session", return_value=session):
+            await command_callback(MusicBot.remove)(
+                music_bot, mock_ctx, needle=self._SHORT
+            )
+        return mp
+
+    async def test_the_needle_carries_the_targets_ids(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The short code names nothing on its own; what the queue can match is
+        the track it leads to."""
+        target = f"https://open.spotify.com/track/{self._TRACK}"
+        mp = await self._run(
+            music_bot,
+            mock_ctx,
+            session=self._session(307, target),
+            tier=RemoveMode.ITEM,
+        )
+        needle = mp.queue_remove.await_args.args[0]
+        assert needle.source_id == self._TRACK
+        # Still the paste, so ORIGIN matches the message that queued it.
+        assert needle.text == self._SHORT
+
+    async def test_a_dead_code_says_the_link_leads_nowhere(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """ORIGIN ran on the typed text and matched nothing, so the reply has to
+        explain the half the user cannot see: the link itself led nowhere."""
+        await self._run(music_bot, mock_ctx, session=self._session(200), tier=None)
+        assert "doesn't lead to a song or playlist" in (
+            _first_embed(mock_ctx).description or ""
+        )
+
+    async def test_a_failed_request_says_so_instead(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A timeout is not a dead link: the code may be fine, and re-running the
+        command is worth suggesting."""
+        session = MagicMock()
+        session.get.side_effect = TimeoutError()
+        await self._run(music_bot, mock_ctx, session=session, tier=None)
+        assert "Couldn't open that short link just now" in (
+            _first_embed(mock_ctx).description or ""
+        )
+
+    async def test_the_span_carries_the_resolve(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, span: MagicMock
+    ) -> None:
+        target = f"https://open.spotify.com/track/{self._TRACK}"
+        await self._run(
+            music_bot,
+            mock_ctx,
+            session=self._session(307, target),
+            tier=RemoveMode.ITEM,
+        )
+        recorded = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+        assert recorded["remove.short_link"] == "resolved"
+        assert recorded["remove.needle_kind"] == "spotify"

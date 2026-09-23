@@ -4575,7 +4575,9 @@ class TestTheGateHoldEndsAtTheInsert:
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
             patch("src.play_pipeline._reply", new=_slow_reply),
-            patch("src.commands.play.parse_input", return_value=source),
+            patch(
+                "src.commands.play.resolve_input", new=AsyncMock(return_value=source)
+            ),
         ):
             await command_callback(MusicBot.play)(
                 music_bot, mock_ctx, url="https://www.youtube.com/playlist?list=PLx"
@@ -6305,3 +6307,84 @@ class TestTheSpanCanSeeAnOffsetPlay:
             await self._play(music_bot, mock_ctx, argument)
         recorded = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
         assert recorded["play.refused"] == reason
+
+
+class TestShortLinks:
+    """A short link is resolved before the parse, and the ask keeps what was typed."""
+
+    _SHORT = "https://spotify.link/AbCdEfGhIjK"
+    _TARGET = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc"
+
+    def _redirecting_session(self) -> MagicMock:
+        response = MagicMock()
+        response.status = 307
+        response.headers = {"Location": self._TARGET}
+        session = MagicMock()
+        session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+        session.get.return_value.__aexit__ = AsyncMock(return_value=False)
+        return session
+
+    async def test_the_target_is_queued_under_the_short_link_as_typed(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """user_input keeps the short link, so a re-paste removes the song at
+        ORIGIN; the source is the target's parse, so the song archives as
+        Spotify."""
+        from src.sources import SpotifySource, SourceType
+
+        mock_ctx.voice_client = connected_vc(mock_ctx)
+        music_bot.get_mp = MagicMock(return_value=mock_mp())
+        play_pipeline.queue_source = AsyncMock(
+            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+        )
+        play_pipeline.enqueue_single = AsyncMock()
+        music_bot._command_error = AsyncMock()
+
+        with (
+            no_typing("src.commands.play.background_typing"),
+            no_slow_notice("src.commands.play.slow_resolve_notice"),
+            patch(
+                "src.short_links._get_session",
+                return_value=self._redirecting_session(),
+            ),
+        ):
+            await command_callback(MusicBot.play)(music_bot, mock_ctx, url=self._SHORT)
+
+        music_bot._command_error.assert_not_awaited()
+        call = play_pipeline.queue_source.await_args
+        assert call is not None
+        assert call.args[1] == SpotifySource(SourceType.TRACK, "4uLU6hMCjMI75M1A2tKUQC")
+        assert call.kwargs["origin"] == self._SHORT
+
+    async def test_play_now_resolves_before_it_interrupts(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """interject_flow is the second call site: an unresolved Spotify short link
+        fails there before the playing song is stopped."""
+        mp = mock_mp()
+        mp.current_song = MagicMock()
+        mp.interject = AsyncMock()
+        music_bot.get_mp = MagicMock(return_value=mp)
+        mock_ctx.voice_client = playing_vc(mock_ctx)
+        play_pipeline.queue_source = AsyncMock()
+        response = MagicMock()
+        response.status = 200
+        response.headers = {}
+        session = MagicMock()
+        session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+        session.get.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            no_typing("src.commands.play.background_typing"),
+            patch("src.short_links._get_session", return_value=session),
+        ):
+            await command_callback(MusicBot.play)(
+                music_bot, mock_ctx, url=f"--now {self._SHORT}"
+            )
+
+        session.get.assert_called_once()
+        mp.interject.assert_not_awaited()
+        play_pipeline.queue_source.assert_not_awaited()
+        embed = mock_ctx.send.await_args.kwargs["embed"]
+        assert "Failed to play song now" in (embed.title or "")
+        assert "doesn't lead to a song or playlist" in (embed.description or "")

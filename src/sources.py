@@ -342,7 +342,9 @@ _SPOTIFY_URI_RE: Final = re.compile(
     r"spotify:(?:user:[^:]+:)?(track|album|playlist|artist|episode|show)"
     r":([0-9A-Za-z]{22})"
 )
-_SPOTIFY_HOSTS: Final = ("open.spotify.com", "spotify.com", "play.spotify.com")
+# Public: short_links accepts a redirect to any host a paste of the same link
+# would have been played from.
+SPOTIFY_HOSTS: Final = ("open.spotify.com", "spotify.com", "play.spotify.com")
 
 # What a sentence leaves on the end of a pasted link.
 _TRAILING_PUNCTUATION: Final = ".,!?;:"
@@ -433,7 +435,7 @@ def _parse_link(
                     f"https://www.youtube.com{inner}", decode_nested=False
                 )
         return _youtube_source(link, host, parts.path, args)
-    if host in _SPOTIFY_HOSTS:
+    if host in SPOTIFY_HOSTS:
         return _spotify_source(*_spotify_path(parts.path))
     if host == "soundcloud.com":
         return SoundcloudSource(link, process=True)

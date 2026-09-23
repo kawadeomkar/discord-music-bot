@@ -62,6 +62,10 @@ src/
 │                     # worker log plumbing
 ├── sources.py        # Input parsing → YTSource / SpotifySource / SoundcloudSource; mints query_source;
 │                     # is_mix (a YouTube Mix, which yt-dlp walks window by window)
+├── short_links.py    # spotify.link / spotify.app.link / on.soundcloud.com → the link each
+│                     # stands for: the allowlist, one non-following GET on its own session,
+│                     # the process-wide gate and the 24h/1h cache. The only place the bot
+│                     # dereferences a URL a chat message named
 ├── spotify.py        # Spotify Web API client (client-credentials, Redis-cached); the playlist
 │                     # pager, its walk slot and single flight, and the album walk
 ├── help.py           # man(1)-styled embed -help command (copy lives on the commands themselves)

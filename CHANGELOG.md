@@ -17,6 +17,24 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.55.0 — 2026-09-24
+
+**Spotify and SoundCloud short links play.** A `spotify.link`, `spotify.app.link` or
+`on.soundcloud.com` link is opened once, without following it anywhere else, and the
+Spotify or SoundCloud link it stands for plays. Before this a Spotify short link failed,
+and a SoundCloud one played through yt-dlp.
+
+- A short link that leads nowhere (an expired code, a profile or a Jam invite) is refused
+  with a message saying so; a SoundCloud one still goes to yt-dlp as it did.
+- `-remove <short link>` works the same way: it removes the song the link leads to, and a
+  re-paste of the short link still removes what that paste queued.
+- The bot's host makes that one HTTPS request to the shortener. Nothing else about outbound
+  traffic changes.
+- In the archive, a short link's `query_source` is now the service it resolved to
+  (`spotify.com`, `soundcloud.com`) rather than the shortener's host.
+- A new Redis key, `shortlink:v1:{host}/{code}`, caches each answer for a day (an hour for
+  a dead code). It carries a TTL, so the eviction policy needs nothing.
+
 ## 2.54.0 — 2026-09-24
 
 **`-remove` matches differently: a link now removes the narrowest thing it names.** No

@@ -106,6 +106,7 @@ https://open.spotify.com/track/TRACK_ID
 https://open.spotify.com/playlist/PLAYLIST_ID
 https://open.spotify.com/album/ALBUM_ID
 spotify:track:TRACK_ID                           # a Spotify URI works too
+https://spotify.link/CODE                        # a Spotify or SoundCloud short link
 https://soundcloud.com/artist/track
 https://www.tiktok.com/@user/video/VIDEO_ID      # any other yt-dlp-supported site
 never gonna give you up                          # plain text searches YouTube
@@ -121,6 +122,8 @@ YouTube's player hands you for a song you reached through a Mix carries
 A link wrapped the way Discord lets you wrap one still plays: `<link>` to hide its
 preview, a spoiler, a masked `[text](link)`, or a sentence's full stop on the end.
 Spotify artist and podcast links are refused with a message saying so.
+Short links from `spotify.link`, `spotify.app.link` and `on.soundcloud.com` are opened
+once to find the link they stand for, and that link plays.
 
 YouTube, Spotify, and SoundCloud get first-class handling (timestamps, playlist
 expansion, Spotify→YouTube matching). Any other link is handed straight to

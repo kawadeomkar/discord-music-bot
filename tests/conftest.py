@@ -21,6 +21,7 @@ from fakeredis.model import StreamEntryKey, XStream
 from redis.asyncio import Redis
 
 import src.spotify as spotify_mod
+import src.short_links as short_links_mod
 import src.youtube as youtube_mod
 from src.config import SpotifyStatus
 from src.debug import DebugSettings
@@ -176,6 +177,7 @@ async def close_shared_http_sessions(
     # close_probe_session() latches the module closed for good, which is right for
     # a process that exits after it and wrong for a suite that keeps going.
     monkeypatch.setattr(youtube_mod, "_probe_session_closed", False)
+    monkeypatch.setattr(short_links_mod, "_session_closed", False)
 
     created: list[tuple[Any, Any]] = []
     original = spotify_mod.Spotify._session_or_create
@@ -206,7 +208,10 @@ async def close_shared_http_sessions(
             # outliving its test would otherwise be holding a closed session.
             owner._session = None
     finally:
-        await close_probe_session()
+        try:
+            await close_probe_session()
+        finally:
+            await short_links_mod.close_session()
 
 
 @pytest.fixture(autouse=True, scope="session")

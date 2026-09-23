@@ -46,6 +46,7 @@ from src.commands.history import (
     HistoryFlags,
 )
 from src.play_pipeline import PlaylistInputError
+from src.short_links import UnresolvedShortLinkError
 from src.commands.analytics import AnalyticsFlags
 from src.play_placement import (
     PlaceResult,
@@ -510,6 +511,7 @@ class MusicBot(commands.Cog):
                     SpotifyRateLimitError,
                     SpotifyRequestError,
                     SpotifyRowMismatchError,
+                    UnresolvedShortLinkError,
                     UnsupportedSpotifyLinkError,
                 ),
             ):
@@ -559,11 +561,10 @@ class MusicBot(commands.Cog):
         help=(
             "Queues a song and starts playback. Takes a YouTube, Spotify or "
             "SoundCloud link \u2014 track, playlist or album, or a `spotify:` URI \u2014 "
-            "or plain words to search YouTube with.\n\n"
+            "a short link to either, or plain words to search YouTube with.\n\n"
             "Not connected? It joins your channel first; otherwise it's appended "
-            "with an estimated start time. A link's `?t=` starts it at that "
-            "offset, and a playlist link's `&index=` from that position rather than "
-            "the first track.\n\n"
+            "with an estimated start time. A link's `?t=` starts it at that offset, "
+            "and a playlist link's `&index=` from that track.\n\n"
             "Options, before the song, any order:\n\n"
             "`--now` plays it immediately. The interrupted song returns from where it "
             "left off, paused if it was paused, unless it was nearly over. Interrupt "
@@ -572,8 +573,8 @@ class MusicBot(commands.Cog):
             "a playlist or album in full, so with `--now` the interrupted song returns "
             "after the last track; `-remove <the link>` undoes it all."
             "\n\n"
-            "`--timestamp 1:32` (or `-ts`) starts the song partway in, whatever the "
-            "link, and beats its `?t=`. Also takes `2:04:30`, `90`, `90s`, "
+            "`--timestamp 1:32` (or `-ts`) starts the song partway in whatever the "
+            "link, beating its `?t=`. Also takes `2:04:30`, `90`, `90s`, "
             "`2h30m15s`. Past the end, nothing is queued."
         ),
         extras={
@@ -930,7 +931,8 @@ class MusicBot(commands.Cog):
             "removes that song however it was spelled: any copy of a YouTube link, "
             "a Spotify track link against the song it resolved to, or the link "
             "`-queue` shows. A song link copied out of a playlist takes that one "
-            "track, never the playlist.\n\n"
+            "track, never the playlist. A `spotify.link` or `on.soundcloud.com` "
+            "short link removes what the link it stands for queued.\n\n"
             "Run it with no argument for a reminder.\n\n"
             "Play requests still being looked up match the same way and are "
             "dropped before they can be queued, so a link you have only just "

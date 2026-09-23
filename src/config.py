@@ -311,6 +311,19 @@ play_slow_notice_secs = _secs(
     "PLAY_SLOW_NOTICE_SECS", 6.0, minimum=_MIN_PLAY_SLOW_NOTICE_SECS
 )
 
+# Floor for the short-link resolve: one HTTPS round trip to a shortener, so
+# anything under this is not a network timeout, it is an outage.
+_MIN_SHORT_LINK_SECS: Final[float] = 0.5
+# The budget for resolving one short link, spent on the wait for a gate slot AND
+# the request. A `-play` is held open for it with nothing on screen but typing,
+# which is why it is short; read per request, so a change applies at once.
+short_link_timeout_secs = _secs(
+    "SHORT_LINK_TIMEOUT_SECS", 3.0, minimum=_MIN_SHORT_LINK_SECS
+)
+# How many short links the process resolves at once. Read when the gate is built,
+# which happens once per event loop: a built semaphore cannot be resized.
+short_link_concurrency = _count("SHORT_LINK_CONCURRENCY", 4, minimum=_MIN_PLAY_COUNT)
+
 
 def _parse_bool_env(name: str) -> bool:
     """Strict boolean knob: unset and empty are False, a typo (`=on`) raises

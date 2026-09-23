@@ -46,6 +46,10 @@ play():
   │      • --now                     → interrupt, park a resume tail (resume_paused=True)
   │      • plain -play + PAUSED song → same flow, resume_paused=False ("-play means play")
   │      • --next                    → NOT here: it never interrupts, paused or not
+  ├─ resolve_input (short_links.py): a spotify.link / spotify.app.link / on.soundcloud.com
+  │        code is resolved (one request, no redirect-following, allowlisted targets,
+  │        cached) and its target parsed in its place; user_input keeps what was typed.
+  │        docs/ARCHITECTURE.md#short-links
   ├─ parse_input (sources.py): one token once Discord's wrappers are off → parse_url, a
   │        linear, anchored link test (youtube/spotify/soundcloud; any other http(s)
   │        host → URLSource.OTHER for yt-dlp; a Spotify link that names nothing
