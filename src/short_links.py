@@ -16,20 +16,19 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import redis.asyncio as aioredis
+from opentelemetry import trace
 
 from src import config
 from src.redis_client import cache_get, cache_set
 from src.sources import (
-    SPOTIFY_HOSTS,
     LINK_MAX_CHARS,
     ParsedSource,
+    SPOTIFY_HOSTS,
     URLSource,
     UnsupportedSpotifyLinkError,
     YTSource,
     parse_input,
 )
-from opentelemetry import trace
-
 from src.telemetry import get_tracer
 from src.util import get_logger
 
