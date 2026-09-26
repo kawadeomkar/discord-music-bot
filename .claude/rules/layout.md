@@ -95,7 +95,8 @@ src/
 └── util.py           # logger factory, embed helpers (safe_label, verbatim_code),
                       # fmt_duration/fmt_seconds, progress_bar/progress_line (the NP bar and
                       # the card's), task helpers (spawn_background, cancel_task, join_task,
-                      # set_within), channel_claim, ProgressFn, PoolSlotUnavailable,
+                      # set_within), channel_claim, near_flag (the did-you-mean every
+                      # command with `--` flags shares), ProgressFn, PoolSlotUnavailable,
                       # is_operator (the owner check -debug and -ping share)
 
 scripts/              # run by hand, never imported by the bot — so the runtime image

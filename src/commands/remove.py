@@ -73,10 +73,6 @@ def _positions_label(positions: tuple[int, ...]) -> str:
     return ", ".join(f"#{p}" for p in positions)
 
 
-def _is(positions: tuple[int, ...]) -> str:
-    return "is" if len(positions) == 1 else "are"
-
-
 # The service a link belongs to, for the ORIGIN reply that names what was typed.
 _SERVICE = {
     URLSource.YOUTUBE: "YouTube ",
@@ -366,7 +362,8 @@ async def _run_positions(
     outcome = await mp.queue_remove_positions(positions)
     _record_positions(positions, outcome)
     starting = (
-        f"{_positions_label(outcome.starting)} {_is(outcome.starting)} starting "
+        f"{_positions_label(outcome.starting)} "
+        f"{pluralize(len(outcome.starting), 'is', 'are')} starting "
         "now; `-skip` once it plays."
         if outcome.starting
         else ""
@@ -376,7 +373,8 @@ async def _run_positions(
         await ctx.send(
             embed=notice_embed(
                 f"Nothing removed: the queue has {size} {pluralize(size, 'song')}, "
-                f"and {_positions_label(outcome.missing)} {_is(outcome.missing)} "
+                f"and {_positions_label(outcome.missing)} "
+                f"{pluralize(len(outcome.missing), 'is', 'are')} "
                 "past the end.",
                 discord.Color.red(),
             )

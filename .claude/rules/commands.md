@@ -45,9 +45,10 @@ what the command can accept.
 
 | The command takes | Use | Today |
 |---|---|---|
-| nothing, or one positional — consume-rest included | discord.py's own parameters | 14 commands; `-volume <0-100>`, `-remove <needle>` |
+| nothing, or one positional — consume-rest included | discord.py's own parameters | 13 commands; `-volume <0-100>`, `-skip` |
 | options only, no free text | `commands.FlagConverter` | `-history`, `-analytics`, `-leaderboard` |
 | free text AND options | `play_placement._PLAY_OPTIONS` + `split_play_args` | `-play`, `-playnow`, `-playnext` |
+| free text AND one leading flag | `guild_queue.split_remove_args` | `-remove <needle>` \| `-remove --pos 3, 5` |
 | a grammar of its own (scopes, bounds, suggestions) | a module registry | `-settings`, `-debug` |
 
 **`FlagConverter` cannot take a command with free text.** It requires a `name:` prefix
@@ -81,5 +82,9 @@ whether the next token is consumed. Parsing, refusals and the did-you-mean all f
 command-list heading at `_WIDTH = 48`. See docs/ARCHITECTURE.md#the-play-flag-grammar.
 
 **A fourth command needing free text plus options** is the trigger to lift the registry
-out of `play_placement.py` into its own module. Until then it has one caller and the
-generality would be speculative.
+out of `play_placement.py` into its own module. `-remove` is the second and does NOT
+take it: one flag whose value is a list of positions needs no `read`/`constant` pair, no
+mutual exclusion and no value parser, so `split_remove_args` is fifteen lines against the
+registry's 173. What the two do share is the near-miss did-you-mean, which is why that
+half alone was lifted — `util.near_flag`, two callers. The registry itself still has one,
+and until a fourth arrives the generality would be speculative.

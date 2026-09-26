@@ -1,6 +1,6 @@
 import asyncio
-import functools
 import contextlib
+import functools
 import re
 import time
 from typing import Any, Final, Optional
