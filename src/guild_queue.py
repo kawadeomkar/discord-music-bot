@@ -25,8 +25,8 @@ entries via SongQueueEntry.from_crashed_state).
 """
 
 import asyncio
-import functools
 import contextlib
+import functools
 import random
 import sys
 from collections import deque

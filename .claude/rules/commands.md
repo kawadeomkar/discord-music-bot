@@ -58,8 +58,9 @@ flag spelled inside the text is lifted out and raises `BadFlagArgument`. It fits
 `-history --limit 5` precisely because there is nothing there for a flag to swallow.
 
 **`-play`'s query is not ordinary free text**: it is stamped as the entry's `origin`,
-which is what `-remove` matches on. An option lifted out of mid-line, or a `name:`
-prefix left in, persists a value the user never typed and the song becomes unremovable.
+the narrowest of the tiers `-remove` matches on. An option lifted out of mid-line, or a
+`name:` prefix left in, persists a value the user never typed, so re-pasting the command
+no longer takes back what it queued — only a link naming the song still reaches it.
 That is why the grammar reads only a LEADING RUN of options and hands everything from
 the first non-option token through verbatim.
 
