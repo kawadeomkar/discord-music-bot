@@ -410,14 +410,14 @@ class TestResolveInput:
     async def test_a_spotify_short_link_is_parsed_as_its_target(self) -> None:
         with patch.object(short_links, "_get_session", return_value=_session()):
             source = await resolve_input("https://spotify.link/AbCdEfGhIjK", redis=None)
-        assert source == SpotifySource(SourceType.TRACK, _TRACK)
+        assert source == SpotifySource(type=SourceType.TRACK, id=_TRACK)
 
     async def test_a_soundcloud_short_link_is_parsed_as_its_target(self) -> None:
         with patch.object(
             short_links, "_get_session", return_value=_session(302, _SOUNDCLOUD_TARGET)
         ):
             source = await resolve_input("on.soundcloud.com/AbC12", redis=None)
-        assert source == SoundcloudSource(_SOUNDCLOUD_TARGET, process=True)
+        assert source == SoundcloudSource(url=_SOUNDCLOUD_TARGET, process=True)
 
     @pytest.mark.parametrize(
         "text",
@@ -483,7 +483,9 @@ class TestResolveInput:
             short_links, "_get_session", return_value=_session(307, album)
         ):
             source = await resolve_input("https://spotify.link/AbCdEfGhIjK", redis=None)
-        assert source == SpotifySource(SourceType.ALBUM, "4aawyAB9vmqN3uQ7FjRGTy")
+        assert source == SpotifySource(
+            type=SourceType.ALBUM, id="4aawyAB9vmqN3uQ7FjRGTy"
+        )
 
     async def test_a_short_link_to_a_refused_kind_is_refused_the_same_way(
         self,
@@ -502,9 +504,9 @@ class TestResolveInput:
         it."""
         typed = "https://spotify.link/AbCdEfGhIjK"
         item = QueueObject(
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "Song",
-            MagicMock(),
+            webpage_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            title="Song",
+            requester=MagicMock(),
             user_input=typed,
         )
         assert remove_matcher(typed).tier_of(item) is RemoveMode.ORIGIN
@@ -519,7 +521,7 @@ class TestResolveNeedle:
             target, outcome = await short_links.resolve_needle(
                 "https://spotify.link/AbCdEfGhIjK", redis=None
             )
-        assert target == SpotifySource(SourceType.TRACK, _TRACK)
+        assert target == SpotifySource(type=SourceType.TRACK, id=_TRACK)
         assert outcome is short_links.Outcome.RESOLVED
 
     async def test_a_needle_that_is_no_short_link_resolves_nothing(self) -> None:
