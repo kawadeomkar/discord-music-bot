@@ -1,5 +1,6 @@
 """Tests for src/sources.py — URL parsing and source type detection."""
 
+import dataclasses
 import re
 import time
 from collections.abc import Callable
@@ -410,7 +411,9 @@ class TestParseUrlSpotify:
         """Localized clients prefix `intl-<locale>`, and the embed player `embed/`.
         Real locales answer 200 on that path, so it is what users paste."""
         result = parse_url(f"https://open.spotify.com/{path}")
-        assert result == SpotifySource(SourceType.TRACK, "4cOdK2wGLETKBW3PvgPWqT")
+        assert result == SpotifySource(
+            type=SourceType.TRACK, id="4cOdK2wGLETKBW3PvgPWqT"
+        )
 
     @pytest.mark.parametrize(
         "link",
@@ -425,7 +428,9 @@ class TestParseUrlSpotify:
         self, link: str
     ) -> None:
         result = parse_input(link)
-        assert result == SpotifySource(SourceType.PLAYLIST, "37i9dQZF1DXcBWIGoYBM5M")
+        assert result == SpotifySource(
+            type=SourceType.PLAYLIST, id="37i9dQZF1DXcBWIGoYBM5M"
+        )
 
     def test_a_uri_that_is_not_a_spotify_item_stays_a_search(self) -> None:
         """Only the exact URI shape is Spotify's; anything else spelled with the
@@ -1569,8 +1574,38 @@ class TestSourceIdentity:
     def test_a_hand_built_soundcloud_source_reads_its_link(self) -> None:
         """The ids are properties over what the source stores, so a source built
         outside the parser, scheme-less or not, still names its track."""
-        assert SoundcloudSource("soundcloud.com/a/b").source_id == "a/b"
-        assert SoundcloudSource("https://soundcloud.com/a/b").collection_id == ""
+        assert SoundcloudSource(url="soundcloud.com/a/b").source_id == "a/b"
+        assert SoundcloudSource(url="https://soundcloud.com/a/b").collection_id == ""
+
+
+class TestParseResultsMeetTheDataclassConvention:
+    """The three parse results are value objects: frozen, slotted and built by
+    keyword (CLAUDE.md, code conventions). Pinned at runtime beside the pyright
+    proof that no positional construction survives in src or tests."""
+
+    def test_a_youtube_parse_is_frozen_slotted_and_keyword_only(self) -> None:
+        source = YTSource(url="https://yt.com/watch?v=1")
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(source, "ts", 5)
+        assert not hasattr(source, "__dict__")
+        with pytest.raises(TypeError):
+            YTSource("https://yt.com/watch?v=1")  # pyright: ignore[reportCallIssue]
+
+    def test_a_spotify_parse_is_frozen_slotted_and_keyword_only(self) -> None:
+        source = SpotifySource(type=SourceType.TRACK, id="4cOdK2wGLETKBW3PvgPWqT")
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(source, "id", "x")
+        assert not hasattr(source, "__dict__")
+        with pytest.raises(TypeError):
+            SpotifySource(SourceType.TRACK, "x")  # pyright: ignore[reportCallIssue]
+
+    def test_a_soundcloud_parse_is_frozen_slotted_and_keyword_only(self) -> None:
+        source = SoundcloudSource(url="https://soundcloud.com/a/b")
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(source, "ts", 5)
+        assert not hasattr(source, "__dict__")
+        with pytest.raises(TypeError):
+            SoundcloudSource("https://soundcloud.com/a/b")  # pyright: ignore[reportCallIssue]
 
 
 # Links whose video id yt-dlp should read exactly as the parser does. The

@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import dataclasses
 import pathlib
 import contextlib
 import inspect
@@ -13,7 +14,7 @@ import discord
 import pytest
 
 from src import play_pipeline
-from src.guild_state import Analytics
+from src.queue_item import QueueObject
 from src.config import SpotifyStatus
 from src.musicbot import MusicBot, SpotifyDisabledError
 from src.musicplayer import MusicPlayer
@@ -48,14 +49,16 @@ from src.sources import (
     timestamp_warning,
 )
 from src.spotify import SpotifyPlaylist, SpotifyTrack
-from src.youtube import YTDL, QueueObject
+from src.youtube import YTDL, YoutubePlaylist
 from tests.helpers import (
+    Ask,
     admit,
     command_callback,
     connected_vc,
     in_authors_channel,
     no_typing,
     mock_mp,
+    passthrough_prefetch,
     queue_object,
     stub_requester,
     stub_yt_playlist,
@@ -63,7 +66,7 @@ from tests.helpers import (
 )
 
 
-_ANALYTICS = Analytics(queued_at=1752530000.5, queue_position=0)
+_ANALYTICS: Ask = {"queued_at": 1752530000.5, "queue_position": 0}
 
 
 _ORIGIN = "https://yt.com/v=origin"
@@ -83,13 +86,18 @@ def _spotify_playlist(
     fields.setdefault("link", "https://open.spotify.com/playlist/pid123")
     items = []
     for offset, title in enumerate(titles):
-        item = unresolved(title, who, user_input=_ORIGIN)
         row = rows[offset] if rows else None
-        item.title = row.name if row else ""
-        item.uploader = (", ".join(row.artists) or None) if row else None
-        item.duration = row.duration_secs if row else None
-        item.webpage_url = (row.url or "") if row else ""
-        items.append(item)
+        items.append(
+            unresolved(
+                title,
+                who,
+                user_input=_ORIGIN,
+                title=row.name if row else "",
+                uploader=(", ".join(row.artists) or None) if row else None,
+                duration=row.duration_secs if row else None,
+                webpage_url=(row.url or "") if row else "",
+            )
+        )
     return ResolvedPlaylist(tracks=items, **fields)
 
 
@@ -111,7 +119,7 @@ class TestQueueSource:
         result = await play_pipeline.queue_source(
             mock_ctx,
             source,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             mode=ResolveMode.FLAT_OK,
             cog=music_bot,
@@ -146,7 +154,7 @@ class TestQueueSource:
         result = await play_pipeline.queue_source(
             mock_ctx,
             source,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             mode=ResolveMode.FLAT_OK,
             cog=music_bot,
@@ -185,7 +193,7 @@ class TestQueueSource:
         result = await play_pipeline.queue_source(
             mock_ctx,
             source,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=link,
             mode=ResolveMode.FLAT_OK,
             cog=music_bot,
@@ -197,16 +205,28 @@ class TestQueueSource:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         source = SpotifySource(type=SourceType.TRACK, id="tid123")
-        fake_qobj = QueueObject("https://yt.com/v=1", "My Track", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="My Track",
+            requester=mock_ctx.author,
+        )
         assert music_bot.spotify is not None  # fixture provides a mock client
-        music_bot.spotify.track = AsyncMock(return_value="My Track Artist")
+        music_bot.spotify.track = AsyncMock(
+            return_value=SpotifyTrack(
+                name="My Track",
+                artists=["Artist"],
+                duration_secs=200,
+                url=None,
+                isrc="GBAHS1600463",
+            )
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=fake_qobj)
         ):
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -218,7 +238,9 @@ class TestQueueSource:
     ) -> None:
         source = YTSource(url="https://yt.com/watch?v=abc", process=False)
         fake_qobj = QueueObject(
-            "https://yt.com/watch?v=abc", "YT Song", mock_ctx.author
+            webpage_url="https://yt.com/watch?v=abc",
+            title="YT Song",
+            requester=mock_ctx.author,
         )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=fake_qobj)
@@ -226,7 +248,7 @@ class TestQueueSource:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -298,7 +320,7 @@ class TestTheStartOffsetReachesTheSong:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 start_offset=92,
@@ -316,7 +338,7 @@ class TestTheStartOffsetReachesTheSong:
             await play_pipeline.queue_source(
                 mock_ctx,
                 SoundcloudSource(url="https://soundcloud.com/a/b"),
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 start_offset=92,
@@ -334,7 +356,11 @@ class TestTheStartOffsetReachesTheSong:
         source = parse_url("https://youtube.com/watch?v=vid00000004&list=PL1&index=4")
         tracks = [
             queue_object(
-                QueueObject(f"https://yt.com/v=vid0000000{n}", f"S{n}", mock_ctx.author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v=vid0000000{n}",
+                    title=f"S{n}",
+                    requester=mock_ctx.author,
+                )
             )
             for n in range(1, 6)
         ]
@@ -342,7 +368,7 @@ class TestTheStartOffsetReachesTheSong:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 start_offset=92,
@@ -364,7 +390,11 @@ class TestTheStartOffsetReachesTheSong:
         source = parse_url("https://youtube.com/watch?v=vid00000004&list=PL1")
         tracks = [
             queue_object(
-                QueueObject(f"https://yt.com/v=vid0000000{n}", f"S{n}", mock_ctx.author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v=vid0000000{n}",
+                    title=f"S{n}",
+                    requester=mock_ctx.author,
+                )
             )
             for n in range(1, 6)
         ]
@@ -372,7 +402,7 @@ class TestTheStartOffsetReachesTheSong:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 start_offset=92,
@@ -459,7 +489,10 @@ class TestStartOffsetRefusals:
 
     def test_an_offset_at_or_past_the_end_is_refused(self, mock_ctx: MagicMock) -> None:
         qobj = QueueObject(
-            "https://yt.com/v=1", "Test Song", mock_ctx.author, duration=210
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+            duration=210,
         )
         assert past_end_refusal(qobj, 210) is not None
         assert past_end_refusal(qobj, 900) is not None
@@ -472,7 +505,10 @@ class TestStartOffsetRefusals:
         ffmpeg judges it."""
         for duration in (None, 0):
             qobj = QueueObject(
-                "https://yt.com/v=1", "Live", mock_ctx.author, duration=duration
+                webpage_url="https://yt.com/v=1",
+                title="Live",
+                requester=mock_ctx.author,
+                duration=duration,
             )
             assert past_end_refusal(qobj, 9000) is None
 
@@ -480,7 +516,11 @@ class TestStartOffsetRefusals:
         """A link's own `?t=` past the end keeps starting at 0:00 as it always
         has; only the explicit flag is answered."""
         qobj = QueueObject(
-            "https://yt.com/v=1", "T", mock_ctx.author, duration=60, ts=900
+            webpage_url="https://yt.com/v=1",
+            title="T",
+            requester=mock_ctx.author,
+            duration=60,
+            ts=900,
         )
         assert past_end_refusal(qobj, None) is None
 
@@ -499,7 +539,11 @@ class TestStartOffsetRefusals:
         placement has to answer it the way the interjection does — there the head
         arrives as a bare QueueObject and would be checked either way."""
         head = QueueObject(
-            "https://yt.com/v=v4", "S4", mock_ctx.author, duration=210, ts=9000
+            webpage_url="https://yt.com/v=v4",
+            title="S4",
+            requester=mock_ctx.author,
+            duration=210,
+            ts=9000,
         )
         playlist = ResolvedPlaylist(tracks=[head])
         assert past_end_refusal(playlist, 9000) is not None
@@ -507,7 +551,10 @@ class TestStartOffsetRefusals:
 
     def test_it_names_both_clocks(self, mock_ctx: MagicMock) -> None:
         qobj = QueueObject(
-            "https://yt.com/v=1", "Test Song", mock_ctx.author, duration=210
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+            duration=210,
         )
         refusal = past_end_refusal(qobj, 7470)
         assert refusal is not None
@@ -519,7 +566,10 @@ class TestStartOffsetRefusals:
     ) -> None:
         """The title is yt-dlp's text on its way into an embed description."""
         qobj = QueueObject(
-            "https://yt.com/v=1", "[a](http://evil)`x`", mock_ctx.author, duration=60
+            webpage_url="https://yt.com/v=1",
+            title="[a](http://evil)`x`",
+            requester=mock_ctx.author,
+            duration=60,
         )
         refusal = past_end_refusal(qobj, 900)
         assert refusal is not None
@@ -542,13 +592,50 @@ class TestEnqueuePlaylist:
             resolved,
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             placement=placement,
             cog=music_bot,
         )
 
     # ── Facts shared by both paths ────────────────────────────────────────────
+
+    async def test_the_track_count_line_names_the_provider(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The noun alone calls both a "playlist", and the provider is what says
+        whether those tracks are pages or searches still to resolve."""
+        # Parsed, not hand-built: the token the line prints is the one parse_url
+        # stamps on a pasted collection link.
+        yt = parse_url("https://www.youtube.com/playlist?list=PLtest")
+        assert isinstance(yt, YTSource)
+        with caplog.at_level("INFO"):
+            await self._enqueue(
+                music_bot,
+                mock_ctx,
+                _enqueue_mp(mock_ctx),
+                SpotifySource(type=SourceType.PLAYLIST, id="pid123"),
+                _spotify_playlist(["T"]),
+            )
+            await self._enqueue(
+                music_bot,
+                mock_ctx,
+                _enqueue_mp(mock_ctx),
+                yt,
+                ResolvedPlaylist(
+                    tracks=[
+                        QueueObject(
+                            webpage_url="https://yt.com/v=1",
+                            title="T",
+                            requester=mock_ctx.author,
+                        )
+                    ],
+                    link=yt.url,
+                ),
+            )
+
+        assert "spotify.com playlist track count: 1" in caplog.text
+        assert "youtube.com playlist track count: 1" in caplog.text
 
     async def test_spotify_links_the_playlist_name_and_passes_its_length(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -600,9 +687,16 @@ class TestEnqueuePlaylist:
         )
         tracks = [
             QueueObject(
-                "https://yt.com/watch?v=1", "T1", mock_ctx.author, duration=100
+                webpage_url="https://yt.com/watch?v=1",
+                title="T1",
+                requester=mock_ctx.author,
+                duration=100,
             ),
-            QueueObject("https://yt.com/watch?v=2", "T2", mock_ctx.author),
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=2",
+                title="T2",
+                requester=mock_ctx.author,
+            ),
         ]
         mp = _enqueue_mp(mock_ctx)
 
@@ -745,7 +839,13 @@ class TestEnqueuePlaylist:
             type=SourceType.PLAYLIST,
             collection_id="PLtest",
         )
-        tracks = [QueueObject("https://yt.com/watch?v=1", "T1", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="T1",
+                requester=mock_ctx.author,
+            )
+        ]
         mp = _enqueue_mp(mock_ctx)
 
         await self._enqueue(
@@ -784,8 +884,16 @@ class TestEnqueuePlaylist:
             collection_id="PLtest",
         )
         qobjs = [
-            QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author),
-            QueueObject("https://yt.com/watch?v=2", "Track 2", mock_ctx.author),
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="Track 1",
+                requester=mock_ctx.author,
+            ),
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=2",
+                title="Track 2",
+                requester=mock_ctx.author,
+            ),
         ]
         mp = _enqueue_mp(mock_ctx)
 
@@ -795,7 +903,7 @@ class TestEnqueuePlaylist:
             ResolvedPlaylist(tracks=qobjs, link=source.url),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -822,7 +930,13 @@ class TestEnqueuePlaylist:
             collection_id="PLtest",
             index=4,
         )
-        qobjs = [QueueObject("https://yt.com/watch?v=4", "Track 4", mock_ctx.author)]
+        qobjs = [
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=4",
+                title="Track 4",
+                requester=mock_ctx.author,
+            )
+        ]
         mp = _enqueue_mp(mock_ctx)
 
         await play_pipeline.enqueue_playlist(
@@ -831,7 +945,7 @@ class TestEnqueuePlaylist:
             ResolvedPlaylist(tracks=qobjs, skipped=3),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -848,7 +962,13 @@ class TestEnqueuePlaylist:
             type=SourceType.PLAYLIST,
             collection_id="PLtest",
         )
-        qobjs = [QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author)]
+        qobjs = [
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="Track 1",
+                requester=mock_ctx.author,
+            )
+        ]
         mp = _enqueue_mp(mock_ctx)
 
         await play_pipeline.enqueue_playlist(
@@ -857,7 +977,7 @@ class TestEnqueuePlaylist:
             ResolvedPlaylist(tracks=qobjs),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -873,7 +993,13 @@ class TestEnqueuePlaylist:
             type=SourceType.PLAYLIST,
             collection_id="PLtest",
         )
-        qobjs = [QueueObject("https://yt.com/watch?v=1", "Only Track", mock_ctx.author)]
+        qobjs = [
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="Only Track",
+                requester=mock_ctx.author,
+            )
+        ]
         mp = _enqueue_mp(mock_ctx)
 
         await play_pipeline.enqueue_playlist(
@@ -882,7 +1008,7 @@ class TestEnqueuePlaylist:
             ResolvedPlaylist(tracks=qobjs),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -899,7 +1025,13 @@ class TestEnqueuePlaylist:
             type=SourceType.PLAYLIST,
             collection_id="PLtest",
         )
-        qobjs = [QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author)]
+        qobjs = [
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="Track 1",
+                requester=mock_ctx.author,
+            )
+        ]
         mp = _enqueue_mp(mock_ctx)
 
         await play_pipeline.enqueue_playlist(
@@ -908,7 +1040,7 @@ class TestEnqueuePlaylist:
             ResolvedPlaylist(tracks=qobjs),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -932,7 +1064,7 @@ class TestEnqueuePlaylist:
             _spotify_playlist(titles),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -956,7 +1088,7 @@ class TestEnqueuePlaylist:
             _spotify_playlist(["Song A", "Song B"], mock_ctx.author),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -980,7 +1112,7 @@ class TestEnqueuePlaylist:
             _spotify_playlist([f"Song {n}" for n in range(300)]),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -999,7 +1131,7 @@ class TestEnqueuePlaylist:
             _spotify_playlist(["Song A"]),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -1025,7 +1157,7 @@ class TestEnqueuePlaylist:
             _spotify_playlist([f"Song {n}" for n in range(300)]),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -1085,7 +1217,7 @@ class TestEnqueuePlaylist:
                 _spotify_playlist([f"Song {n}" for n in range(500)], title="Biteki"),
                 mp,
                 admit(music_bot, mock_ctx, mp),
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 cog=music_bot,
             )
@@ -1105,7 +1237,7 @@ class TestEnqueuePlaylist:
             _spotify_playlist(titles),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -1121,8 +1253,16 @@ class TestEnqueuePlaylist:
         queue_put_next's neutralize under it — so the settle is hoisted once, above
         the branch, for the same reason the single-track route hoists its own."""
         qobjs = [
-            QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author),
-            QueueObject("https://yt.com/watch?v=2", "Track 2", mock_ctx.author),
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="Track 1",
+                requester=mock_ctx.author,
+            ),
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=2",
+                title="Track 2",
+                requester=mock_ctx.author,
+            ),
         ]
         mp = _enqueue_mp(mock_ctx)
         order: list[str] = []
@@ -1145,7 +1285,7 @@ class TestEnqueuePlaylist:
             ResolvedPlaylist(tracks=qobjs),
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             placement=Placement.NEXT,
             cog=music_bot,
@@ -1159,8 +1299,10 @@ class TestEnqueuePlaylist:
         resolves at dequeue — and prefetch_stream reads a webpage_url it has not
         got, which would raise AFTER the tracks are already queued."""
         head = unresolved("song one")
-        with patch.object(YTDL, "prefetch_stream", new=AsyncMock()) as warm:
-            await play_pipeline._warm_front_track([head], Placement.NEXT, cog=music_bot)
+        with patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()) as warm:
+            await play_pipeline._warm_front_track(
+                [head], Placement.NEXT, mp=mock_mp(), cog=music_bot
+            )
         warm.assert_not_awaited()
 
     @pytest.mark.parametrize("placement", list(Placement))
@@ -1192,7 +1334,10 @@ class TestEnqueuePlaylist:
         mp.queue_put_next = AsyncMock(side_effect=_put_front)
         tracks = [
             QueueObject(
-                f"https://yt.com/v={n}", f"T{n}", mock_ctx.author, user_input=link
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"T{n}",
+                requester=mock_ctx.author,
+                user_input=link,
             )
             for n in range(4)
         ]
@@ -1208,7 +1353,7 @@ class TestEnqueuePlaylist:
                 ResolvedPlaylist(tracks=tracks),
                 mp,
                 admit(music_bot, mock_ctx, mp),
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=link,
                 placement=placement,
                 cog=music_bot,
@@ -1249,7 +1394,10 @@ class TestEnqueueSingle:
         mp.queue_put = AsyncMock(side_effect=_put)
         head, *tail = [
             QueueObject(
-                f"https://yt.com/v={n}", f"T{n}", mock_ctx.author, user_input=link
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"T{n}",
+                requester=mock_ctx.author,
+                user_input=link,
             )
             for n in range(4)
         ]
@@ -1282,9 +1430,15 @@ class TestEnqueueSingle:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = mock_mp()
-        head = QueueObject("https://yt.com/v=0", "Head", mock_ctx.author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=0", title="Head", requester=mock_ctx.author
+        )
         tail = [
-            QueueObject(f"https://yt.com/v={n}", f"T{n}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"T{n}",
+                requester=mock_ctx.author,
+            )
             for n in (1, 2)
         ]
 
@@ -1308,12 +1462,20 @@ class TestEnqueueSingle:
     @staticmethod
     def _playing_mp(head: Any = None) -> MagicMock:
         """A player with a song live and `head` at the queue front. The default
-        head is a fresh Mock, i.e. NOT the song being queued."""
+        head is a fresh Mock, i.e. NOT the song being queued; passing the song
+        means the put lands it at the head — the depth stamp re-mints the item,
+        so the head is what the put was given, not the caller's object."""
         mp = mock_mp(qsize=0)
         mp.queue.peek_next = MagicMock(
             return_value=head if head is not None else MagicMock()
         )
         mp.queue_put = AsyncMock()
+        if head is not None:
+
+            async def _land(item: QueueObject, **_: Any) -> None:
+                mp.queue.peek_next = MagicMock(return_value=item)
+
+            mp.queue_put = AsyncMock(side_effect=_land)
         mp.repin_now_playing = AsyncMock(return_value=True)
         return mp
 
@@ -1327,7 +1489,11 @@ class TestEnqueueSingle:
             MagicMock(spec=discord.VoiceClient), mock_ctx
         )
         mock_ctx.voice_client.is_playing.return_value = True
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = self._playing_mp(head=qobj)
 
         await play_pipeline.enqueue_single(
@@ -1349,7 +1515,11 @@ class TestEnqueueSingle:
             MagicMock(spec=discord.VoiceClient), mock_ctx
         )
         mock_ctx.voice_client.is_playing.return_value = True
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = self._playing_mp()  # head is some other song
 
         await play_pipeline.enqueue_single(
@@ -1361,7 +1531,11 @@ class TestEnqueueSingle:
         )
 
         mp.repin_now_playing.assert_not_awaited()
-        mp.build_queued_song_embed.assert_called_once_with(qobj, note="", warning=None)
+        # The card is built from the item the put took, re-minted with its depth.
+        (queued,), _ = mp.queue_put.await_args
+        mp.build_queued_song_embed.assert_called_once_with(
+            queued, note="", warning=None
+        )
         assert (
             mock_ctx.send.await_args.kwargs["embed"]
             is mp.build_queued_song_embed.return_value
@@ -1376,7 +1550,11 @@ class TestEnqueueSingle:
             MagicMock(spec=discord.VoiceClient), mock_ctx
         )
         mock_ctx.voice_client.is_playing.return_value = True
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = self._playing_mp(head=qobj)
         mp.repin_now_playing = AsyncMock(return_value=False)
 
@@ -1402,7 +1580,11 @@ class TestEnqueueSingle:
             MagicMock(spec=discord.VoiceClient), mock_ctx
         )
         mock_ctx.voice_client.is_playing.return_value = True
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = self._playing_mp(head=qobj)
 
         await play_pipeline.enqueue_single(
@@ -1424,7 +1606,11 @@ class TestEnqueueSingle:
             MagicMock(spec=discord.VoiceClient), mock_ctx
         )
         mock_ctx.voice_client.is_playing.return_value = True
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = self._playing_mp()
 
         await play_pipeline.enqueue_single(
@@ -1436,8 +1622,9 @@ class TestEnqueueSingle:
             cog=music_bot,
         )
 
+        (queued,), _ = mp.queue_put.await_args
         mp.build_queued_song_embed.assert_called_once_with(
-            qobj, note="", warning="watch out"
+            queued, note="", warning="watch out"
         )
 
     async def test_enqueues_before_reading_the_head(
@@ -1450,12 +1637,18 @@ class TestEnqueueSingle:
             MagicMock(spec=discord.VoiceClient), mock_ctx
         )
         mock_ctx.voice_client.is_playing.return_value = True
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = self._playing_mp(head=None)
         mp.queue.peek_next = MagicMock(return_value=None)
 
-        async def _put(_: Any) -> None:
-            mp.queue.peek_next = MagicMock(return_value=qobj)
+        async def _put(item: QueueObject) -> None:
+            # What the put lands is what the head reads back — the depth stamp
+            # re-mints the item, so it is not the object the caller passed in.
+            mp.queue.peek_next = MagicMock(return_value=item)
 
         mp.queue_put = AsyncMock(side_effect=_put)
 
@@ -1473,7 +1666,11 @@ class TestEnqueueSingle:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mock_ctx.voice_client = None
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         mp = MagicMock()
         mp.queue.display_size.return_value = 0
@@ -1503,7 +1700,11 @@ class TestASongBehindTheInFlightHeadIsConfirmed:
         mp.queue.qsize = MagicMock(return_value=0)
         mp.queue.display_size = MagicMock(return_value=1)
         mp.queue.peek_next = MagicMock(return_value=None)
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         await play_pipeline.enqueue_single(
             mock_ctx, qobj, mp, admit(music_bot, mock_ctx, mp), cog=music_bot
@@ -1521,7 +1722,11 @@ class TestTimestampWarningReachesTheUser:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mp = mock_mp(qsize=3)  # something already queued
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         await play_pipeline.enqueue_single(
             mock_ctx,
@@ -1545,7 +1750,11 @@ class TestTimestampWarningReachesTheUser:
         mp = mock_mp()
         mock_ctx.voice_client = connected_vc(mock_ctx)
         mock_ctx.voice_client.is_playing = MagicMock(return_value=False)
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         await play_pipeline.enqueue_single(
             mock_ctx,
@@ -1570,7 +1779,11 @@ class TestTimestampWarningReachesTheUser:
         build their own embeds. `-p --next <link>?t=bogus` would otherwise lose the
         only word the user gets that the timestamp was ignored."""
         mp = mock_mp(qsize=3)
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         await play_pipeline.enqueue_single(
             mock_ctx,
@@ -1605,15 +1818,27 @@ class TestQuerySourceClassification:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         source = SpotifySource(type=SourceType.TRACK, id="tid123")
-        fake_qobj = QueueObject("https://yt.com/v=1", "My Track", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="My Track",
+            requester=mock_ctx.author,
+        )
         assert music_bot.spotify is not None
-        music_bot.spotify.track = AsyncMock(return_value="My Track Artist")
+        music_bot.spotify.track = AsyncMock(
+            return_value=SpotifyTrack(
+                name="My Track",
+                artists=["Artist"],
+                duration_secs=200,
+                url=None,
+                isrc="GBAHS1600463",
+            )
+        )
         spy = AsyncMock(return_value=fake_qobj)
         with patch("src.play_pipeline.YTDL.yt_source", new=spy):
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1624,13 +1849,15 @@ class TestQuerySourceClassification:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         source = parse_input("never gonna give you up")
-        fake_qobj = QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song", requester=mock_ctx.author
+        )
         spy = AsyncMock(return_value=fake_qobj)
         with patch("src.play_pipeline.YTDL.yt_source", new=spy):
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1642,13 +1869,15 @@ class TestQuerySourceClassification:
     ) -> None:
         url = "https://www.tiktok.com/@user/video/1234567890"
         source = parse_input(url)
-        fake_qobj = QueueObject(url, "Clip", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url=url, title="Clip", requester=mock_ctx.author
+        )
         spy = AsyncMock(return_value=fake_qobj)
         with patch("src.play_pipeline.YTDL.yt_source", new=spy):
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1663,7 +1892,11 @@ class TestQuerySourceClassification:
         url = "https://www.youtube.com/playlist?list=PLabc"
         source = parse_input(url)
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"T{i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"T{i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         spy = stub_yt_playlist(tracks)
@@ -1671,7 +1904,7 @@ class TestQuerySourceClassification:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1682,7 +1915,11 @@ class TestQuerySourceClassification:
     @staticmethod
     def _yt_tracks(author: MagicMock, count: int) -> list[QueueObject]:
         return [
-            QueueObject(f"https://yt.com/watch?v=vid{i:08d}", f"T{i}", author)
+            QueueObject(
+                webpage_url=f"https://yt.com/watch?v=vid{i:08d}",
+                title=f"T{i}",
+                requester=author,
+            )
             for i in range(count)
         ]
 
@@ -1697,7 +1934,7 @@ class TestQuerySourceClassification:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1717,10 +1954,11 @@ class TestQuerySourceClassification:
         source = parse_input(url)
         tracks = [
             QueueObject(
-                f"https://yt.com/watch?v=v{i}",
-                f"T{i}",
-                mock_ctx.author,
-                analytics=Analytics(queued_at=1752530000.5, queue_position=i),
+                webpage_url=f"https://yt.com/watch?v=v{i}",
+                title=f"T{i}",
+                requester=mock_ctx.author,
+                queued_at=1752530000.5,
+                queue_position=i,
             )
             for i in range(6)
         ]
@@ -1728,17 +1966,17 @@ class TestQuerySourceClassification:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
             )
         assert isinstance(result, ResolvedPlaylist)
-        assert [t.analytics.queue_position for t in result.tracks] == [0, 1, 2]
+        assert [t.queue_position for t in result.tracks] == [0, 1, 2]
         # The interjection keeps the whole tail now; -play enqueues it too.
         assert len(result.tracks) == 3
         # The ask time is untouched by the slice — one instant for the command.
-        assert all(t.analytics.queued_at == 1752530000.5 for t in result.tracks)
+        assert all(t.queued_at == 1752530000.5 for t in result.tracks)
 
     async def test_playlist_index_rebase_preserves_a_nonzero_base(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -1749,10 +1987,11 @@ class TestQuerySourceClassification:
         source = parse_input(url)
         tracks = [
             QueueObject(
-                f"https://yt.com/watch?v=v{i}",
-                f"T{i}",
-                mock_ctx.author,
-                analytics=Analytics(queued_at=1752530000.5, queue_position=2 + i),
+                webpage_url=f"https://yt.com/watch?v=v{i}",
+                title=f"T{i}",
+                requester=mock_ctx.author,
+                queued_at=1752530000.5,
+                queue_position=2 + i,
             )
             for i in range(5)
         ]
@@ -1760,13 +1999,13 @@ class TestQuerySourceClassification:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
             )
         assert isinstance(result, ResolvedPlaylist)
-        assert [t.analytics.queue_position for t in result.tracks] == [2, 3, 4]
+        assert [t.queue_position for t in result.tracks] == [2, 3, 4]
 
     async def test_playlist_index_1_queues_everything(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -1780,7 +2019,7 @@ class TestQuerySourceClassification:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1804,7 +2043,7 @@ class TestQuerySourceClassification:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1825,7 +2064,7 @@ class TestQuerySourceClassification:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1843,7 +2082,7 @@ class TestQuerySourceClassification:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1865,7 +2104,7 @@ class TestQuerySourceClassification:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -1971,7 +2210,9 @@ class TestQuerySourceClassification:
                 unavailable=0,
             )
         )
-        fake_qobj = QueueObject("https://yt.com/v=1", "Song A", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song A", requester=mock_ctx.author
+        )
         spy = AsyncMock(return_value=fake_qobj)
         with patch("src.play_pipeline.YTDL.yt_source", new=spy):
             await play_pipeline._resolve_interjection_source(
@@ -1984,7 +2225,11 @@ class TestQuerySourceClassification:
     ) -> None:
         url = "https://www.youtube.com/playlist?list=PLabc"
         source = parse_input(url)
-        tracks = [QueueObject("https://yt.com/v=1", "T", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="T", requester=mock_ctx.author
+            )
+        ]
         spy = stub_yt_playlist(tracks)
         with patch("src.play_pipeline.YTDL.yt_playlist", new=spy):
             await play_pipeline._resolve_interjection_source(
@@ -2002,10 +2247,11 @@ class TestQuerySourceClassification:
         source = parse_input(url)
         tracks = [
             QueueObject(
-                f"https://yt.com/watch?v=v{i}",
-                f"T{i}",
-                mock_ctx.author,
-                analytics=Analytics(queued_at=1752530000.5, queue_position=i),
+                webpage_url=f"https://yt.com/watch?v=v{i}",
+                title=f"T{i}",
+                requester=mock_ctx.author,
+                queued_at=1752530000.5,
+                queue_position=i,
             )
             for i in range(6)
         ]
@@ -2015,11 +2261,13 @@ class TestQuerySourceClassification:
             )
 
         head, follow_on = kept
-        assert head is tracks[3]
-        assert head.analytics.queue_position == 0
-        # Rebased kept-relative, so the tail reads 1, 2 rather than 4, 5.
-        assert follow_on == tracks[4:]
-        assert [t.analytics.queue_position for t in follow_on] == [1, 2]
+        assert head.webpage_url == tracks[3].webpage_url
+        assert head.queue_position == 0
+        # Rebased kept-relative, so the tail reads 1, 2 rather than 4, 5; the
+        # re-mint returns new items, so the walk's own are untouched.
+        assert [t.webpage_url for t in follow_on] == [t.webpage_url for t in tracks[4:]]
+        assert [t.queue_position for t in follow_on] == [1, 2]
+        assert [t.queue_position for t in tracks[4:]] == [4, 5]
 
     async def test_interjection_analytics_is_depth_zero(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -2028,16 +2276,18 @@ class TestQuerySourceClassification:
         # queue depth at all — and its queued_at is still the ask time.
         url = "https://www.youtube.com/watch?v=abc"
         source = parse_input(url)
-        fake_qobj = QueueObject(url, "Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url=url, title="Song", requester=mock_ctx.author
+        )
         spy = AsyncMock(return_value=fake_qobj)
         with patch("src.play_pipeline.YTDL.yt_source", new=spy):
             await play_pipeline._resolve_interjection_source(
                 mock_ctx, source, origin=_ORIGIN, cog=music_bot
             )
         assert spy.await_args is not None
-        analytics = spy.await_args.kwargs["analytics"]
-        assert analytics.queue_position == 0
-        assert analytics.queued_at == mock_ctx.message.created_at.timestamp()
+        ask = spy.await_args.kwargs
+        assert ask["queue_position"] == 0
+        assert ask["queued_at"] == mock_ctx.message.created_at.timestamp()
 
 
 class TestSpotifyDisabled:
@@ -2080,7 +2330,7 @@ class TestSpotifyDisabled:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2096,7 +2346,7 @@ class TestSpotifyDisabled:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2113,7 +2363,7 @@ class TestSpotifyDisabled:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2127,7 +2377,9 @@ class TestSpotifyDisabled:
         music_bot.spotify_status = SpotifyStatus.DISABLED
         source = YTSource(url="https://yt.com/watch?v=abc", process=False)
         fake_qobj = QueueObject(
-            "https://yt.com/watch?v=abc", "YT Song", mock_ctx.author
+            webpage_url="https://yt.com/watch?v=abc",
+            title="YT Song",
+            requester=mock_ctx.author,
         )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=fake_qobj)
@@ -2135,7 +2387,7 @@ class TestSpotifyDisabled:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2157,14 +2409,18 @@ class TestSpotifyDisabled:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         source = YTSource(ytsearch="ytsearch:test song", process=True)
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=fake_qobj)
         ) as mock_yt:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2182,8 +2438,16 @@ class TestSpotifyDisabled:
             collection_id="PLtest123",
         )
         fake_qobjs = [
-            QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author),
-            QueueObject("https://yt.com/watch?v=2", "Track 2", mock_ctx.author),
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="Track 1",
+                requester=mock_ctx.author,
+            ),
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=2",
+                title="Track 2",
+                requester=mock_ctx.author,
+            ),
         ]
         with patch(
             "src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(fake_qobjs)
@@ -2191,7 +2455,7 @@ class TestSpotifyDisabled:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2202,7 +2466,7 @@ class TestSpotifyDisabled:
             # "" because this YTSource is built directly rather than by
             # parse_input, which is what classifies. See TestQuerySourceClassification.
             query_source="",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=_ORIGIN,
             redis=music_bot.redis,
             on_progress=None,
@@ -2220,7 +2484,13 @@ class TestSpotifyDisabled:
             type=SourceType.PLAYLIST,
             collection_id="PLtest123",
         )
-        tracks = [QueueObject("https://yt.com/watch?v=1", "T1", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="T1",
+                requester=mock_ctx.author,
+            )
+        ]
         with patch(
             "src.play_pipeline.YTDL.yt_playlist",
             new=stub_yt_playlist(tracks, title="Road Trip", unavailable=3),
@@ -2228,7 +2498,7 @@ class TestSpotifyDisabled:
             result = await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2254,7 +2524,7 @@ class TestSpotifyDisabled:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2271,7 +2541,11 @@ class TestSpotifyDisabled:
             collection_id="RDXfHbPIx42uo",
         )
         fake_qobjs = [
-            QueueObject("https://yt.com/watch?v=1", "Track 1", mock_ctx.author)
+            QueueObject(
+                webpage_url="https://yt.com/watch?v=1",
+                title="Track 1",
+                requester=mock_ctx.author,
+            )
         ]
         with patch(
             "src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(fake_qobjs)
@@ -2279,7 +2553,7 @@ class TestSpotifyDisabled:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -2288,7 +2562,7 @@ class TestSpotifyDisabled:
             full_url,
             mock_ctx.author,
             query_source="",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=_ORIGIN,
             redis=music_bot.redis,
             on_progress=None,
@@ -2313,7 +2587,9 @@ class TestInterjectionCollectionHandling:
                 unavailable=0,
             )
         )
-        head = QueueObject("https://yt.com/v=h", "Head", mock_ctx.author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=h", title="Head", requester=mock_ctx.author
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=head)
         ):
@@ -2326,7 +2602,11 @@ class TestInterjectionCollectionHandling:
     @staticmethod
     def _yt_tracks(author: MagicMock, count: int) -> list[QueueObject]:
         return [
-            QueueObject(f"https://yt.com/watch?v=vid{i:08d}", f"T{i}", author)
+            QueueObject(
+                webpage_url=f"https://yt.com/watch?v=vid{i:08d}",
+                title=f"T{i}",
+                requester=author,
+            )
             for i in range(count)
         ]
 
@@ -2357,10 +2637,11 @@ class TestInterjectionCollectionHandling:
         source = parse_input(url)
         tracks = [
             QueueObject(
-                f"https://yt.com/watch?v=v{i}",
-                f"T{i}",
-                mock_ctx.author,
-                analytics=Analytics(queued_at=1752530000.5, queue_position=i),
+                webpage_url=f"https://yt.com/watch?v=v{i}",
+                title=f"T{i}",
+                requester=mock_ctx.author,
+                queued_at=1752530000.5,
+                queue_position=i,
             )
             for i in range(6)
         ]
@@ -2369,9 +2650,9 @@ class TestInterjectionCollectionHandling:
                 mock_ctx, source, origin=_ORIGIN, cog=music_bot
             )
 
-        assert head is tracks[3]
-        assert head.analytics.queue_position == 0
-        assert [queue_object(item).analytics.queue_position for item in rest] == [1, 2]
+        assert head.webpage_url == tracks[3].webpage_url
+        assert head.queue_position == 0
+        assert [queue_object(item).queue_position for item in rest] == [1, 2]
 
 
 class TestPlaylistPositionsAreMintedAtTheInsert:
@@ -2393,10 +2674,11 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
         mp = self._wire(music_bot, mock_ctx, depth)
         tracks = [
             QueueObject(
-                f"https://yt.com/v={n}",
-                f"T{n}",
-                mock_ctx.author,
-                analytics=Analytics(queued_at=1.0, queue_position=n),
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"T{n}",
+                requester=mock_ctx.author,
+                queued_at=1.0,
+                queue_position=n,
             )
             for n in range(3)
         ]
@@ -2409,7 +2691,7 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
             )
 
         queued = mp.queue_put.await_args.args[0]
-        assert [q.analytics.queue_position for q in queued] == [
+        assert [q.queue_position for q in queued] == [
             depth,
             depth + 1,
             depth + 2,
@@ -2431,10 +2713,11 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
         mp.enqueue_depth = MagicMock(side_effect=_depth)
         tracks = [
             QueueObject(
-                f"https://yt.com/v={n}",
-                f"T{n}",
-                mock_ctx.author,
-                analytics=Analytics(queued_at=1.0, queue_position=n),
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"T{n}",
+                requester=mock_ctx.author,
+                queued_at=1.0,
+                queue_position=n,
             )
             for n in range(3)
         ]
@@ -2447,7 +2730,7 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
             )
 
         queued = mp.queue_put.await_args.args[0]
-        assert [q.analytics.queue_position for q in queued] == [9, 10, 11]
+        assert [q.queue_position for q in queued] == [9, 10, 11]
 
     async def test_the_rebase_is_skipped_when_the_head_has_not_moved(self) -> None:
         """The O(N) pass is one dataclass copy per track — milliseconds of
@@ -2456,7 +2739,10 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
         the common case free."""
         tracks = [
             QueueObject(
-                f"https://yt.com/v={n}", f"T{n}", MagicMock(), analytics=_ANALYTICS
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"T{n}",
+                requester=MagicMock(),
+                **_ANALYTICS,
             )
             for n in range(3)
         ]
@@ -2466,7 +2752,7 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
 
         moved = await _rebase_positions(tracks, 7, 9)
         assert moved is not tracks
-        assert [q.analytics.queue_position for q in moved] == [9, 10, 11]
+        assert [q.queue_position for q in moved] == [9, 10, 11]
 
     async def test_the_rebase_yields_a_chunk_at_a_time(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2477,7 +2763,10 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
         monkeypatch.setattr(play_pipeline, "_REBASE_CHUNK", 2)
         tracks = [
             QueueObject(
-                f"https://yt.com/v={n}", f"T{n}", MagicMock(), analytics=_ANALYTICS
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"T{n}",
+                requester=MagicMock(),
+                **_ANALYTICS,
             )
             for n in range(5)
         ]
@@ -2497,7 +2786,7 @@ class TestPlaylistPositionsAreMintedAtTheInsert:
         finally:
             ticker.cancel()
 
-        assert [q.analytics.queue_position for q in moved] == [4, 5, 6, 7, 8]
+        assert [q.queue_position for q in moved] == [4, 5, 6, 7, 8]
         assert ticks - started >= 2
 
 
@@ -2519,13 +2808,17 @@ class TestResolveModeThreading:
         mode: ResolveMode,
     ) -> AsyncMock:
         spy = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         with patch("src.play_pipeline.YTDL.yt_source", new=spy):
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=mode,
                 cog=music_bot,
@@ -2545,7 +2838,15 @@ class TestResolveModeThreading:
     ) -> None:
         """It resolves to a YouTube title search, so it has the same cheap mode."""
         assert music_bot.spotify is not None
-        music_bot.spotify.track = AsyncMock(return_value="My Track Artist")
+        music_bot.spotify.track = AsyncMock(
+            return_value=SpotifyTrack(
+                name="My Track",
+                artists=["Artist"],
+                duration_secs=200,
+                url=None,
+                isrc="GBAHS1600463",
+            )
+        )
         spy = await self._resolve(
             music_bot,
             mock_ctx,
@@ -2604,7 +2905,11 @@ class TestResolveModeThreading:
         """interject() stops the current song; a head that turns out to be
         unplayable would have stopped it for nothing."""
         spy = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         with patch.object(play_pipeline, "queue_source", new=spy):
             await play_pipeline._resolve_interjection_source(
@@ -2626,7 +2931,9 @@ class TestTheResumeNoticeDescribesARestoredQueue:
         mp.queue.qsize = MagicMock(return_value=1)
         mock_ctx.voice_client = connected_vc(mock_ctx)
         music_bot.get_mp = MagicMock(return_value=mp)
-        qobj = QueueObject("https://yt.com/v=2", "Second", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=2", title="Second", requester=mock_ctx.author
+        )
 
         first = admit(music_bot, mock_ctx, mp)
         first.placed = True
@@ -2650,7 +2957,9 @@ class TestTheResumeNoticeDescribesARestoredQueue:
         mp = mock_mp()
         mock_ctx.voice_client = connected_vc(mock_ctx)
         music_bot.get_mp = MagicMock(return_value=mp)
-        qobj = QueueObject("https://yt.com/v=1", "First", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="First", requester=mock_ctx.author
+        )
 
         await play_pipeline.enqueue_single(
             mock_ctx,
@@ -2756,7 +3065,10 @@ class TestCollectionNote:
     ) -> None:
         note = collection_note(url, 483, head_playing=False, noun="playlist")
         track = QueueObject(
-            "https://www.youtube.com/watch?v=x", "X", mock_ctx.author, user_input=url
+            webpage_url="https://www.youtube.com/watch?v=x",
+            title="X",
+            requester=mock_ctx.author,
+            user_input=url,
         )
         assert remove_matcher(self._copied(note))(track) is RemoveMode.ORIGIN
 
@@ -2779,7 +3091,7 @@ class TestSearchesForAPlaylist:
     when the same shape was a YTSource: the ask is set here because this is the
     last point that knows where these tracks came from."""
 
-    _ASK = Analytics(queued_at=1752530000.5, queue_position=3)
+    _ASK: Ask = {"queued_at": 1752530000.5, "queue_position": 3}
     _ORIGIN_LINK = "https://open.spotify.com/album/abc123"
 
     async def _built(
@@ -2791,7 +3103,7 @@ class TestSearchesForAPlaylist:
         return await play_pipeline._searches_for(
             titles,
             requester=requester if requester is not None else stub_requester(),
-            analytics=self._ASK,
+            **self._ASK,
             origin=self._ORIGIN_LINK,
             rows=rows,
         )
@@ -2875,8 +3187,8 @@ class TestSearchesForAPlaylist:
         # positions incrementing from the head's — a playlist behind 3 songs
         # waits at 3, 4, 5.
         tracks = await self._built(["a", "b", "c"])
-        assert [t.analytics.queue_position for t in tracks] == [3, 4, 5]
-        assert all(t.analytics.queued_at == 1752530000.5 for t in tracks)
+        assert [t.queue_position for t in tracks] == [3, 4, 5]
+        assert all(t.queued_at == 1752530000.5 for t in tracks)
 
     async def test_every_track_carries_the_requester_and_the_pasted_link(self) -> None:
         """These resolve at dequeue, minutes to an hour after the command returned.
@@ -2914,13 +3226,14 @@ class TestSearchesForAPlaylist:
             tracks = await play_pipeline._searches_for(
                 [f"T{n}" for n in range(5)],
                 requester=stub_requester(),
-                analytics=Analytics(queued_at=1.0, queue_position=7),
+                queued_at=1.0,
+                queue_position=7,
                 origin="https://open.spotify.com/playlist/x",
             )
         finally:
             ticker.cancel()
 
-        assert [t.analytics.queue_position for t in tracks] == [7, 8, 9, 10, 11]
+        assert [t.queue_position for t in tracks] == [7, 8, 9, 10, 11]
         assert [t.search for t in tracks] == [f"ytsearch:T{n}" for n in range(5)]
         assert ticks - started >= 2
 
@@ -2943,7 +3256,7 @@ class TestSearchesForAPlaylist:
         tracks = await play_pipeline._searches_for(
             [f"T{n}" for n in range(5)],
             requester=stub_requester(),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             rows=rows,
         )
@@ -2959,7 +3272,7 @@ class TestSearchesForAPlaylist:
         tracks = await play_pipeline._searches_for(
             [f"T{n}" for n in range(3)],
             requester=stub_requester(),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             rows=[SpotifyTrack(name="T0", artists=["A"], duration_secs=1, url=None)],
         )
@@ -2993,6 +3306,246 @@ def _album_walk(**overrides: Any) -> SpotifyPlaylist:
     return SpotifyPlaylist(**fields)
 
 
+def _declared_default(f: dataclasses.Field[Any]) -> Any:
+    """What a ResolvedPlaylist field holds when nobody fills it, the factory
+    called for the mutable ones. `tracks` has no default, so it reads MISSING.
+
+    Calling the factory is what keeps `artists` in the reflective walks:
+    against the bare `default` the comparison reads `[...] == MISSING`, never
+    equal. `artists=[]` in `from_spotify` fails three tests, the Spotify walk
+    among them; with the factory call gone it fails only the other two."""
+    if f.default_factory is not dataclasses.MISSING:
+        return f.default_factory()
+    return f.default
+
+
+class TestTheSpotifyCollectionResult:
+    """`ResolvedPlaylist.from_spotify` is the one place a walk and the items minted
+    from it become what the enqueue takes."""
+
+    _LINK = "https://open.spotify.com/album/aid123"
+
+    def test_the_walk_and_the_link_arrive_field_for_field(self) -> None:
+        walk = _album_walk(unavailable=2, short=True)
+        items = [unresolved("One More Time"), unresolved("Aerodynamic")]
+
+        result = ResolvedPlaylist.from_spotify(walk, items, link=self._LINK)
+
+        assert result == ResolvedPlaylist(
+            tracks=items,
+            title="Discovery",
+            link=self._LINK,
+            unavailable=2,
+            artists=["Daft Punk"],
+            thumbnail="https://i.scdn.co/cover",
+            short=True,
+        )
+
+    def test_no_field_the_walk_filled_is_left_at_its_default(self) -> None:
+        """Walks `ResolvedPlaylist`'s fields against a walk that sets every one a
+        Spotify collection can set, so a mapping dropped from the classmethod
+        fails here rather than rendering as an absent value on the card."""
+        # `skipped` counts what a YouTube link's `index=` dropped; a Spotify walk
+        # has no such thing, and `tracks` is the caller's list, not the walk's.
+        not_spotifys = {"skipped", "tracks"}
+        result = ResolvedPlaylist.from_spotify(
+            _album_walk(unavailable=2, short=True),
+            [unresolved("One More Time"), unresolved("Aerodynamic")],
+            link=self._LINK,
+        )
+
+        left_behind = [
+            f.name
+            for f in dataclasses.fields(ResolvedPlaylist)
+            if f.name not in not_spotifys
+            and getattr(result, f.name) == _declared_default(f)
+        ]
+        assert left_behind == [], f"from_spotify never filled {left_behind}"
+
+    def test_the_minted_items_are_the_ones_handed_in(self) -> None:
+        """Not `playlist.tracks`: those are the walk's display rows, and the two
+        are adjacent list arguments."""
+        items = [unresolved("One More Time"), unresolved("Aerodynamic")]
+
+        result = ResolvedPlaylist.from_spotify(_album_walk(), items, link=self._LINK)
+
+        assert result.tracks is items
+
+
+class TestTheYoutubeCollectionResult:
+    """`ResolvedPlaylist.from_youtube` is the one place a walked playlist and what
+    its `index=` left become what the enqueue takes."""
+
+    _LINK = "https://www.youtube.com/playlist?list=PLtest123"
+
+    @staticmethod
+    def _walk() -> YoutubePlaylist:
+        return YoutubePlaylist(
+            title="Road Trip",
+            tracks=[
+                QueueObject(
+                    webpage_url=f"https://yt.com/watch?v={n}",
+                    title=f"T{n}",
+                    requester=stub_requester(),
+                )
+                for n in range(3)
+            ],
+            unavailable=3,
+        )
+
+    def test_the_walk_the_link_and_the_slice_arrive_field_for_field(self) -> None:
+        walk = self._walk()
+        kept = walk.tracks[1:]
+
+        result = ResolvedPlaylist.from_youtube(walk, kept, link=self._LINK, skipped=1)
+
+        assert result == ResolvedPlaylist(
+            tracks=kept,
+            title="Road Trip",
+            link=self._LINK,
+            skipped=1,
+            unavailable=3,
+        )
+
+    def test_no_field_the_walk_filled_is_left_at_its_default(self) -> None:
+        """Walks `ResolvedPlaylist`'s fields against a walk and a slice that set
+        every one a YouTube playlist can set, so a mapping dropped from the
+        classmethod fails here rather than rendering as an absent value."""
+        # `artists`, `thumbnail` and `short` are a Spotify album's; a YouTube walk
+        # carries none of them, and `tracks` is the caller's slice, not the walk's.
+        not_youtubes = {"artists", "thumbnail", "short", "tracks"}
+        walk = self._walk()
+
+        result = ResolvedPlaylist.from_youtube(
+            walk, walk.tracks[1:], link=self._LINK, skipped=1
+        )
+
+        left_behind = [
+            f.name
+            for f in dataclasses.fields(ResolvedPlaylist)
+            if f.name not in not_youtubes
+            and getattr(result, f.name) == _declared_default(f)
+        ]
+        assert left_behind == [], f"from_youtube never filled {left_behind}"
+
+    def test_the_kept_tracks_are_the_ones_handed_in(self) -> None:
+        """Not `playlist.tracks`: the index slice already dropped the leading
+        ones, and queueing the walk whole would put them back."""
+        walk = self._walk()
+        kept = walk.tracks[1:]
+
+        result = ResolvedPlaylist.from_youtube(walk, kept, link=self._LINK, skipped=1)
+
+        assert result.tracks is kept
+
+
+class TestBothCollectionsReachTheEnqueueAsTheirClassmethodBuiltThem:
+    """Each arm of `queue_source` is its own classmethod, and the enqueue reads the
+    same fields off either result."""
+
+    @staticmethod
+    async def _place(
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        source: SpotifySource | YTSource | SoundcloudSource,
+        resolved: ResolvedPlaylist,
+    ) -> MagicMock:
+        mp = _enqueue_mp(mock_ctx)
+        await play_pipeline.enqueue_playlist(
+            mock_ctx,
+            source,
+            resolved,
+            mp,
+            admit(music_bot, mock_ctx, mp),
+            **_ANALYTICS,
+            origin=_ORIGIN,
+            cog=music_bot,
+        )
+        return mp
+
+    async def test_a_spotify_album_arrives_as_from_spotify_built_it(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
+        walk = _album_walk(unavailable=2)
+        assert music_bot.spotify is not None  # fixture provides a mock client
+        music_bot.spotify.album = AsyncMock(return_value=walk)
+        # Derived from the walk, not from the result: a `tracks` the arm
+        # shortened or reordered compares against the titles rather than against
+        # itself, leaving the equality below to assert the other six fields.
+        searched_for = [f"ytsearch:{t}" for t in walk.titles]
+
+        resolved = await play_pipeline.queue_source(
+            mock_ctx,
+            source,
+            **_ANALYTICS,
+            origin=_ORIGIN,
+            mode=ResolveMode.FLAT_OK,
+            cog=music_bot,
+        )
+
+        assert isinstance(resolved, ResolvedPlaylist)
+        assert [t.search for t in resolved.tracks] == searched_for
+        assert resolved == ResolvedPlaylist.from_spotify(
+            walk, resolved.tracks, link=source.url
+        )
+        mp = await self._place(music_bot, mock_ctx, source, resolved)
+        mp.queue_put.assert_awaited_once()
+        assert [t.search for t in mp.queue_put.await_args.args[0]] == searched_for
+        notice, card = mock_ctx.send.await_args.kwargs["embeds"]
+        assert notice.description == (
+            "Skipped **2** unavailable songs from this album."
+        )
+        assert f"[**Discovery**]({source.url})" in card.description
+
+    async def test_a_youtube_playlist_arrives_as_from_youtube_built_it(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        # A watch link carrying `&list=`: `playlist_url` is the pasted spelling
+        # here and the rebuilt `playlist?list=` one differs, so the assertions
+        # below pin which of the two the arm hands over as the heading's link.
+        source = YTSource(
+            url="https://www.youtube.com/watch?v=0&list=PLtest123",
+            type=SourceType.PLAYLIST,
+            collection_id="PLtest123",
+            source_id="0",
+        )
+        # Three tracks, so an arm that queued a prefix of the walk shows up as a
+        # shorter list than the one the stub returned.
+        walked = [
+            QueueObject(
+                webpage_url=f"https://yt.com/watch?v={n}",
+                title=f"T{n}",
+                requester=mock_ctx.author,
+            )
+            for n in range(3)
+        ]
+        stub = stub_yt_playlist(walked, title="Road Trip", unavailable=2)
+        with patch("src.play_pipeline.YTDL.yt_playlist", new=stub):
+            resolved = await play_pipeline.queue_source(
+                mock_ctx,
+                source,
+                **_ANALYTICS,
+                origin=_ORIGIN,
+                mode=ResolveMode.FLAT_OK,
+                cog=music_bot,
+            )
+
+        assert isinstance(resolved, ResolvedPlaylist)
+        assert resolved.tracks == walked
+        assert resolved == ResolvedPlaylist.from_youtube(
+            stub.return_value, resolved.tracks, link=source.playlist_url, skipped=0
+        )
+        mp = await self._place(music_bot, mock_ctx, source, resolved)
+        mp.queue_put.assert_awaited_once()
+        assert mp.queue_put.await_args.args[0] == walked
+        notice, card = mock_ctx.send.await_args.kwargs["embeds"]
+        assert notice.description == (
+            "Skipped **2** unavailable songs from this playlist."
+        )
+        assert f"[**Road Trip**]({source.playlist_url})" in card.description
+
+
 class TestSpotifyAlbum:
     """An album resolves and places exactly as a playlist does; what differs is the
     endpoint walked and what the replies call it."""
@@ -3009,7 +3562,7 @@ class TestSpotifyAlbum:
         result = await play_pipeline.queue_source(
             mock_ctx,
             source,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             mode=ResolveMode.FLAT_OK,
             on_progress=report,
@@ -3041,7 +3594,7 @@ class TestSpotifyAlbum:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -3060,7 +3613,7 @@ class TestSpotifyAlbum:
             await play_pipeline.queue_source(
                 mock_ctx,
                 source,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 mode=ResolveMode.FLAT_OK,
                 cog=music_bot,
@@ -3077,7 +3630,7 @@ class TestSpotifyAlbum:
             resolved,
             mp,
             admit(music_bot, mock_ctx, mp),
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -3171,7 +3724,7 @@ class TestSpotifyAlbum:
         result = await play_pipeline.queue_source(
             mock_ctx,
             source,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             mode=ResolveMode.FLAT_OK,
             cog=music_bot,
@@ -3187,7 +3740,9 @@ class TestSpotifyAlbum:
         music_bot.spotify.album = AsyncMock(
             return_value=_album_walk(titles=["Head", "Two"], short=True)
         )
-        head = QueueObject("https://yt.com/v=h", "Head", mock_ctx.author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=h", title="Head", requester=mock_ctx.author
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=head)
         ):
@@ -3283,7 +3838,7 @@ class TestSpotifyAlbum:
         result = await play_pipeline.queue_source(
             mock_ctx,
             source,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             mode=ResolveMode.FLAT_OK,
             cog=music_bot,
@@ -3303,7 +3858,9 @@ class TestSpotifyAlbum:
         music_bot.spotify.album = AsyncMock(
             return_value=_album_walk(titles=["Head", "Two", "Three"])
         )
-        head = QueueObject("https://yt.com/v=h", "Head", mock_ctx.author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=h", title="Head", requester=mock_ctx.author
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=head)
         ) as resolve:

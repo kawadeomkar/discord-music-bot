@@ -8,7 +8,7 @@ from src.guild_queue import RemoveMode, RemoveOutcome, item_label
 from src.musicbot import MusicBot
 from src.commands._common import echo
 from src.util import EMBED_FIELD_LIMIT
-from src.youtube import QueueObject
+from src.queue_item import QueueObject
 from tests.helpers import command_callback, mocked, unresolved
 
 
@@ -16,7 +16,10 @@ def _removed_song(n: int, query_source: str = "") -> QueueObject:
     """A stand-in for what queue_remove hands back — the reply reads query_source
     off these to name how it matched."""
     return QueueObject(
-        f"https://yt.com/v={n}", f"Song {n}", MagicMock(), query_source=query_source
+        webpage_url=f"https://yt.com/v={n}",
+        title=f"Song {n}",
+        requester=MagicMock(),
+        query_source=query_source,
     )
 
 
@@ -113,9 +116,9 @@ class TestTheSongsFieldNamesItemsAsClearDoes:
     async def test_a_queued_spotify_track_is_named_by_its_title(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        track = unresolved("DNA. Kendrick Lamar")
-        track.title = "DNA."
-        track.uploader = "Kendrick Lamar"
+        track = unresolved(
+            "DNA. Kendrick Lamar", title="DNA.", uploader="Kendrick Lamar"
+        )
         await _run_remove(music_bot, mock_ctx, removed=[track], positions=[3])
         songs = _songs_field(mock_ctx)
         assert item_label(track) == "DNA."
@@ -125,8 +128,7 @@ class TestTheSongsFieldNamesItemsAsClearDoes:
     async def test_a_search_with_no_title_still_falls_back_to_its_term(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        item = unresolved("Artist - Song")
-        item.title = ""
+        item = unresolved("Artist - Song", title="")
         await _run_remove(music_bot, mock_ctx, removed=[item], positions=[1])
         assert item_label(item) == "Artist - Song"
         assert _songs_field(mock_ctx) == "1: Artist - Song"
@@ -172,7 +174,11 @@ class TestRemoveReplyStaysInsideDiscordsCaps:
         """99 characters is INSIDE YouTube's own 100-char title limit, so ten
         ordinary songs overflow the 1024-char field with no crafted content."""
         songs: list[QueueObject] = [
-            QueueObject(f"https://yt.com/v={i}", "A" * 99, MagicMock())
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title="A" * 99,
+                requester=MagicMock(),
+            )
             for i in range(10)
         ]
         await self._run(
@@ -187,7 +193,11 @@ class TestRemoveReplyStaysInsideDiscordsCaps:
         """Escaping roughly doubles a title of pure markdown characters, which is
         the shape a hostile uploader picks."""
         songs: list[QueueObject] = [
-            QueueObject(f"https://yt.com/v={i}", "*" * 200, MagicMock())
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title="*" * 200,
+                requester=MagicMock(),
+            )
             for i in range(10)
         ]
         await self._run(
@@ -242,7 +252,11 @@ class TestRemoveReplyStaysInsideDiscordsCaps:
         """Discord caps an embed at 6000 characters across every part, so three
         fields each legal on their own can still fail together."""
         songs: list[QueueObject] = [
-            QueueObject(f"https://yt.com/v={i}", "*" * 200, MagicMock())
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title="*" * 200,
+                requester=MagicMock(),
+            )
             for i in range(240)
         ]
         await self._run(

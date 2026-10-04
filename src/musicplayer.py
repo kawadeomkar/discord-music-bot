@@ -75,11 +75,10 @@ from src.queue_rows import (
     queue_runtime,
     requester_mention,
 )
+from src.queue_item import NpCard, NpHostRef, QueueObject
 from src.youtube import (
     YTDL,
     ExtractionError,
-    NpHostRef,
-    QueueObject,
     invalidate_stream_cache,
     prefetch_warm_slot,
 )
@@ -154,7 +153,7 @@ RESTORE_WAIT_SECS = 5.0
 DEPTH_RESTORE_WAIT_SECS = 1.0
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PauseContext:
     """Who paused the current song and when, for the paused card's byline.
 
@@ -169,7 +168,7 @@ class PauseContext:
     by: Optional[Union[discord.User, discord.Member]] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class InterjectOutcome:
     """What MusicPlayer.interject() did — everything `-play --now` needs for its
     confirmation wording."""
@@ -192,7 +191,7 @@ class InterjectOutcome:
         return fmt_duration(self.resume_position or 0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class StreamFailure:
     """Why a song's stream failed to resolve, captured at the failure point so the
     skip notice can name the cause and the trace carrying the full exception."""
@@ -933,13 +932,12 @@ class MusicPlayer:
                         await self.store.clear_song_end_state()
 
                     # After the crashed head, so the interrupted song plays first.
+                    # restore_entries logs the count itself.
                     count = await self.queue.restore_entries(
-                        snapshot.queue, requester_fallback=self._last_author
+                        snapshot.queue,
+                        requester_fallback=self._last_author,
+                        unreadable=snapshot.queue_unreadable,
                     )
-                    if count:
-                        log.info(
-                            f"Restored {count} queued songs for guild {self._guild.id}"
-                        )
 
                     # Corrupt entries were already dropped at parse time.
                     self.history.restore(snapshot.history)
@@ -971,7 +969,10 @@ class MusicPlayer:
         soon as it re-queues that song, so this player's memory is its only copy.
         Call AFTER cleanup(): its clear_connection() HDELs these same fields."""
         head = self.queue.peek_next()
-        if self.store is None or head is None:
+        if self.store is None or head is None or head.unresolved:
+            # An unresolved head has no page to park under: its webpage_url is
+            # the Spotify track the walk named, or nothing, and the slot would
+            # come back as a resolved song pointing at either.
             return False
         if is_persisted(head):
             # Already on the Redis list: parking it would re-queue a second copy.
@@ -1025,7 +1026,13 @@ class MusicPlayer:
         if self.store is None:
             return
         async with prefetch_warm_slot():
-            await YTDL.prefetch_stream(item, redis=self.store.redis)
+            warmed = await YTDL.prefetch_stream(item, redis=self.store.redis)
+        if warmed is not None:
+            # The back-fill goes into the queue's slot for the item; a card already
+            # rendered from the old object shows it when it next re-renders. A
+            # refused swap means the item left the queue, and what it drops is
+            # display fields the play-time resolve derives again.
+            self.queue.replace_item(item, warmed)
 
     async def queue_put_front(
         self,
@@ -1599,21 +1606,25 @@ class MusicPlayer:
 
     async def _dispose_previous_np_card(self, song: YTDL | QueueObject) -> None:
         """Remove the frozen card the previous fragment of this song left behind.
-        Takes either form of the same tail (both carry the np_* fields). With the
-        live ref this is _retire_np_host verbatim; after a restart only the ids
+        Takes either form of the same tail (both carry np_card). With the live
+        ref this is _retire_np_host verbatim; after a restart only the ids
         survive and own_embeds cannot be reconstructed, so the by-id delete is
         gated to DEDICATED cards. Never a re-adopt: the live bar belongs at the
         channel bottom. See docs/ARCHITECTURE.md#now-playing-host-invariants."""
-        ref = song.np_host_ref
-        if ref is not None:
-            await self._retire_np_host(ref.message, ref.own_embeds, ref.dedicated)
+        card = song.np_card
+        if card is None:
             return
-        mid, cid = song.np_message_id, song.np_channel_id
-        # Three wire values reach this DESTRUCTIVE call unchecked. np_dedicated is
+        if card.host_ref is not None:
+            await self._retire_np_host(
+                card.host_ref.message, card.host_ref.own_embeds, card.dedicated
+            )
+            return
+        mid, cid = card.message_id, card.channel_id
+        # Three wire values reach this DESTRUCTIVE call unchecked. dedicated is
         # the authorization, so `is True` and not truthiness (a wire "false" is a
         # truthy string); bool is excluded from the ids because isinstance(True,
         # int) holds and would render "True" into the REST route.
-        if song.np_dedicated is not True or not all(
+        if card.dedicated is not True or not all(
             isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (mid, cid)
         ):
             return
@@ -1713,7 +1724,7 @@ class MusicPlayer:
             activity = discord.Activity(
                 type=discord.ActivityType.listening,
                 name=name,
-                state=song.duration,
+                state=song.duration_label,
                 state_url=song.webpage_url,  # discord.py >= 2.6; silent no-op if downgraded
                 timestamps=timestamps,
             )
@@ -1887,15 +1898,12 @@ class MusicPlayer:
                     is_resume=True,
                     start_paused=was_paused and resume_paused,
                     # The tail is its own queue entry: it is put_front'd onto the
-                    # Redis list, and the card ids below are set on it afterwards,
+                    # Redis list, and the card below is set on it afterwards,
                     # so it takes neither a restored head's unlisted state nor the
                     # frozen card of the fragment being interrupted.
                     persisted=True,
                     is_replay=False,
-                    np_message_id=0,
-                    np_channel_id=0,
-                    np_dedicated=False,
-                    np_host_ref=None,
+                    np_card=None,
                     # Reset where the rest is inherited: this song is producing
                     # audio, which ends its retry chain.
                     stream_attempts=0,
@@ -2061,9 +2069,16 @@ class MusicPlayer:
             source.search,
             redis=self.store.redis if self.store is not None else None,
             query_source=source.query_source,
-            analytics=source.analytics,
+            queued_at=source.queued_at,
+            queue_position=source.queue_position,
             user_input=source.user_input,
+            # What the ask knows about the recording: the walk's ISRC and its
+            # length, which pick the album master over the music video.
+            isrc=source.isrc,
+            expected_duration=source.duration,
         )
+        # The term and the recording clear together: both steered this resolve,
+        # and a resolved entry writes neither.
         return replace(
             source,
             webpage_url=resolved.webpage_url,
@@ -2072,6 +2087,7 @@ class MusicPlayer:
             uploader=resolved.uploader,
             thumbnail=resolved.thumbnail,
             search="",
+            isrc=None,
         )
 
     async def _stream_source(
@@ -2199,10 +2215,7 @@ class MusicPlayer:
             # Dropped: the pointer is a one-shot, and this song already started and
             # disposed of its predecessor's card. Carrying it re-announces "Resuming…"
             # on every further attempt.
-            np_message_id=0,
-            np_channel_id=0,
-            np_dedicated=False,
-            np_host_ref=None,
+            np_card=None,
         )
         # prefetch=False: the entry was just invalidated, and the loop resolves
         # this song in-band on its next iteration.
@@ -2541,6 +2554,13 @@ class MusicPlayer:
             # resolve decides.
             song = await self._stream_source(source, allow_reextract=False)
         except asyncio.CancelledError:
+            held = self.queue.claimed_head()
+            if source is claimed and held is not None:
+                # A warm swapped the slot for a back-filled copy while this ran,
+                # and the slot's object is the one to give back. Only an
+                # unresolved item resolves here and only a resolved one is
+                # warmed, so a resolve to hand back rules the swap out.
+                source = held
             self.queue.requeue_front(source)
             raise
         except Exception as e:
@@ -2995,25 +3015,35 @@ class MusicPlayer:
                         and pending_tail is not None
                         and pending_tail.webpage_url == song.webpage_url
                     )
+                    stamps: dict[str, Any] = {}
                     if folded_into_tail and pending_tail is not None:
                         attempts_used = song.stream_attempts + 1
-                        pending_tail.stream_attempts = attempts_used
-                        pending_tail.failed_format_ids = self._blacklist_after(
+                        stamps["stream_attempts"] = attempts_used
+                        stamps["failed_format_ids"] = self._blacklist_after(
                             song, attempts_used
                         )
                     if skip_history and pending_tail is not None:
-                        pending_tail.np_host_ref = (
-                            NpHostRef(finished_host, finished_own, finished_dedicated)
+                        stamps["np_card"] = (
+                            NpCard(
+                                message_id=finished_host.id,
+                                channel_id=finished_host.channel.id,
+                                dedicated=finished_dedicated,
+                                host_ref=NpHostRef(
+                                    message=finished_host, own_embeds=finished_own
+                                ),
+                            )
                             if finished_host is not None
                             else None
                         )
-                        pending_tail.np_message_id = (
-                            finished_host.id if finished_host is not None else 0
-                        )
-                        pending_tail.np_channel_id = (
-                            finished_host.channel.id if finished_host is not None else 0
-                        )
-                        pending_tail.np_dedicated = finished_dedicated
+                    if stamps and pending_tail is not None:
+                        # interject() put the tail on the deque, so the queue swaps
+                        # its slot for the stamped copy, which the next rebuild writes.
+                        # A refused swap is a -clear/-remove inside the prefetch
+                        # await above: the tail is gone and the stamps go with it.
+                        if not self.queue.replace_item(
+                            pending_tail, replace(pending_tail, **stamps)
+                        ):
+                            span.set_attribute("song.tail_stamps_lost", True)
                     # stream_failed means THIS fragment never opened a stream —
                     # "nobody heard it" for a fresh song, but not for a resume tail,
                     # whose offset is audio heard under the fragment that parked it
@@ -3064,7 +3094,9 @@ class MusicPlayer:
                     # own bookkeeping, so the requeue never races it.
                     if stream_failed:
                         if folded_into_tail:
-                            # Already back on the queue, carrying the budget.
+                            # The tail IS the re-queue: back on the queue carrying
+                            # the budget stamped above, or off it by the mutation
+                            # that refused the stamp.
                             pass
                         elif retrying:
                             await self._retry_failed_stream(song)

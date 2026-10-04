@@ -9,7 +9,7 @@ import contextlib
 import dataclasses
 from contextlib import AbstractContextManager
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, TypedDict, cast
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -18,11 +18,12 @@ from discord.ext import commands
 from discord.utils import MISSING as _DISCORD_MISSING
 
 from src.guild_queue import GuildQueue
-from src.guild_state import Analytics, GuildConfig
+from src.guild_state import GuildConfig
+from src.queue_item import QueueObject
 from src.redis_client import GuildRedisStore, iter_guild_configs
 from src.settings import GuildSettings
 from src.play_placement import PlayMode, PlayRequest
-from src.youtube import YTDL, QueueObject, YoutubePlaylist
+from src.youtube import YTDL, YoutubePlaylist
 
 if TYPE_CHECKING:
     from src.musicbot import MusicBot
@@ -51,7 +52,9 @@ async def settle(ticks: int = 12) -> None:
 
 
 def song(n: int, ctx: MagicMock) -> QueueObject:
-    return QueueObject(f"https://yt.com/v={n}", f"Song {n}", ctx.author)
+    return QueueObject(
+        webpage_url=f"https://yt.com/v={n}", title=f"Song {n}", requester=ctx.author
+    )
 
 
 @contextlib.contextmanager
@@ -98,8 +101,8 @@ def described(embed: discord.Embed) -> str:
 def queue_object(item: object) -> QueueObject:
     """A queue entry narrowed to `QueueObject`.
 
-    `display_items()` yields `QueueObject | YTSource` (an unresolved Spotify track
-    has no title/requester/duration), so reading those fields asserts resolved."""
+    `display_items()` is typed `list[QueueObject]`, so this only narrows the
+    `object` a test holds; it is the assertion that the narrowing is true."""
     assert isinstance(item, QueueObject)
     return item
 
@@ -173,6 +176,13 @@ def bind_loopback_only(container: Any, port: int) -> None:
     hands `.ports` to docker-py, which accepts `(host_ip, host_port)`; `None`
     keeps the random high port. Call before start — that dict is read once."""
     container.ports[port] = ("127.0.0.1", None)
+
+
+def passthrough_prefetch() -> AsyncMock:
+    """A `YTDL.prefetch_stream` double honouring its contract: the item it was
+    handed comes back as warmed. A bare AsyncMock answers a Mock, which the
+    callers would swap into the queue in the item's place."""
+    return AsyncMock(side_effect=lambda qo, *, redis=None: qo)
 
 
 def seed_queue(gq: GuildQueue, *items: QueueObject) -> None:
@@ -290,7 +300,7 @@ def mock_mp(qsize: int = 0) -> MagicMock:
     mp.queue.claim_outstanding = MagicMock(return_value=False)
     mp.queue.qsize = MagicMock(return_value=qsize)
     # Numeric for the same reason as playback_holds: this lands in
-    # Analytics.queue_position and rides to Postgres through HistoryEntry's
+    # QueueObject.queue_position and rides to Postgres through HistoryEntry's
     # integer clamp, which a Mock raises on rather than answering.
     mp.enqueue_depth = MagicMock(return_value=qsize)
     # Numeric for that reason too: _cold_start_left_something_playable compares it
@@ -315,15 +325,26 @@ ASK_FIELDS: tuple[str, ...] = tuple(
 )
 
 
+def same_ask(a: QueueObject, b: QueueObject) -> bool:
+    """Whether two items are one ask field for field, `queue_position` aside: a
+    put re-mints the depth, so the item it takes is a copy of the one the caller
+    built."""
+    return all(
+        getattr(a, f.name) == getattr(b, f.name)
+        for f in dataclasses.fields(QueueObject)
+        if f.name != "queue_position"
+    )
+
+
 def unresolved(term: str, requester: Any = None, **fields: Any) -> QueueObject:
     """A queue item still waiting to resolve, the way a Spotify collection track is
     queued by a walk that named no display row: `search` holds the term and the
     display fields arrive with the resolve. `title` and `webpage_url` are the two
     a walk DOES supply rows for, so both are keywords here and both default empty."""
     return QueueObject(
-        fields.pop("webpage_url", ""),
-        fields.pop("title", ""),
-        requester if requester is not None else stub_requester(),
+        webpage_url=fields.pop("webpage_url", ""),
+        title=fields.pop("title", ""),
+        requester=requester if requester is not None else stub_requester(),
         search=f"ytsearch:{term}",
         **fields,
     )
@@ -366,9 +387,23 @@ def give_queue_object(song: Any, queued: QueueObject) -> QueueObject:
     return queued
 
 
+class Ask(TypedDict):
+    """The two ask-time analytics keywords a queue item, the resolve functions
+    and -replay take together, spelled once per test module and splatted."""
+
+    queued_at: float
+    queue_position: int
+
+
+def ask_of(item: Any) -> Ask:
+    """The ask-time analytics an item or a song double carries, as the keywords
+    it was built from."""
+    return {"queued_at": item.queued_at, "queue_position": item.queue_position}
+
+
 # What -replay mints at dispatch: the command message's snowflake time, and
 # depth 0 — the replay plays immediately.
-REPLAY_ASK = Analytics(queued_at=1752530500.5, queue_position=0)
+REPLAY_ASK: Ask = {"queued_at": 1752530500.5, "queue_position": 0}
 
 
 def loop_song(url: str, title: str, *, position: float) -> MagicMock:
@@ -378,7 +413,7 @@ def loop_song(url: str, title: str, *, position: float) -> MagicMock:
     song.title = title
     song.webpage_url = url
     song.duration_secs = 210
-    song.duration = "0:03:30"
+    song.duration_label = "0:03:30"
     song.uploader = "Loop Channel"
     song.thumbnail = ""
     song.views = None
@@ -390,7 +425,9 @@ def loop_song(url: str, title: str, *, position: float) -> MagicMock:
     song.position_secs = position
     song.produced_audio = True
     song.data = {}
-    give_queue_object(song, QueueObject(url, title, stub_requester()))
+    give_queue_object(
+        song, QueueObject(webpage_url=url, title=title, requester=stub_requester())
+    )
     return song
 
 

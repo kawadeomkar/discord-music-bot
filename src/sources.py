@@ -158,7 +158,7 @@ def is_mix(list_id: str) -> bool:
 # Each of the three sources carries two ids, "" when the link names none:
 # `source_id`, the one item it points at, and `collection_id`, the list `-play`
 # expands it into. Formats: docs/ARCHITECTURE.md#source-identity.
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SpotifySource:
     type: SourceType
     id: str
@@ -183,7 +183,7 @@ class SpotifySource:
 
 # slots: one instance per parsed input, and a playlist parse is on the -play path.
 # Keep the class free of __dict__ readers (asdict/vars) and off any pickle path.
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class YTSource:
     """A YouTube track or playlist, a link handed to yt-dlp, or a `ytsearch:`
     term, with an optional `ts` start offset. `index` (1-based start position) is
@@ -214,7 +214,7 @@ class YTSource:
         return self.url or f"https://www.youtube.com/playlist?list={self.collection_id}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SoundcloudSource:
     # TODO: SoundCloud timestamp links are ignored, so the track always starts at 0:00.
     # parse_url() reads `t`/`ts` for youtube.com only, so `ts` is never populated;
@@ -397,7 +397,7 @@ def _parse_link(
     if host in _SPOTIFY_HOSTS:
         return _spotify_source(*_spotify_path(parts.path))
     if host == "soundcloud.com":
-        return SoundcloudSource(link, process=True)
+        return SoundcloudSource(url=link, process=True)
     # A host that is not special-cased goes to yt-dlp, which rejects an
     # unsupported site itself (YTDL.yt_source). Routed like a bare YouTube watch
     # URL, queueing one song; the host is what the archive records.
@@ -532,7 +532,7 @@ def _youtube_source(
     collection_id = _youtube_list_id(args)
     if not collection_id:
         return YTSource(
-            link,
+            url=link,
             ts=ts,
             process=False,
             source_id=source_id,
@@ -541,7 +541,7 @@ def _youtube_source(
         )
     raw_index = _last(args, "index")
     return YTSource(
-        link,
+        url=link,
         ts=ts,
         process=False,
         type=SourceType.PLAYLIST,
@@ -603,7 +603,7 @@ def _spotify_source(kind: str, spotify_id: str) -> SpotifySource:
             "again from Spotify."
         )
     log.info(f"Spotify source ID: {spotify_id}")
-    return SpotifySource(spotify_type, spotify_id, process=True)
+    return SpotifySource(type=spotify_type, id=spotify_id, process=True)
 
 
 def unquote_argument(text: str) -> str:
