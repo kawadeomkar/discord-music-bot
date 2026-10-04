@@ -34,6 +34,9 @@ src/
 │                     # a paste parses to, and its `--pos` argument grammar, as
 │                     # play_placement.py holds `-play`'s (the command body keeps the
 │                     # replies, and the grammar is tested in test_guild_queue.py)
+├── queue_item.py     # the live queue item: QueueObject (resolved or still a search), and
+│                     # NpCard/NpHostRef, the card a resume tail disposes of; pure data —
+│                     # guild_state.py owns its bytes at rest
 ├── queue_rows.py     # one queued item as a row of text, and the ETA walk down a listing (pure);
 │                     # -queue and the queued-collection cards list through it
 ├── guild_history.py  # GuildHistory — played-song history (capped Redis list + in-memory cache; writes feed the outbox while the archive is enabled, reads never touch Postgres) and its embeds; the command body is commands/history.py

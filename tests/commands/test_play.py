@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 from collections.abc import AsyncIterator, Coroutine
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,13 +13,14 @@ import pytest
 import redis.asyncio as aioredis
 
 from src import config, play_pipeline
-from src.guild_state import OFF_SECS, Analytics, GuildConfig
+from src.guild_state import OFF_SECS, GuildConfig
+from src.queue_item import QueueObject
 from src.help import CATEGORY_COMMANDS
 from src.musicbot import MusicBot
 from src.play_placement import ResolveWaitExpired
 from src.commands import play as play_cmd
 from src.recovery import abandon_cold_start
-from src.guild_queue import RemoveMode, RemoveOutcome
+from src.guild_queue import GuildQueue, RemoveMode, RemoveOutcome
 from src.play_placement import (
     PLACE_TIMEOUT_SECS,
     PlaceResult,
@@ -45,8 +47,9 @@ from src.sources import (
 )
 from src.queue_progress import EnqueueProgress
 from src.spotify import SpotifyPlaylist
-from src.youtube import YTDL, QueueObject, YoutubePlaylist
+from src.youtube import YTDL, YoutubePlaylist
 from tests.helpers import (
+    Ask,
     MOCK_QUEUED_ROWS,
     admit,
     command_callback,
@@ -55,10 +58,13 @@ from tests.helpers import (
     mock_mp,
     no_slow_notice,
     no_typing,
+    passthrough_prefetch,
     paused_vc,
     playing_vc,
     queue_object,
     recording_span,
+    same_ask,
+    seed_queue,
     settle,
     song,
     stalled_config_reads,
@@ -95,7 +101,7 @@ def _sent_descriptions(mock_ctx: MagicMock) -> list[str]:
 _REAL_ENQUEUE_SINGLE = play_pipeline.enqueue_single
 
 
-_ANALYTICS = Analytics(queued_at=1752530000.5, queue_position=0)
+_ANALYTICS: Ask = {"queued_at": 1752530000.5, "queue_position": 0}
 
 
 _ORIGIN = "https://yt.com/v=origin"
@@ -111,7 +117,11 @@ class TestPlayCommand:
     ) -> None:
         """join is launched as a task; join_task is awaited after queue_source."""
         mock_ctx.voice_client = None
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         # Resolved Future: done() is True, await returns immediately.
         loop = asyncio.get_event_loop()
@@ -143,7 +153,11 @@ class TestPlayCommand:
     ) -> None:
         """When already in voice, no join task is created and queue_source runs directly."""
         mock_ctx.voice_client = playing_vc(mock_ctx)
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
         play_pipeline.enqueue_single = AsyncMock()
@@ -263,7 +277,11 @@ class TestPlayCommand:
         """The mode has no default, but it could still be hardcoded at one call site
         and derived at the other. Both must read it from the placement."""
         mock_ctx.voice_client = playing_vc(mock_ctx)
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
         play_pipeline.enqueue_single = AsyncMock()
@@ -288,7 +306,11 @@ class TestPlayCommand:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mock_ctx.voice_client = None
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         loop = asyncio.get_event_loop()
         join_task = loop.create_future()
@@ -316,7 +338,7 @@ class TestPlayCommand:
 
 
 class TestPlayAnalytics:
-    """The ask-time Analytics -play mints and hands to queue_source.
+    """The ask-time analytics -play mints and hands to queue_source.
 
     Asserted on the call rather than on a returned object: queue_source is what
     carries the value into every construction site, and nothing downstream
@@ -332,7 +354,11 @@ class TestPlayAnalytics:
         mp.enqueue_depth = MagicMock(return_value=7)  # would be wrong if read
         music_bot.get_mp = MagicMock(return_value=mp)
         spy = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.queue_source = spy
         play_pipeline.enqueue_single = AsyncMock()
@@ -354,9 +380,9 @@ class TestPlayAnalytics:
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="test")
 
         assert spy.await_args is not None
-        analytics = spy.await_args.kwargs["analytics"]
-        assert analytics.queued_at == mock_ctx.message.created_at.timestamp()
-        assert analytics.queue_position == 0
+        ask = spy.await_args.kwargs
+        assert ask["queued_at"] == mock_ctx.message.created_at.timestamp()
+        assert ask["queue_position"] == 0
         mp.enqueue_depth.assert_not_called()
 
     async def test_warm_path_reads_the_depth_after_the_restore_lands(
@@ -379,7 +405,11 @@ class TestPlayAnalytics:
         mp.enqueue_depth = MagicMock(side_effect=lambda: 12 if restored else 0)
         music_bot.get_mp = MagicMock(return_value=mp)
         spy = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.queue_source = spy
 
@@ -387,7 +417,7 @@ class TestPlayAnalytics:
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="test")
 
         queued = mp.queue_put.await_args.args[0]
-        assert queued.analytics.queue_position == 12
+        assert queued.queue_position == 12
 
     async def test_warm_path_carries_the_ask_time_and_mints_the_depth_at_the_insert(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -397,7 +427,11 @@ class TestPlayAnalytics:
         mp.enqueue_depth = MagicMock(return_value=7)
         music_bot.get_mp = MagicMock(return_value=mp)
         spy = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.queue_source = spy
 
@@ -405,15 +439,15 @@ class TestPlayAnalytics:
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="test")
 
         assert spy.await_args is not None
-        analytics = spy.await_args.kwargs["analytics"]
+        ask = spy.await_args.kwargs
         # The message snowflake, NOT time.time(): gateway delivery lag is real
         # time the user waited, and so is the 1-4s resolve that follows.
-        assert analytics.queued_at == mock_ctx.message.created_at.timestamp()
+        assert ask["queued_at"] == mock_ctx.message.created_at.timestamp()
         # Not read at the ask — two requests resolving together would both read
         # the same depth. The insert reads it.
-        assert analytics.queue_position == 0
+        assert ask["queue_position"] == 0
         queued = mp.queue_put.await_args.args[0]
-        assert queued.analytics.queue_position == 7
+        assert queued.queue_position == 7
 
 
 class TestPlayWhilePaused:
@@ -441,7 +475,11 @@ class TestPlayWhilePaused:
         mock_ctx.voice_client = vc
         mp = self._paused_mp()
         music_bot.get_mp = MagicMock(return_value=mp)
-        qobj = QueueObject("https://yt.com/v=new", "New Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=new",
+            title="New Song",
+            requester=mock_ctx.author,
+        )
         play_pipeline.queue_source = AsyncMock(return_value=qobj)
         play_pipeline.enqueue_single = AsyncMock()
         mock_ctx.message.add_reaction = AsyncMock()
@@ -449,7 +487,7 @@ class TestPlayWhilePaused:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="test")
 
@@ -467,14 +505,18 @@ class TestPlayWhilePaused:
         mock_ctx.voice_client = paused_vc(mock_ctx)
         music_bot.get_mp = MagicMock(return_value=self._paused_mp())
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=new", "New", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=new",
+                title="New",
+                requester=mock_ctx.author,
+            )
         )
         mock_ctx.message.add_reaction = AsyncMock()
 
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="test")
 
@@ -492,7 +534,11 @@ class TestPlayWhilePaused:
         mp = self._paused_mp()
         music_bot.get_mp = MagicMock(return_value=mp)
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=new", "New", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=new",
+                title="New",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
 
@@ -516,7 +562,11 @@ class TestPlayWhilePaused:
         mp.current_song = None
         music_bot.get_mp = MagicMock(return_value=mp)
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=new", "New", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=new",
+                title="New",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
 
@@ -541,12 +591,14 @@ class TestPlayWhilePaused:
         mp = self._paused_mp()
         mp.enqueue_depth = MagicMock(return_value=9)
         music_bot.get_mp = MagicMock(return_value=mp)
-        qobj = QueueObject("https://yt.com/v=new", "New", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=new", title="New", requester=mock_ctx.author
+        )
         play_pipeline.queue_source = AsyncMock(return_value=qobj)
 
-        async def _resolve_then_resume(*a: Any, **kw: Any) -> bool:
+        async def _resolve_then_resume(*a: Any, **kw: Any) -> Any:
             vc.is_paused.return_value = False  # user hit -resume mid-extraction
-            return True
+            return a[0]
 
         with (
             no_typing("src.commands.play.background_typing"),
@@ -558,11 +610,12 @@ class TestPlayWhilePaused:
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="test")
 
         mp.interject.assert_not_awaited()
-        mp.queue_put.assert_awaited_once_with(qobj)
-        assert qobj.interjected is False  # must not trigger replace semantics later
+        (queued,) = mp.queue_put.await_args.args
+        assert queued.webpage_url == qobj.webpage_url
+        assert queued.interjected is False  # must not trigger replace semantics later
         # Re-minted for the append: the 0 minted for an interjection would claim
         # this song played immediately when it waited behind the whole queue.
-        assert qobj.analytics.queue_position == 9
+        assert queued.queue_position == 9
 
     async def test_resolution_failure_leaves_paused_song_untouched(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -592,7 +645,11 @@ class TestPlayWhilePaused:
         mp = self._paused_mp()
         music_bot.get_mp = MagicMock(return_value=mp)
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         mock_ctx.message.add_reaction = AsyncMock()
@@ -602,7 +659,9 @@ class TestPlayWhilePaused:
         # a network guard — an unstubbed one runs a real yt-dlp extraction.)
         play_pipeline.queue_source = AsyncMock(
             return_value=QueueObject(
-                "https://yt.com/v=fell-through", "X", mock_ctx.author
+                webpage_url="https://yt.com/v=fell-through",
+                title="X",
+                requester=mock_ctx.author,
             )
         )
         url = "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
@@ -613,13 +672,14 @@ class TestPlayWhilePaused:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
             patch.object(YTDL, "yt_playlist", new=stub_yt_playlist(tracks)),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url=url)
 
         mp.interject.assert_awaited_once()
-        assert mp.interject.await_args.args[0] is tracks[0]
+        head = mp.interject.await_args.args[0]
+        assert (head.webpage_url, head.interjected) == (tracks[0].webpage_url, True)
         # The tail rides along rather than being dropped on the floor.
         assert mp.interject.await_args.kwargs["follow_on"] == tracks[1:]
 
@@ -633,7 +693,11 @@ class TestPlayFrontInsertion:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         mock_ctx.voice_client = None
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
         play_pipeline.enqueue_single = AsyncMock()
@@ -667,7 +731,11 @@ class TestPlayFrontInsertion:
         once the gate opens, once per restored entry, with the Redis mirror keeping
         everything it drains."""
         mock_ctx.voice_client = None  # the stub join leaves it that way
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
         play_pipeline.enqueue_single = AsyncMock()
@@ -699,7 +767,11 @@ class TestPlayFrontInsertion:
         entries in memory only, so inserting against a restore that never read its
         snapshot double-queues the song. Not landing is a reason not to insert."""
         mock_ctx.voice_client = None
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
         play_pipeline.enqueue_single = AsyncMock()
@@ -763,7 +835,11 @@ class TestPlayFrontInsertion:
     ) -> None:
         """Regression guard: a -play on a connected bot keeps append semantics."""
         mock_ctx.voice_client = playing_vc()
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
         play_pipeline.enqueue_single = AsyncMock()
@@ -797,7 +873,11 @@ class TestPlayFrontInsertion:
         restore_entries replays already-listed entries in memory only, so
         inserting before restore reads its snapshot double-queues the song."""
         mock_ctx.voice_client = None
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         calls: list[str] = []
         mp = mock_mp()
@@ -838,7 +918,11 @@ class TestPlayFrontInsertion:
         stops the restored head from starting while queue_source is still
         extracting."""
         mock_ctx.voice_client = None
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
 
         mp = mock_mp()
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
@@ -866,7 +950,11 @@ class TestPlayFrontInsertion:
     async def test_front_single_uses_queue_put_front_and_sends_resume_notice(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=1", "New Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="New Song",
+            requester=mock_ctx.author,
+        )
         mp = mock_mp(qsize=3)
         mock_ctx.message.add_reaction = AsyncMock()
 
@@ -879,7 +967,10 @@ class TestPlayFrontInsertion:
             cog=music_bot,
         )
 
-        mp.queue_put_front.assert_awaited_once_with(qobj)
+        # The put takes the item re-minted with its depth: the same ask, a copy.
+        mp.queue_put_front.assert_awaited_once()
+        (placed,), _ = mp.queue_put_front.await_args
+        assert same_ask(placed, qobj)
         mp.queue_put.assert_not_awaited()
         # The song being started is handed to the builder: it is the only thing
         # in this response that names it (no Now Playing block exists yet).
@@ -893,7 +984,11 @@ class TestPlayFrontInsertion:
         """No restored queue means no resumption to announce, and the notice
         exists only to explain a restore — the 👍 plus the Now Playing message
         that follows are the whole response."""
-        qobj = QueueObject("https://yt.com/v=1", "New Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="New Song",
+            requester=mock_ctx.author,
+        )
         mp = mock_mp(qsize=0)
         mock_ctx.message.add_reaction = AsyncMock()
 
@@ -906,7 +1001,9 @@ class TestPlayFrontInsertion:
             cog=music_bot,
         )
 
-        mp.queue_put_front.assert_awaited_once_with(qobj)
+        mp.queue_put_front.assert_awaited_once()
+        (placed,), _ = mp.queue_put_front.await_args
+        assert same_ask(placed, qobj)
         mock_ctx.send.assert_not_awaited()
 
     async def test_front_playlist_inserts_all_tracks_in_order(
@@ -915,7 +1012,11 @@ class TestPlayFrontInsertion:
         """Unlike -playnow (first track only), -play front-inserts a playlist in
         full — nothing is playing here to delay the return of."""
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         source = YTSource(
@@ -931,7 +1032,7 @@ class TestPlayFrontInsertion:
             mp,
             admit(music_bot, mock_ctx, mp),
             placement=Placement.COLD_FRONT,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
@@ -948,7 +1049,11 @@ class TestPlayFrontInsertion:
         and the decision that a playlist front-inserts in full — unpinned."""
         mock_ctx.voice_client = None
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
 
@@ -999,6 +1104,7 @@ class TestPlayFrontInsertion:
                 music_player.store.queue_key(),
                 orjson.dumps(
                     {
+                        "type": "qobj",
                         "webpage_url": f"https://yt.com/v={title}",
                         "title": title,
                         "requester_id": mock_author.id,
@@ -1010,9 +1116,11 @@ class TestPlayFrontInsertion:
         await music_player._restore_state()
         assert music_player.queue.qsize() == 2
 
-        qobj = QueueObject("https://yt.com/v=new", "New Song", mock_author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=new", title="New Song", requester=mock_author
+        )
         mock_ctx.message.add_reaction = AsyncMock()
-        with patch("src.youtube.YTDL.prefetch_stream", new=AsyncMock()):
+        with patch("src.youtube.YTDL.prefetch_stream", new=passthrough_prefetch()):
             await play_pipeline.enqueue_single(
                 mock_ctx,
                 qobj,
@@ -1079,7 +1187,11 @@ class TestCommandArgumentBinding:
         mock_ctx.message.content = f"-play {typed}"
         mock_ctx.voice_client = connected_vc()
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
         music_bot.get_mp = MagicMock(return_value=mock_mp())
@@ -1115,7 +1227,11 @@ class TestNowFlagRouting:
         mp.current_song = MagicMock() if live else None
         music_bot.get_mp = MagicMock(return_value=mp)
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
         play_pipeline.interject_flow = AsyncMock()
@@ -1236,7 +1352,7 @@ class TestNowFlagRouting:
             )
 
         queued = seams.mp.queue_put_next.await_args.args[0]
-        assert queued.analytics.queue_position == 1
+        assert queued.queue_position == 1
         seams.mp.enqueue_depth.assert_not_called()
 
     @pytest.mark.parametrize("flag", ["", "--now "])
@@ -1425,7 +1541,11 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=mp)
         mock_ctx.voice_client = connected_vc(mock_ctx)
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
         play_pipeline.interject_flow = AsyncMock()
@@ -1449,7 +1569,11 @@ class TestNowFlag:
         mock_ctx.voice_client = None
         mock_ctx.invoke = AsyncMock()
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.interject_flow = AsyncMock()
         play_cmd.abandon_cold_start = AsyncMock()
@@ -1471,21 +1595,30 @@ class TestNowFlag:
     ) -> None:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
-        qobj = QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=x", title="Urgent", requester=mock_ctx.author
+        )
         play_pipeline.queue_source = AsyncMock(return_value=qobj)
 
         await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
 
-        assert qobj.interjected is True
         # The origin reaches the song through yt_source's required user_input, not
         # a post-hoc assignment — so with queue_source mocked out, assert it was
         # PASSED. A real yt_source stamps it (see test_youtube).
         origin_call = play_pipeline.queue_source.await_args
         assert origin_call is not None
         assert origin_call.kwargs["origin"] == "test"
-        live_mp.interject.assert_awaited_once_with(
-            qobj, live_vc, resume_paused=True, follow_on=[]
-        )
+        live_mp.interject.assert_awaited_once()
+        head, vc_arg = live_mp.interject.await_args.args
+        # The head interject() is handed carries the marker; the resolve's own
+        # object is left as it came.
+        assert head.webpage_url == qobj.webpage_url
+        assert head.interjected is True
+        assert vc_arg is live_vc
+        assert live_mp.interject.await_args.kwargs == {
+            "resume_paused": True,
+            "follow_on": [],
+        }
         # Confirmation embed names both songs and the resume position.
         embed = mock_ctx.send.call_args.kwargs["embed"]
         assert "Urgent" in embed.title
@@ -1517,7 +1650,11 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+            )
         )
 
         await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
@@ -1547,7 +1684,11 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+            )
         )
 
         await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
@@ -1579,7 +1720,11 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+            )
         )
 
         await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
@@ -1610,7 +1755,11 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+            )
         )
 
         await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
@@ -1636,7 +1785,9 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         mock_ctx.invoke = AsyncMock()
-        qobj = QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=x", title="Urgent", requester=mock_ctx.author
+        )
         play_pipeline.queue_source = AsyncMock(return_value=qobj)
 
         await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
@@ -1647,14 +1798,17 @@ class TestNowFlag:
         # queue_put_next, not queue_put_front: the embed promises "play next", and
         # the loop's prefetch holds a claim a bare front-insert lands behind.
         # prefetch=False — the stream was warmed, so it must not warm again.
-        live_mp.queue_put_next.assert_awaited_once_with([qobj], prefetch=False)
+        live_mp.queue_put_next.assert_awaited_once()
+        (queued,) = live_mp.queue_put_next.await_args.args[0]
+        assert live_mp.queue_put_next.await_args.kwargs == {"prefetch": False}
+        assert queued.webpage_url == qobj.webpage_url
         # interject() also returns None when the loop moved on to a DIFFERENT
         # song, which this insert waits behind: one, not the 0 an interjection
         # would have had, and not the queue depth — it goes to the front.
-        assert qobj.analytics.queue_position == 1
+        assert queued.queue_position == 1
         # The interjection marker must not leak onto a normally queued song —
         # a later interjection would otherwise "replace" it without a resume entry.
-        assert qobj.interjected is False
+        assert queued.interjected is False
         embed = mock_ctx.send.call_args.kwargs["embed"]
         assert "Playing next" in embed.title
         assert "already ended" in embed.description
@@ -1670,8 +1824,7 @@ class TestNowFlag:
         """`interjected` means "this song cut the line": true of the head, not of the
         tracks behind it. It is attribution only (a span attribute), so marking them
         all would quietly file every track of a 500-song `--now` as an interjection."""
-        # Captured AT the call: the marker is a mutable field, and the
-        # interject-returned-None path deliberately clears the head's afterwards.
+        # Captured at the call: the marker rides the head interject() is handed.
         marks: list[list[bool]] = []
 
         async def _record(qobj: QueueObject, _vc: Any, **kw: Any) -> None:
@@ -1684,14 +1837,18 @@ class TestNowFlag:
         mock_ctx.voice_client = live_vc
         mock_ctx.message.add_reaction = AsyncMock()
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
 
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
             patch.object(YTDL, "yt_playlist", new=stub_yt_playlist(tracks)),
         ):
             await command_callback(MusicBot.play)(
@@ -1718,7 +1875,11 @@ class TestNowFlag:
         mock_ctx.voice_client = live_vc
         mock_ctx.message.add_reaction = AsyncMock()
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         url = "https://www.youtube.com/playlist?list=PLabc"
@@ -1726,14 +1887,17 @@ class TestNowFlag:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
             patch.object(YTDL, "yt_playlist", new=stub_yt_playlist(tracks)),
         ):
             await command_callback(MusicBot.play)(
                 music_bot, mock_ctx, url=f"--now {url}"
             )
 
-        live_mp.queue_put_next.assert_awaited_once_with(tracks, prefetch=False)
+        live_mp.queue_put_next.assert_awaited_once()
+        queued = live_mp.queue_put_next.await_args.args[0]
+        assert [t.webpage_url for t in queued] == [t.webpage_url for t in tracks]
+        assert live_mp.queue_put_next.await_args.kwargs == {"prefetch": False}
         description = mock_ctx.send.call_args.kwargs["embed"].description
         assert "**3** songs" in description
         assert "-remove" in description
@@ -1760,7 +1924,11 @@ class TestNowFlag:
                 unavailable=0,
             )
         )
-        qobj = QueueObject("https://yt.com/v=first", "First Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=first",
+            title="First Song",
+            requester=mock_ctx.author,
+        )
 
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=qobj)
@@ -1774,7 +1942,8 @@ class TestNowFlag:
         ys.assert_awaited_once()
         assert ys.call_args.args[1] == "ytsearch:First Song"
         live_mp.interject.assert_awaited_once()
-        assert live_mp.interject.call_args.args[0] is qobj
+        head = live_mp.interject.call_args.args[0]
+        assert (head.webpage_url, head.interjected) == (qobj.webpage_url, True)
         # Only the HEAD is resolved to a playable song: the rest stay lazy YouTube
         # searches, which is what keeps a 100-track album from paying 100 searches
         # before a note is heard.
@@ -1799,8 +1968,16 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         url = "https://www.youtube.com/playlist?list=PLtest123"
-        first = QueueObject("https://yt.com/v=1", "Track One", mock_ctx.author)
-        second = QueueObject("https://yt.com/v=2", "Track Two", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Track One",
+            requester=mock_ctx.author,
+        )
+        second = QueueObject(
+            webpage_url="https://yt.com/v=2",
+            title="Track Two",
+            requester=mock_ctx.author,
+        )
 
         with patch(
             "src.play_pipeline.YTDL.yt_playlist",
@@ -1811,7 +1988,8 @@ class TestNowFlag:
             )
 
         live_mp.interject.assert_awaited_once()
-        assert live_mp.interject.call_args.args[0] is first
+        head = live_mp.interject.call_args.args[0]
+        assert (head.webpage_url, head.interjected) == (first.webpage_url, True)
 
     async def test_error_shows_command_error(
         self,
@@ -1829,6 +2007,34 @@ class TestNowFlag:
         live_mp.interject.assert_not_awaited()
         mock_ctx.send.assert_awaited()  # error embed
 
+    async def test_interject_receives_the_head_the_warm_handed_back(
+        self,
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        live_mp: MagicMock,
+        live_vc: MagicMock,
+    ) -> None:
+        """prefetch_stream hands the head back with its embed fields back-filled;
+        interject() must get that copy, or the card shows the bare ask."""
+        music_bot.get_mp = MagicMock(return_value=live_mp)
+        mock_ctx.voice_client = live_vc
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=x", title="Urgent", requester=mock_ctx.author
+        )
+        play_pipeline.queue_source = AsyncMock(return_value=qobj)
+        prefetch = AsyncMock(
+            side_effect=lambda qo, *, redis=None: dataclasses.replace(
+                qo, duration=180, uploader="Chan"
+            )
+        )
+
+        with patch("src.play_pipeline.YTDL.prefetch_stream", new=prefetch):
+            await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
+
+        assert live_mp.interject.await_args is not None
+        head = live_mp.interject.await_args.args[0]
+        assert (head.duration, head.uploader, head.interjected) == (180, "Chan", True)
+
     async def test_warms_stream_cache_before_interjecting(
         self,
         music_bot: MusicBot,
@@ -1843,12 +2049,14 @@ class TestNowFlag:
 
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
-        qobj = QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=x", title="Urgent", requester=mock_ctx.author
+        )
         play_pipeline.queue_source = AsyncMock(return_value=qobj)
 
         order: list[str] = []
         prefetch = AsyncMock(
-            side_effect=lambda *a, **k: order.append("prefetch") or True
+            side_effect=lambda *a, **k: order.append("prefetch") or a[0]
         )
         outcome = InterjectOutcome(
             interrupted_title="Original Song",
@@ -1865,7 +2073,10 @@ class TestNowFlag:
         with patch("src.play_pipeline.YTDL.prefetch_stream", new=prefetch):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
 
-        prefetch.assert_awaited_once_with(qobj, redis=music_bot.redis)
+        assert prefetch.await_args is not None
+        (warmed,) = prefetch.await_args.args
+        assert (warmed.webpage_url, warmed.interjected) == (qobj.webpage_url, True)
+        assert prefetch.await_args.kwargs == {"redis": music_bot.redis}
         assert order == ["prefetch", "interject"]
 
     async def test_the_prefetch_settles_before_the_place_lock(
@@ -1882,7 +2093,11 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+            )
         )
 
         order: list[str] = []
@@ -1901,7 +2116,7 @@ class TestNowFlag:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
 
@@ -1926,7 +2141,9 @@ class TestNowFlag:
         async def _resolve(_ctx: Any, _source: Any, **kw: Any) -> QueueObject:
             await gate.wait()
             return QueueObject(
-                f"https://yt.com/v={kw['origin']}", kw["origin"], mock_ctx.author
+                webpage_url=f"https://yt.com/v={kw['origin']}",
+                title=kw["origin"],
+                requester=mock_ctx.author,
             )
 
         play_pipeline.queue_source = AsyncMock(side_effect=_resolve)
@@ -1981,7 +2198,11 @@ class TestNowFlag:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Next up", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Next up",
+                requester=mock_ctx.author,
+            )
         )
 
         order: list[str] = []
@@ -2000,7 +2221,7 @@ class TestNowFlag:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             await command_callback(MusicBot.play)(
                 music_bot, mock_ctx, url="--next test"
@@ -2023,7 +2244,9 @@ class TestNowFlag:
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(return_value=_album_walk(["Head", "Two"]))
         music_bot.spotify.playlist = AsyncMock()
-        head = QueueObject("https://yt.com/v=h", "Head", mock_ctx.author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=h", title="Head", requester=mock_ctx.author
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=head)
         ):
@@ -2052,7 +2275,9 @@ class TestNowFlag:
         mock_ctx.message.add_reaction = AsyncMock()
         assert music_bot.spotify is not None  # fixture provides a mock client
         music_bot.spotify.album = AsyncMock(return_value=_album_walk(["Head", "Two"]))
-        head = QueueObject("https://yt.com/v=h", "Head", mock_ctx.author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=h", title="Head", requester=mock_ctx.author
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=head)
         ):
@@ -2084,7 +2309,9 @@ class TestNowFlag:
             return _album_walk(["Head", "Two", "Three"])
 
         music_bot.spotify.album = AsyncMock(side_effect=_album)
-        head = QueueObject("https://yt.com/v=h", "Head", mock_ctx.author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=h", title="Head", requester=mock_ctx.author
+        )
         with patch(
             "src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=head)
         ):
@@ -2109,6 +2336,13 @@ class TestPlacementInsertsAndConfirmations:
             return_value=head if head is not None else MagicMock()
         )
         mp.queue_put = AsyncMock()
+        if head is not None:
+            # The depth stamp re-mints the item, so the head the put lands is what
+            # the put was given, not the caller's object.
+            async def _land(item: QueueObject, **_: Any) -> None:
+                mp.queue.peek_next = MagicMock(return_value=item)
+
+            mp.queue_put = AsyncMock(side_effect=_land)
         mp.repin_now_playing = AsyncMock(return_value=True)
         return mp
 
@@ -2138,16 +2372,20 @@ class TestPlacementInsertsAndConfirmations:
         mp = self._paused_mp()
         music_bot.get_mp = MagicMock(return_value=mp)
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         play_pipeline.enqueue_single = AsyncMock()
         mock_ctx.message.add_reaction = AsyncMock()
         url = "https://www.youtube.com/playlist?list=PLabc"
 
-        async def _resolve_then_resume(*a: Any, **kw: Any) -> bool:
+        async def _resolve_then_resume(*a: Any, **kw: Any) -> Any:
             vc.is_paused.return_value = False  # user hit -resume mid-extraction
-            return True
+            return a[0]
 
         with (
             no_typing("src.commands.play.background_typing"),
@@ -2162,7 +2400,11 @@ class TestPlacementInsertsAndConfirmations:
         mp.interject.assert_not_awaited()
         single_call = play_pipeline.enqueue_single.await_args
         assert single_call is not None
-        assert single_call.args[1] is tracks[0]
+        # The head reaches the append with the interjection marker taken off.
+        assert (single_call.args[1].webpage_url, single_call.args[1].interjected) == (
+            tracks[0].webpage_url,
+            False,
+        )
         # Behind the head, through the same insert, so the two land in order.
         assert list(single_call.kwargs["follow_on"]) == tracks[1:]
         # And SAID so. Queueing a playlist behind a reply that names one song is
@@ -2185,7 +2427,11 @@ class TestPlacementInsertsAndConfirmations:
         mock_ctx.message.add_reaction = AsyncMock()
         url = "https://www.youtube.com/playlist?list=PLabc"
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         append = play_pipeline.enqueue_single
@@ -2195,9 +2441,9 @@ class TestPlacementInsertsAndConfirmations:
             stopped.extend(music_bot._plays.inflight(play_key(mock_ctx), "remove"))
             await append(*args, **kwargs)
 
-        async def _resolve_then_resume(*a: Any, **kw: Any) -> bool:
+        async def _resolve_then_resume(*a: Any, **kw: Any) -> Any:
             vc.is_paused.return_value = False
-            return True
+            return a[0]
 
         with (
             no_typing("src.commands.play.background_typing"),
@@ -2235,18 +2481,19 @@ class TestPlacementInsertsAndConfirmations:
         music_bot.get_mp = MagicMock(return_value=mp)
         tracks = [
             QueueObject(
-                f"https://yt.com/v={i}",
-                f"Track {i}",
-                mock_ctx.author,
-                analytics=Analytics(queued_at=1.0, queue_position=i),
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+                queued_at=1.0,
+                queue_position=i,
             )
             for i in range(3)
         ]
         mock_ctx.message.add_reaction = AsyncMock()
 
-        async def _resolve_then_resume(*a: Any, **kw: Any) -> bool:
+        async def _resolve_then_resume(*a: Any, **kw: Any) -> Any:
             vc.is_paused.return_value = False
-            return True
+            return a[0]
 
         with (
             no_typing("src.commands.play.background_typing"),
@@ -2261,9 +2508,10 @@ class TestPlacementInsertsAndConfirmations:
             )
 
         (call,) = mp.queue_put.await_args_list
-        assert call.args[0][0] is tracks[0]
-        assert tracks[0].analytics.queue_position == 20
-        assert [item.analytics.queue_position for item in call.args[0][1:]] == [21, 22]
+        assert [item.webpage_url for item in call.args[0]] == [
+            t.webpage_url for t in tracks
+        ]
+        assert [item.queue_position for item in call.args[0]] == [20, 21, 22]
 
     async def test_playlist_interjects_head_first_and_queues_the_rest(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -2275,7 +2523,11 @@ class TestPlacementInsertsAndConfirmations:
         mp = self._paused_mp()
         music_bot.get_mp = MagicMock(return_value=mp)
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         mock_ctx.message.add_reaction = AsyncMock()
@@ -2285,7 +2537,9 @@ class TestPlacementInsertsAndConfirmations:
         # a network guard — an unstubbed one runs a real yt-dlp extraction.)
         play_pipeline.queue_source = AsyncMock(
             return_value=QueueObject(
-                "https://yt.com/v=fell-through", "X", mock_ctx.author
+                webpage_url="https://yt.com/v=fell-through",
+                title="X",
+                requester=mock_ctx.author,
             )
         )
         url = "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
@@ -2293,13 +2547,14 @@ class TestPlacementInsertsAndConfirmations:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
             patch.object(YTDL, "yt_playlist", new=stub_yt_playlist(tracks)),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url=url)
 
         mp.interject.assert_awaited_once()
-        assert mp.interject.await_args.args[0] is tracks[0]
+        head = mp.interject.await_args.args[0]
+        assert (head.webpage_url, head.interjected) == (tracks[0].webpage_url, True)
         assert list(mp.interject.await_args.kwargs["follow_on"]) == tracks[1:]
         sent = mock_ctx.send.await_args_list + mock_ctx.send.call_args_list
         notices = [
@@ -2322,7 +2577,11 @@ class TestPlacementInsertsAndConfirmations:
         notice, the only thing naming the song about to start (the gate is shut, so
         no NP block yet), where "Playing next" would be true of nothing."""
         mock_ctx.voice_client = None
-        fake_qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         play_pipeline.queue_source = AsyncMock(return_value=fake_qobj)
         play_pipeline.enqueue_single = AsyncMock()
         music_bot.get_mp = MagicMock(return_value=mock_mp())
@@ -2357,7 +2616,11 @@ class TestPlacementInsertsAndConfirmations:
         claim a plain front-insert would land behind, and the playlist would start
         one song late."""
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         source = YTSource(
@@ -2373,16 +2636,105 @@ class TestPlacementInsertsAndConfirmations:
             mp,
             admit(music_bot, mock_ctx, mp),
             placement=Placement.NEXT,
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             origin=_ORIGIN,
             cog=music_bot,
         )
 
-        mp.queue_put_next.assert_awaited_once_with(tracks, prefetch=False)
+        mp.queue_put_next.assert_awaited_once()
+        queued = mp.queue_put_next.await_args.args[0]
+        assert [t.webpage_url for t in queued] == [t.webpage_url for t in tracks]
+        assert mp.queue_put_next.await_args.kwargs == {"prefetch": False}
         mp.queue_put.assert_not_awaited()
         mp.queue_put_front.assert_not_awaited()
         # Said, not implied: "Queued playlist" alone reads as "at the back".
         assert "plays next" in mock_ctx.send.call_args.kwargs["embed"].title
+
+    async def test_the_front_warm_puts_its_back_fill_into_the_queue(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """The head is queued before the warm runs, so what the warm learned goes
+        into the queue's slot for it rather than onto an object nothing holds.
+        Driven through a REAL queue: replace_item matches by identity, and the
+        rebase put copies in, so a warm handed the pre-rebase list swaps nothing
+        and a mocked queue would take the miss without a word."""
+        tracks = [
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
+            for i in range(2)
+        ]
+        source = YTSource(
+            url="https://yt.com/playlist?list=X", type=SourceType.PLAYLIST
+        )
+        mp = mock_mp()
+        queue = GuildQueue(MagicMock(spec=discord.Guild), None)
+        mp.queue = queue
+        mp.queue_put_next = AsyncMock(
+            side_effect=lambda items, **_: seed_queue(queue, *items)
+        )
+        mock_ctx.message.add_reaction = AsyncMock()
+        filled = dataclasses.replace(tracks[0], duration=180)
+
+        with patch.object(YTDL, "prefetch_stream", new=AsyncMock(return_value=filled)):
+            await play_pipeline.enqueue_playlist(
+                mock_ctx,
+                source,
+                ResolvedPlaylist(tracks=tracks),
+                mp,
+                admit(music_bot, mock_ctx, mp),
+                placement=Placement.NEXT,
+                **_ANALYTICS,
+                origin=_ORIGIN,
+                cog=music_bot,
+            )
+
+        assert queue.display_items()[0] is filled
+        assert tracks[0].duration is None, "the caller's object was written"
+
+    async def test_a_front_warm_that_produced_nothing_leaves_the_slot_alone(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """prefetch_stream answers None when an extraction was attempted and
+        produced nothing — there is no back-fill to swap in. Swapping anyway puts
+        that None in the queue, where the head is what the loop plays next."""
+        tracks = [
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
+            for i in range(2)
+        ]
+        source = YTSource(
+            url="https://yt.com/playlist?list=X", type=SourceType.PLAYLIST
+        )
+        mp = mock_mp()
+        queue = GuildQueue(MagicMock(spec=discord.Guild), None)
+        mp.queue = queue
+        mp.queue_put_next = AsyncMock(
+            side_effect=lambda items, **_: seed_queue(queue, *items)
+        )
+        mock_ctx.message.add_reaction = AsyncMock()
+
+        with patch.object(YTDL, "prefetch_stream", new=AsyncMock(return_value=None)):
+            await play_pipeline.enqueue_playlist(
+                mock_ctx,
+                source,
+                ResolvedPlaylist(tracks=tracks),
+                mp,
+                admit(music_bot, mock_ctx, mp),
+                placement=Placement.NEXT,
+                **_ANALYTICS,
+                origin=_ORIGIN,
+                cog=music_bot,
+            )
+
+        head = queue.display_items()[0]
+        assert isinstance(head, QueueObject)
+        assert head.webpage_url == tracks[0].webpage_url
 
     @pytest.mark.parametrize(
         "placement,warmed",
@@ -2404,7 +2756,11 @@ class TestPlacementInsertsAndConfirmations:
         song promised to play next would pay a full in-band extraction at the
         handoff. The HEAD only — N extractions mint URLs that expire first."""
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_ctx.author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_ctx.author,
+            )
             for i in range(3)
         ]
         source = YTSource(
@@ -2413,7 +2769,7 @@ class TestPlacementInsertsAndConfirmations:
         mp = mock_mp()
         mock_ctx.message.add_reaction = AsyncMock()
 
-        with patch.object(YTDL, "prefetch_stream", new=AsyncMock()) as warm:
+        with patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()) as warm:
             await play_pipeline.enqueue_playlist(
                 mock_ctx,
                 source,
@@ -2421,7 +2777,7 @@ class TestPlacementInsertsAndConfirmations:
                 mp,
                 admit(music_bot, mock_ctx, mp),
                 placement=placement,
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 origin=_ORIGIN,
                 cog=music_bot,
             )
@@ -2430,7 +2786,7 @@ class TestPlacementInsertsAndConfirmations:
         if warmed:
             warmed_call = warm.await_args
             assert warmed_call is not None
-            assert warmed_call.args[0] is tracks[0]
+            assert warmed_call.args[0].webpage_url == tracks[0].webpage_url
 
     @pytest.mark.parametrize("placement", list(Placement))
     async def test_only_a_cold_front_builds_a_resume_notice(
@@ -2440,7 +2796,11 @@ class TestPlacementInsertsAndConfirmations:
         ("N songs from the previous session resume after it") is true only for a
         disconnected bot waking a persisted queue, and it renders only when the
         queue is non-empty — exactly the case a warm front-insert would get wrong."""
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = mock_mp(qsize=3)
         mock_ctx.message.add_reaction = AsyncMock()
 
@@ -2464,7 +2824,9 @@ class TestPlacementInsertsAndConfirmations:
         plain front-insert lands behind, and the song would play second under a
         "next" embed. No "Est. playing at" either — the ETA walk seeds from the
         current song's FULL duration, badly wrong for the very next slot."""
-        qobj = QueueObject("https://yt.com/v=1", "Urgent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Urgent", requester=mock_ctx.author
+        )
         mp = mock_mp(qsize=3)
         mp.current_song = MagicMock(title="Current Banger")
         mock_ctx.message.add_reaction = AsyncMock()
@@ -2479,7 +2841,9 @@ class TestPlacementInsertsAndConfirmations:
             cog=music_bot,
         )
 
-        mp.queue_put_next.assert_awaited_once_with(qobj)
+        (queued,) = mp.queue_put_next.await_args.args
+        assert queued.webpage_url == qobj.webpage_url
+        assert queued.queue_position == 1
         mp.queue_put.assert_not_awaited()
         mp.queue_put_front.assert_not_awaited()
         mp.build_queued_song_embed.assert_not_called()
@@ -2493,7 +2857,9 @@ class TestPlacementInsertsAndConfirmations:
     ) -> None:
         """`--next` deliberately does NOT interject a paused song, so the bot stays
         silent afterwards. Nothing else in the response would explain that."""
-        qobj = QueueObject("https://yt.com/v=1", "Urgent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Urgent", requester=mock_ctx.author
+        )
         mp = mock_mp()
         mp.current_song = MagicMock(title="Paused Song")
         mock_ctx.message.add_reaction = AsyncMock()
@@ -2518,7 +2884,9 @@ class TestPlacementInsertsAndConfirmations:
         """With nothing playing there is nothing to be next to — a front insert
         into an empty queue IS an append, which is what lets `--next` need no
         special case for an idle bot."""
-        qobj = QueueObject("https://yt.com/v=1", "Urgent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Urgent", requester=mock_ctx.author
+        )
         mp = mock_mp()
         mp.current_song = None
         mock_ctx.message.add_reaction = AsyncMock()
@@ -2542,7 +2910,9 @@ class TestPlacementInsertsAndConfirmations:
         claim stays open until the commit; in that window put_front lands the song
         behind the one about to start, while a confirmation reading current_song
         alone would say it starts now."""
-        qobj = QueueObject("https://yt.com/v=1", "Urgent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Urgent", requester=mock_ctx.author
+        )
         mp = mock_mp()
         mp.current_song = None
         mp.queue.claim_outstanding = MagicMock(return_value=True)
@@ -2569,7 +2939,9 @@ class TestPlacementInsertsAndConfirmations:
         yt-dlp metadata from arbitrary sites — not just YouTube's 100-char ceiling.
         Unguarded, `-p --next <long-titled video>` queues the song and then reports
         nothing at all."""
-        qobj = QueueObject("https://yt.com/v=1", "T" * 400, mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="T" * 400, requester=mock_ctx.author
+        )
         mp = mock_mp()
         mp.current_song = None
         mock_ctx.message.add_reaction = AsyncMock()
@@ -2605,7 +2977,11 @@ class TestPlacementInsertsAndConfirmations:
             MagicMock(spec=discord.VoiceClient), mock_ctx
         )
         mock_ctx.voice_client.is_playing.return_value = True
-        qobj = QueueObject("https://yt.com/v=1", "Test Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+        )
         mp = self._playing_mp(head=qobj)
 
         await play_pipeline.enqueue_single(
@@ -2715,11 +3091,14 @@ class TestResolveThenPlace:
             )
             await settle()
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="fast")
-            assert mp.queue_put.await_args.args[0] is fast
+            assert mp.queue_put.await_args.args[0].webpage_url == fast.webpage_url
             slow_gate.set()
             await first
 
-        assert [c.args[0] for c in mp.queue_put.await_args_list] == [fast, slow]
+        assert [c.args[0].webpage_url for c in mp.queue_put.await_args_list] == [
+            fast.webpage_url,
+            slow.webpage_url,
+        ]
 
     async def test_the_reply_is_sent_outside_the_lock(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -3038,7 +3417,7 @@ class TestResolveThenPlace:
             gate.set()
             await asyncio.gather(*tasks)
 
-        assert [q.analytics.queue_position for q in placed] == [4, 5]
+        assert [q.queue_position for q in placed] == [4, 5]
 
     async def test_now_interjects_without_waiting_for_a_collection(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -3064,7 +3443,7 @@ class TestResolveThenPlace:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             collection = asyncio.create_task(
                 command_callback(MusicBot.play)(music_bot, mock_ctx, url="list")
@@ -3785,7 +4164,7 @@ class TestPlaceRefuses:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url=url)
 
@@ -3835,7 +4214,7 @@ class TestPlaceRefuses:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
             patch("src.play_placement.PLACE_TIMEOUT_SECS", 0.01),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now x")
@@ -4395,7 +4774,7 @@ class TestPlacementRevalidationCarriesDispatch:
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock()),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             await command_callback(MusicBot.play)(
                 music_bot, mock_ctx, url="--next test"
@@ -4442,13 +4821,17 @@ class TestTheInterjectionHeadMustBePlayable:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+            )
         )
 
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock(return_value=False)),
+            patch.object(YTDL, "prefetch_stream", new=AsyncMock(return_value=None)),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
 
@@ -4468,13 +4851,17 @@ class TestTheInterjectionHeadMustBePlayable:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=x", "Urgent", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+            )
         )
 
         with (
             no_typing("src.commands.play.background_typing"),
             no_slow_notice("src.commands.play.slow_resolve_notice"),
-            patch.object(YTDL, "prefetch_stream", new=AsyncMock(return_value=True)),
+            patch.object(YTDL, "prefetch_stream", new=passthrough_prefetch()),
         ):
             await command_callback(MusicBot.play)(music_bot, mock_ctx, url="--now test")
 
@@ -4668,7 +5055,11 @@ class TestPlaynowWrapper:
         mp.current_song = MagicMock() if live else None
         music_bot.get_mp = MagicMock(return_value=mp)
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
         play_pipeline.interject_flow = AsyncMock()
@@ -4761,7 +5152,11 @@ class TestPlaynextWrapper:
         mp.current_song = MagicMock() if live else None
         music_bot.get_mp = MagicMock(return_value=mp)
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
         play_pipeline.interject_flow = AsyncMock()
@@ -4996,7 +5391,11 @@ class TestQueueProgressCard:
         Discord call, and on a cold start no await may sit between
         _abandon_cold_start's hold-count read and the hold's release."""
         order: list[str] = []
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
 
         mp = mock_mp()
         mp.defer_playback = MagicMock(
@@ -5063,7 +5462,11 @@ class TestQueueProgressCard:
         so a spy that kept only positional arguments could never see it — and it
         could be mutated to "" with the whole suite green."""
         self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         notes: dict[str, str] = {}
         for flag in ("", "--next"):
             card = _CardSpy()
@@ -5090,7 +5493,9 @@ class TestQueueProgressCard:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         card = _CardSpy()
-        first = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
 
         with (
             patch("src.play_pipeline.enqueue_progress", new=card),
@@ -5114,7 +5519,9 @@ class TestQueueProgressCard:
     ) -> None:
         """Read from the cache as the card is entered, at both places a playlist
         can enter one: a plain -play and an interjection over a live song."""
-        first = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
         self._warm(music_bot, mock_ctx)
         card = _CardSpy()
         with patch.object(YTDL, "yt_playlist", new=AsyncMock(return_value=[first])):
@@ -5162,7 +5569,11 @@ class TestQueueProgressCard:
             mock_ctx.invoke = AsyncMock(side_effect=_join)
         else:
             self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         card = _CardSpy()
         playlist = stub_yt_playlist(tracks)
 
@@ -5194,7 +5605,9 @@ class TestQueueProgressCard:
         )
         notice = MagicMock(return_value=contextlib.nullcontext())
         card = _CardSpy()
-        qobj = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
 
         with (
             patch("src.play_pipeline.slow_resolve_notice", new=notice),
@@ -5202,7 +5615,7 @@ class TestQueueProgressCard:
             patch("src.play_pipeline.YTDL.yt_source", new=AsyncMock(return_value=qobj)),
             patch(
                 "src.play_pipeline.YTDL.prefetch_stream",
-                new=AsyncMock(return_value=True),
+                new=passthrough_prefetch(),
             ),
         ):
             await command_callback(MusicBot.play)(
@@ -5226,7 +5639,9 @@ class TestQueueProgressCard:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         order: list[str] = []
-        first = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
 
         class _OrderedCard(_CardSpy):
             @contextlib.asynccontextmanager
@@ -5274,7 +5689,11 @@ class TestQueueProgressCard:
         message.edit = AsyncMock()
         message.delete = AsyncMock()
         mock_ctx.channel.send = AsyncMock(return_value=message)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
 
         async def _slow_reply(*_: Any, **__: Any) -> None:
             await asyncio.sleep(0.2)
@@ -5297,7 +5716,11 @@ class TestQueueProgressCard:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         card = _CardSpy()
         seen: list[bool] = []
 
@@ -5319,7 +5742,9 @@ class TestQueueProgressCard:
         delay has the same reply after it."""
         self._warm(music_bot, mock_ctx)
         notice = MagicMock(return_value=contextlib.nullcontext())
-        qobj = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
         seen: list[bool] = []
 
         async def _reply(*_: Any, **__: Any) -> None:
@@ -5350,7 +5775,9 @@ class TestQueueProgressCard:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         card = _CardSpy()
-        first = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
         seen: dict[str, bool] = {}
 
         async def _interject(*_a: Any, **_k: Any) -> Any:
@@ -5391,7 +5818,9 @@ class TestQueueProgressCard:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         card = _CardSpy()
-        first = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
         playlist = stub_yt_playlist([first])
 
         with (
@@ -5415,7 +5844,11 @@ class TestQueueProgressCard:
         MusicContext.send applies — so the footer has to be threaded in, and it is
         pre-rendered once because a per-tick-varying one would edit every tick."""
         self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         card = _CardSpy()
         with (
             patch.object(MusicBot, "debug_suffix", return_value="trace=abc123"),
@@ -5430,7 +5863,11 @@ class TestQueueProgressCard:
         """The source is what the card reads the playlist link off, and what
         decides a determinate bar from an elapsed line."""
         self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         card = _CardSpy()
         with patch.object(YTDL, "yt_playlist", new=stub_yt_playlist(tracks)):
             await self._play(music_bot, mock_ctx, self._PLAYLIST, card)
@@ -5441,7 +5878,11 @@ class TestQueueProgressCard:
     ) -> None:
         """Two messages for one -play is worse than either alone."""
         self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         card = _CardSpy()
 
         with patch.object(YTDL, "yt_playlist", new=stub_yt_playlist(tracks)):
@@ -5481,7 +5922,11 @@ class TestQueueProgressCard:
         """-clear during the resolve: place() refuses, _report_dropped replies,
         and the card still goes."""
         mp = self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         card = _CardSpy()
 
         async def _dropped(*_: Any, **__: Any) -> YoutubePlaylist:
@@ -5500,7 +5945,11 @@ class TestQueueProgressCard:
         """place() reads the stamp only once the resolve returns, so the card is
         handed the request's own signal to take itself back sooner."""
         self._warm(music_bot, mock_ctx)
-        tracks = [QueueObject("https://yt.com/v=1", "One", mock_ctx.author)]
+        tracks = [
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+            )
+        ]
         card = _CardSpy()
 
         async def _stopped(*_: Any, **__: Any) -> YoutubePlaylist:
@@ -5537,7 +5986,9 @@ class TestQueueProgressCard:
         mock_ctx.voice_client = live_vc
         card = _CardSpy()
         notice = MagicMock(return_value=contextlib.nullcontext())
-        first = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
 
         async def _stopped_playlist(*_: Any, **__: Any) -> YoutubePlaylist:
             music_bot._plays.inflight(mock_ctx.guild.id, "stop")
@@ -5560,7 +6011,7 @@ class TestQueueProgressCard:
             ),
             patch(
                 "src.play_pipeline.YTDL.prefetch_stream",
-                new=AsyncMock(return_value=True),
+                new=passthrough_prefetch(),
             ),
         ):
             await command_callback(MusicBot.play)(
@@ -5615,7 +6066,9 @@ class TestQueueProgressCard:
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
         card = _CardSpy()
-        first = QueueObject("https://yt.com/v=1", "One", mock_ctx.author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_ctx.author
+        )
 
         with (
             patch("src.play_pipeline.enqueue_progress", new=card),
@@ -5727,7 +6180,7 @@ class TestQueueProgressCard:
             ),
             patch(
                 "src.play_pipeline.YTDL.prefetch_stream",
-                new=AsyncMock(return_value=True),
+                new=passthrough_prefetch(),
             ),
         ):
             await command_callback(MusicBot.play)(
@@ -5791,7 +6244,7 @@ class TestQueueProgressCard:
             ),
             patch(
                 "src.play_pipeline.YTDL.prefetch_stream",
-                new=AsyncMock(return_value=True),
+                new=passthrough_prefetch(),
             ),
         ):
             await command_callback(MusicBot.play)(
@@ -5827,7 +6280,10 @@ class TestTheTimestampFlag:
         mp.current_song = MagicMock() if live else None
         music_bot.get_mp = MagicMock(return_value=mp)
         qobj = QueueObject(
-            "https://yt.com/v=1", "Test Song", mock_ctx.author, duration=duration
+            webpage_url="https://yt.com/v=1",
+            title="Test Song",
+            requester=mock_ctx.author,
+            duration=duration,
         )
         play_pipeline.queue_source = AsyncMock(return_value=qobj)
         play_pipeline.enqueue_single = AsyncMock()
@@ -5921,7 +6377,10 @@ class TestTheTimestampFlag:
         seams.queue_source.return_value = ResolvedPlaylist(
             tracks=[
                 QueueObject(
-                    "https://yt.com/v=vid00000004", "S4", mock_ctx.author, duration=210
+                    webpage_url="https://yt.com/v=vid00000004",
+                    title="S4",
+                    requester=mock_ctx.author,
+                    duration=210,
                 )
             ]
         )
@@ -6130,10 +6589,13 @@ class TestAnInterjectedOffsetIsSettledBeforeTheInterrupt:
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
             return_value=QueueObject(
-                "https://yt.com/v=x", "Urgent", mock_ctx.author, duration=60
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+                duration=60,
             )
         )
-        prefetch = AsyncMock(return_value=True)
+        prefetch = passthrough_prefetch()
 
         await self._run(music_bot, mock_ctx, "-ts 99:00 test", prefetch=prefetch)
 
@@ -6183,12 +6645,15 @@ class TestAnInterjectedOffsetIsSettledBeforeTheInterrupt:
         mock_ctx.voice_client = live_vc
         play_pipeline.queue_source = AsyncMock(
             return_value=QueueObject(
-                "https://yt.com/v=x", "Urgent", mock_ctx.author, duration=210
+                webpage_url="https://yt.com/v=x",
+                title="Urgent",
+                requester=mock_ctx.author,
+                duration=210,
             )
         )
 
         await self._run(
-            music_bot, mock_ctx, "-ts 1:32 test", prefetch=AsyncMock(return_value=True)
+            music_bot, mock_ctx, "-ts 1:32 test", prefetch=passthrough_prefetch()
         )
 
         resolve = play_pipeline.queue_source.await_args
@@ -6259,7 +6724,10 @@ class TestTheSpanCanSeeAnOffsetPlay:
         music_bot._command_error = AsyncMock()
         play_pipeline.queue_source = AsyncMock(
             return_value=QueueObject(
-                "https://yt.com/v=1", "Song", mock_ctx.author, duration=210
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+                duration=210,
             )
         )
         play_pipeline.enqueue_single = AsyncMock()
@@ -6335,7 +6803,11 @@ class TestShortLinks:
         mock_ctx.voice_client = connected_vc(mock_ctx)
         music_bot.get_mp = MagicMock(return_value=mock_mp())
         play_pipeline.queue_source = AsyncMock(
-            return_value=QueueObject("https://yt.com/v=1", "Song", mock_ctx.author)
+            return_value=QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song",
+                requester=mock_ctx.author,
+            )
         )
         play_pipeline.enqueue_single = AsyncMock()
         music_bot._command_error = AsyncMock()
@@ -6353,7 +6825,9 @@ class TestShortLinks:
         music_bot._command_error.assert_not_awaited()
         call = play_pipeline.queue_source.await_args
         assert call is not None
-        assert call.args[1] == SpotifySource(SourceType.TRACK, "4uLU6hMCjMI75M1A2tKUQC")
+        assert call.args[1] == SpotifySource(
+            type=SourceType.TRACK, id="4uLU6hMCjMI75M1A2tKUQC"
+        )
         assert call.kwargs["origin"] == self._SHORT
 
     async def test_play_now_resolves_before_it_interrupts(

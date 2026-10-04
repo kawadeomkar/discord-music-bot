@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 from collections.abc import Generator, Iterator
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,7 +15,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from src.commands._common import NOTHING_PLAYING
-from src.guild_state import Analytics
+from src.queue_item import NpCard, NpHostRef, QueueObject
 from src.commands import replay as replay_cmd
 from src.commands.replay import ReplayOutcome, ReplayResult
 from src.guild_queue import GuildQueue
@@ -22,8 +23,9 @@ from src.guild_state import SongQueueEntry, parse_queue_entry
 from src.musicbot import MusicBot
 from src.musicplayer import MusicPlayer
 from src.util import cancel_task
-from src.youtube import YTDL, QueueObject
+from src.youtube import YTDL
 from tests.helpers import (
+    ask_of,
     REPLAY_ASK,
     command_callback,
     give_queue_object,
@@ -84,9 +86,8 @@ class TestReplayCommand:
         # The ask is this message by this caller, and it plays immediately. Both
         # columns must name the same person: split, the archive row claims the
         # original requester asked for the song at the moment someone else typed.
-        assert call.kwargs["analytics"] == Analytics(
-            queued_at=mock_ctx.message.created_at.timestamp(), queue_position=0
-        )
+        assert call.kwargs["queued_at"] == mock_ctx.message.created_at.timestamp()
+        assert call.kwargs["queue_position"] == 0
         assert call.kwargs["requester"] is mock_ctx.author
         embed = mock_ctx.send.await_args.kwargs["embed"]
         assert "Original Song" in embed.description
@@ -589,6 +590,23 @@ async def _claim_the_head(mp: MusicPlayer) -> Optional[MagicMock]:
     return song
 
 
+# Every field replay_current's replace() sets back to its default: the offset,
+# the interjection flags, the start stamp, the retry budget and the card.
+_REPLAY_RESETS = frozenset(
+    {
+        "ts",
+        "persisted",
+        "interjected",
+        "is_resume",
+        "start_paused",
+        "played_at",
+        "stream_attempts",
+        "failed_format_ids",
+        "np_card",
+    }
+)
+
+
 class TestReplayCurrent:
     @pytest.fixture(autouse=True)
     def _stub_replay_resolve(self, music_player: MusicPlayer) -> Generator[AsyncMock]:
@@ -610,7 +628,7 @@ class TestReplayCurrent:
         music_player.current_song = None
         assert (
             await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
             is None
         )
@@ -630,7 +648,7 @@ class TestReplayCurrent:
 
         assert (
             await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
             is None
         )
@@ -648,11 +666,13 @@ class TestReplayCurrent:
     ) -> None:
         live_song.elapsed_secs = 42.0
         music_player.current_song = live_song
-        queued = QueueObject("https://yt.com/v=b", "Queued B", mock_author)
+        queued = QueueObject(
+            webpage_url="https://yt.com/v=b", title="Queued B", requester=mock_author
+        )
         await music_player.queue.put([queued])
 
         outcome = await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         items = music_player.queue.display_items()
@@ -696,9 +716,9 @@ class TestReplayCurrent:
         give_queue_object(
             live_song,
             QueueObject(
-                live_song.webpage_url,
-                live_song.title,
-                mock_author,
+                webpage_url=live_song.webpage_url,
+                title=live_song.title,
+                requester=mock_author,
                 stream_attempts=2,
                 failed_format_ids=frozenset({"251"}),
             ),
@@ -706,13 +726,62 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         replay = music_player.queue.display_items()[0]
         assert isinstance(replay, QueueObject)
         assert replay.stream_attempts == 0
         assert replay.failed_format_ids == frozenset()
+
+    async def test_the_copy_resets_everything_the_interrupted_play_accumulated(
+        self,
+        music_player: MusicPlayer,
+        live_song: MagicMock,
+        mock_vc: MagicMock,
+        mock_author: MagicMock,
+        replayer: MagicMock,
+    ) -> None:
+        """Reflective, against the entry the live song carries: every field the
+        copy resets sits off its default there, so a reset dropped from the
+        replace() inherits a value this test can see. A fixture that leaves the
+        field at its default reads the inherited value as the reset."""
+        live_song.elapsed_secs = 42.0
+        accumulated = QueueObject(
+            webpage_url=live_song.webpage_url,
+            title=live_song.title,
+            requester=mock_author,
+            ts=120,
+            persisted=False,
+            interjected=True,
+            is_resume=True,
+            start_paused=True,
+            played_at=1752530000.0,
+            stream_attempts=2,
+            failed_format_ids=frozenset({"251"}),
+            np_card=NpCard(
+                message_id=777,
+                channel_id=888,
+                dedicated=True,
+                host_ref=NpHostRef(message=MagicMock(), own_embeds=[]),
+            ),
+        )
+        defaults = {f.name: f.default for f in dataclasses.fields(QueueObject)}
+        assert all(
+            getattr(accumulated, name) != defaults[name] for name in _REPLAY_RESETS
+        ), "the fixture must set every reset field off its default"
+        give_queue_object(live_song, accumulated)
+        music_player.current_song = live_song
+
+        await replay_cmd.replay_current(
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
+        )
+
+        replay = music_player.queue.display_items()[0]
+        assert isinstance(replay, QueueObject)
+        assert {name: getattr(replay, name) for name in _REPLAY_RESETS} == {
+            name: defaults[name] for name in _REPLAY_RESETS
+        }
 
     async def test_the_replay_is_unstamped_even_though_the_live_song_is_not(
         self,
@@ -729,7 +798,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         replay = music_player.queue.display_items()[0]
@@ -752,7 +821,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         outcome = await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert outcome is not None
@@ -775,7 +844,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         replay = music_player.queue.display_items()[0]
@@ -796,17 +865,18 @@ class TestReplayCurrent:
         claims someone asked for a song at a moment they did not, which
         -leaderboard sums into their listening time."""
         live_song.requester = mock_author
-        live_song.analytics = Analytics(queued_at=1752530000.5, queue_position=5)
+        live_song.queued_at = 1752530000.5
+        live_song.queue_position = 5
         music_player.current_song = live_song
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         replay = music_player.queue.display_items()[0]
         assert isinstance(replay, QueueObject)
         assert replay.requester is replayer
-        assert replay.analytics == REPLAY_ASK
+        assert ask_of(replay) == REPLAY_ASK
 
     async def test_a_paused_song_comes_back_playing(
         self,
@@ -824,7 +894,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         outcome = await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         replay = music_player.queue.display_items()[0]
@@ -849,7 +919,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert music_player.store is not None
@@ -879,7 +949,7 @@ class TestReplayCurrent:
 
         assert (
             await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
             is None
         )
@@ -902,7 +972,7 @@ class TestReplayCurrent:
 
         assert (
             await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
             is None
         )
@@ -930,7 +1000,7 @@ class TestReplayCurrent:
             MusicPlayer, "_prefetch_next_song", new=resolve_while_skipped
         ):
             outcome = await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert outcome is not None
@@ -960,7 +1030,7 @@ class TestReplayCurrent:
             MusicPlayer, "_prefetch_next_song", new=resolve_while_torn_down
         ):
             outcome = await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert outcome is not None
@@ -996,12 +1066,14 @@ class TestReplayCurrent:
         _stub_replay_resolve.side_effect = resolve_forever
         replaying = asyncio.create_task(
             replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
         )
         async with asyncio.timeout(5):
             await claimed.wait()
-        interjection = QueueObject("https://yt.com/v=x", "Song X", mock_author)
+        interjection = QueueObject(
+            webpage_url="https://yt.com/v=x", title="Song X", requester=mock_author
+        )
 
         outcome = await music_player.interject(interjection, mock_vc)
         async with asyncio.timeout(5):
@@ -1036,7 +1108,7 @@ class TestReplayCurrent:
 
         assert (
             await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
             is None
         )
@@ -1064,7 +1136,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
         with patch.object(MusicPlayer, "_prefetch_next_song", new=cancel_self):
             outcome = await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert outcome is not None
@@ -1087,7 +1159,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert music_player._skip_history_for is None
@@ -1106,7 +1178,7 @@ class TestReplayCurrent:
         music_player.current_song = live_song
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert music_player._retire_np_for is live_song
@@ -1139,7 +1211,7 @@ class TestReplayCurrent:
         _stub_replay_resolve.side_effect = resolve_slowly
 
         outcome = await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert order == ["resolve", "stop"]
@@ -1170,7 +1242,7 @@ class TestReplayCurrent:
 
         with patch("src.commands.replay._REPLAY_RESOLVE_TIMEOUT", 0.05):
             outcome = await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert outcome is not None
@@ -1203,7 +1275,7 @@ class TestReplayCurrent:
         _stub_replay_resolve.side_effect = fail
 
         outcome = await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert outcome is not None
@@ -1230,7 +1302,10 @@ class TestReplayCurrent:
                 await mp.queue_shuffle()
         else:
             await mp.queue_put_next(
-                QueueObject("https://yt.com/v=n", "Next", author), prefetch=False
+                QueueObject(
+                    webpage_url="https://yt.com/v=n", title="Next", requester=author
+                ),
+                prefetch=False,
             )
 
     @pytest.mark.parametrize("command", ["clear", "shuffle", "next"])
@@ -1251,7 +1326,11 @@ class TestReplayCurrent:
         music_player.current_song = live_song
         await music_player.queue.put(
             [
-                QueueObject(f"https://yt.com/v={v}", f"Song {v}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v={v}",
+                    title=f"Song {v}",
+                    requester=mock_author,
+                )
                 for v in "bcde"
             ]
         )
@@ -1271,7 +1350,7 @@ class TestReplayCurrent:
 
         replaying = asyncio.create_task(
             replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
         )
         async with asyncio.timeout(5):
@@ -1299,12 +1378,19 @@ class TestReplayCurrent:
         copy, so identity with the copy is what tells them apart."""
         music_player.current_song = live_song
         replay = QueueObject(
-            live_song.webpage_url, "Song A", mock_author, is_replay=True
+            webpage_url=live_song.webpage_url,
+            title="Song A",
+            requester=mock_author,
+            is_replay=True,
         )
         await music_player.queue.put(
             [replay]
             + [
-                QueueObject(f"https://yt.com/v={v}", f"Song {v}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v={v}",
+                    title=f"Song {v}",
+                    requester=mock_author,
+                )
                 for v in "bcde"
             ]
         )
@@ -1347,7 +1433,7 @@ class TestReplayCurrent:
             side_effect=lambda: order.append("mark"),
         ):
             await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert order == ["mark", "stop"]
@@ -1366,7 +1452,7 @@ class TestReplayCurrent:
         music_player._prefetch_task = blocker
 
         await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert blocker.cancelled()
@@ -1393,7 +1479,7 @@ class TestReplayCurrent:
         try:
             assert (
                 await replay_cmd.replay_current(
-                    music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                    music_player, mock_vc, requester=replayer, **REPLAY_ASK
                 )
                 is None
             )
@@ -1419,7 +1505,7 @@ class TestReplayCurrent:
 
         with patch.object(MusicPlayer, "_prefetch_next_song", new=resolve_and_advance):
             outcome = await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert outcome is not None
@@ -1447,7 +1533,7 @@ class TestReplayCurrent:
             MusicPlayer, "_neutralize_prefetch", new=neutralize_and_advance
         ):
             outcome = await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert outcome is None
@@ -1469,7 +1555,7 @@ class TestReplayCurrent:
         music_player.play_next.set()
 
         outcome = await replay_cmd.replay_current(
-            music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            music_player, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert outcome is None
@@ -1492,7 +1578,7 @@ class TestReplayCurrent:
 
         with patch.object(GuildQueue, "put_front", side_effect=advance_mid_await):
             outcome = await replay_cmd.replay_current(
-                music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                music_player, mock_vc, requester=replayer, **REPLAY_ASK
             )
 
         assert outcome is not None
@@ -1522,7 +1608,7 @@ class TestReplayCurrent:
         mp.current_song = live_song
 
         outcome = await replay_cmd.replay_current(
-            mp, mock_vc, requester=replayer, analytics=REPLAY_ASK
+            mp, mock_vc, requester=replayer, **REPLAY_ASK
         )
 
         assert outcome is not None

@@ -1,6 +1,7 @@
 """Tests for src/queue_rows.py — the row every queue listing shares."""
 
 import datetime
+from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -25,7 +26,7 @@ from src.queue_rows import (
     remaining_secs,
 )
 from src.util import EMBED_DESCRIPTION_LIMIT
-from src.youtube import QueueObject
+from src.queue_item import QueueObject
 
 _NOW = datetime.datetime(2026, 9, 20, 21, 38, tzinfo=ZoneInfo("US/Pacific"))
 _START = EtaWalk(cumulative_secs=180, uncertain=False)
@@ -33,7 +34,12 @@ _START = EtaWalk(cumulative_secs=180, uncertain=False)
 
 def _song(author: MagicMock, n: int = 1, **kwargs: Any) -> QueueObject:
     fields: dict[str, Any] = {"duration": 60, "uploader": f"Channel {n}", **kwargs}
-    return QueueObject(f"https://yt.com/v={n}", f"Song {n}", author, **fields)
+    return QueueObject(
+        webpage_url=f"https://yt.com/v={n}",
+        title=f"Song {n}",
+        requester=author,
+        **fields,
+    )
 
 
 class TestRemainingSecs:
@@ -115,8 +121,10 @@ class TestQueueRow:
     ) -> None:
         """The title sits inside a masked link's LABEL and is uploader-chosen: an
         unbalanced `]` closes the label early and re-points the link."""
-        item = _song(mock_author, duration=100)
-        item.title = "Song](https://evil.example) [FREE NITRO"
+        item = replace(
+            _song(mock_author, duration=100),
+            title="Song](https://evil.example) [FREE NITRO",
+        )
         line = queue_row(item, 1, now=_NOW, walk=_START)
         assert "](https://evil.example)" not in line
         assert "[FREE NITRO" not in line
@@ -140,9 +148,9 @@ def _track(**kwargs: Any) -> QueueObject:
         **kwargs,
     }
     return QueueObject(
-        fields.pop("webpage_url"),
-        fields.pop("title"),
-        fields.pop("requester", stub_requester()),
+        webpage_url=fields.pop("webpage_url"),
+        title=fields.pop("title"),
+        requester=fields.pop("requester", stub_requester()),
         **fields,
     )
 
@@ -250,9 +258,10 @@ class TestQueueRows:
         self, mock_author: MagicMock
     ) -> None:
         """Ten rows at both caps overflow a 4096-character description."""
-        items = [_song(mock_author, n, uploader="C" * 500) for n in range(ROW_LIMIT)]
-        for item in items:
-            item.title = "T" * 500
+        items = [
+            replace(_song(mock_author, n, uploader="C" * 500), title="T" * 500)
+            for n in range(ROW_LIMIT)
+        ]
         text = queue_rows(items, first_index=1, now=_NOW, walk=_START, budget=1500)
         shown = text.count("Est. playing at")
         assert 1 <= shown < ROW_LIMIT
@@ -328,9 +337,9 @@ class TestTheDefaultBudgetHoldsTheDescriptionUnder4096:
     def _maximal(author: MagicMock, n: int) -> QueueObject:
         """A row at both caps: yt-dlp bounds neither a title nor an uploader."""
         return QueueObject(
-            "https://www.youtube.com/watch?v=" + "x" * 11,
-            "T" * (ROW_TITLE_MAX + 50),
-            author,
+            webpage_url="https://www.youtube.com/watch?v=" + "x" * 11,
+            title="T" * (ROW_TITLE_MAX + 50),
+            requester=author,
             duration=215,
             uploader="U" * (ROW_BYLINE_MAX + 50),
         )
