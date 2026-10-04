@@ -27,8 +27,6 @@ from src.guild_history import GuildHistory
 
 from src.guild_queue import GuildQueue, RemoveMode
 from src.guild_state import (
-    ANALYTICS_ZERO,
-    Analytics,
     DEFAULT_TIMEZONE,
     ConfigField,
     GuildConfig,
@@ -60,13 +58,16 @@ from src.util import (
     fmt_duration,
     trace_id_of,
 )
-from src.youtube import NpHostRef, QueueObject, YTDL
+from src.queue_item import NpCard, NpHostRef, QueueObject
+from src.youtube import YTDL
 from tests.helpers import (
+    ask_of,
     REPLAY_ASK,
     described,
     give_queue_object,
     loop_song,
     mocked,
+    passthrough_prefetch,
     stub_requester,
     queue_object,
     replayed_song,
@@ -98,7 +99,7 @@ def _stub_prefetch(monkeypatch: pytest.MonkeyPatch) -> None:
     asserting on prefetch override this with their own patch(), which wins."""
     from src import youtube
 
-    monkeypatch.setattr(youtube.YTDL, "prefetch_stream", AsyncMock())
+    monkeypatch.setattr(youtube.YTDL, "prefetch_stream", passthrough_prefetch())
 
 
 def _loop_song() -> MagicMock:
@@ -110,7 +111,7 @@ def _loop_song() -> MagicMock:
     song.title = "Loop Test Song"
     song.webpage_url = "https://yt.com/v=loop1"
     song.duration_secs = 210
-    song.duration = "0:03:30"
+    song.duration_label = "0:03:30"
     song.uploader = "Loop Channel"
     song.thumbnail = ""
     song.views = None
@@ -127,7 +128,12 @@ def _loop_song() -> MagicMock:
     # requeue rebuilds replace() off it, truthy MagicMock flags would trip the
     # loop's start_paused/is_resume gates, and the analytics, query_source,
     # played_at and retry-budget reads all raise on a MagicMock.
-    give_queue_object(song, QueueObject(song.webpage_url, song.title, stub_requester()))
+    give_queue_object(
+        song,
+        QueueObject(
+            webpage_url=song.webpage_url, title=song.title, requester=stub_requester()
+        ),
+    )
     return song
 
 
@@ -157,7 +163,7 @@ def _stub_queue_put_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent prefetch_stream tasks in queue_put from doing real yt-dlp work."""
     from src import youtube
 
-    monkeypatch.setattr(youtube.YTDL, "prefetch_stream", AsyncMock())
+    monkeypatch.setattr(youtube.YTDL, "prefetch_stream", passthrough_prefetch())
 
 
 # ── Archive wiring ────────────────────────────────────────────────────────────
@@ -283,7 +289,11 @@ class TestQueuePut:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         for i in range(4):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
         assert music_player.queue.qsize() == 4
         assert len(music_player.queue._items) == 4
@@ -306,13 +316,14 @@ class TestQueuePut:
     async def test_put_mirrors_an_unresolved_item_to_redis(
         self, music_player: MusicPlayer, fake_redis: aioredis.Redis
     ) -> None:
+        # Same entry shape as a resolved song, with the term it still owes.
         assert music_player.store is not None
         src = unresolved("Never Gonna Give You Up")
         await music_player.queue_put(src)
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         assert len(items) == 1
         data = orjson.loads(items[0])
-        assert data["type"] == "ytsource"
+        assert data["type"] == "qobj"
         assert data["ytsearch"] == "ytsearch:Never Gonna Give You Up"
 
     async def test_put_does_not_warm_an_unresolved_item(
@@ -322,11 +333,11 @@ class TestQueuePut:
         mock_author: MagicMock,
     ) -> None:
         assert music_player.store is not None
-        from unittest.mock import patch, AsyncMock
+        from unittest.mock import patch
 
         src = unresolved("test")
         with patch(
-            "src.musicplayer.YTDL.prefetch_stream", new_callable=AsyncMock
+            "src.musicplayer.YTDL.prefetch_stream", new=passthrough_prefetch()
         ) as mock_pf:
             await music_player.queue_put(src)
             await asyncio.sleep(0)
@@ -349,7 +360,7 @@ class TestQueuePut:
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
         with patch(
-            "src.musicplayer.YTDL.prefetch_stream", new_callable=AsyncMock
+            "src.musicplayer.YTDL.prefetch_stream", new=passthrough_prefetch()
         ) as mock_pf:
             await music_player.queue_put(queue_obj)
             await asyncio.sleep(0)
@@ -361,7 +372,7 @@ class TestQueuePut:
     ) -> None:
         source = unresolved("test song")
         with patch(
-            "src.musicplayer.YTDL.prefetch_stream", new_callable=AsyncMock
+            "src.musicplayer.YTDL.prefetch_stream", new=passthrough_prefetch()
         ) as mock_pf:
             await music_player.queue_put(source)
             await asyncio.sleep(0)
@@ -371,10 +382,10 @@ class TestQueuePut:
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
         """queue_put(prefetch=False) never spawns a background prefetch_stream task."""
-        from unittest.mock import patch, AsyncMock
+        from unittest.mock import patch
 
         with patch(
-            "src.musicplayer.YTDL.prefetch_stream", new_callable=AsyncMock
+            "src.musicplayer.YTDL.prefetch_stream", new=passthrough_prefetch()
         ) as mock_pf:
             await music_player.queue_put(queue_obj, prefetch=False)
             await asyncio.sleep(0)
@@ -403,7 +414,7 @@ class TestQueuePutNext:
         so anything added elsewhere to "warm the next song" would be a second
         concurrent extraction of it, not a missing one."""
         with patch(
-            "src.musicplayer.YTDL.prefetch_stream", new_callable=AsyncMock
+            "src.musicplayer.YTDL.prefetch_stream", new=passthrough_prefetch()
         ) as mock_pf:
             await music_player.queue_put_next(queue_obj)
             await asyncio.sleep(0)
@@ -416,7 +427,9 @@ class TestQueuePutNext:
         """The headline case, and the common one: a song is playing and B is
         queued, so the prefetch already owns B. Without the neutralize the new
         song plays after B rather than before it."""
-        first = QueueObject("https://yt.com/v=b", "B", mock_author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=b", title="B", requester=mock_author
+        )
         await music_player.queue.put([first])
         claimed = asyncio.Event()
 
@@ -436,7 +449,9 @@ class TestQueuePutNext:
             # The claim is real: B has left the pending region entirely.
             assert music_player.queue.qsize() == 0
 
-            newcomer = QueueObject("https://yt.com/v=x", "X", mock_author)
+            newcomer = QueueObject(
+                webpage_url="https://yt.com/v=x", title="X", requester=mock_author
+            )
             await music_player.queue_put_next(newcomer, prefetch=False)
 
         assert self._titles(music_player) == ["X", "B"]
@@ -448,7 +463,9 @@ class TestQueuePutNext:
         """A finished prefetch bypasses the queue entirely — it would have played
         INSTEAD of the insert. Its rebuilt equivalent goes back behind the
         newcomer, and its FFmpeg subprocess is killed rather than leaked."""
-        original = QueueObject("https://yt.com/v=b", "B", mock_author)
+        original = QueueObject(
+            webpage_url="https://yt.com/v=b", title="B", requester=mock_author
+        )
         await music_player.queue.put([original])
         assert music_player.queue.get_nowait() is original
         live_song.cleanup = MagicMock()
@@ -460,7 +477,9 @@ class TestQueuePutNext:
         await task
         music_player._prefetch_task = task
 
-        newcomer = QueueObject("https://yt.com/v=x", "X", mock_author)
+        newcomer = QueueObject(
+            webpage_url="https://yt.com/v=x", title="X", requester=mock_author
+        )
         await music_player.queue_put_next(newcomer, prefetch=False)
 
         live_song.cleanup.assert_called_once()
@@ -474,10 +493,17 @@ class TestQueuePutNext:
         start and orphan a task with a claim nothing settles; the one-song gap is
         accepted, as interject() accepts it."""
         await music_player.queue.put(
-            [QueueObject("https://yt.com/v=b", "B", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=b", title="B", requester=mock_author
+                )
+            ]
         )
         await music_player.queue_put_next(
-            QueueObject("https://yt.com/v=x", "X", mock_author), prefetch=False
+            QueueObject(
+                webpage_url="https://yt.com/v=x", title="X", requester=mock_author
+            ),
+            prefetch=False,
         )
         assert music_player._prefetch_task is None
 
@@ -487,11 +513,20 @@ class TestQueuePutNext:
         music_player._prefetch_task = None
         for title in ("B", "C"):
             await music_player.queue.put(
-                [QueueObject(f"https://yt.com/v={title}", title, mock_author)]
+                [
+                    QueueObject(
+                        webpage_url=f"https://yt.com/v={title}",
+                        title=title,
+                        requester=mock_author,
+                    )
+                ]
             )
 
         await music_player.queue_put_next(
-            QueueObject("https://yt.com/v=x", "X", mock_author), prefetch=False
+            QueueObject(
+                webpage_url="https://yt.com/v=x", title="X", requester=mock_author
+            ),
+            prefetch=False,
         )
 
         assert self._titles(music_player) == ["X", "B", "C"]
@@ -502,7 +537,10 @@ class TestQueuePutNext:
         """ "Play next" and "play" are the same request when nothing is queued —
         which is what lets --next need no special case for an idle bot."""
         await music_player.queue_put_next(
-            QueueObject("https://yt.com/v=x", "X", mock_author), prefetch=False
+            QueueObject(
+                webpage_url="https://yt.com/v=x", title="X", requester=mock_author
+            ),
+            prefetch=False,
         )
         assert self._titles(music_player) == ["X"]
 
@@ -514,11 +552,18 @@ class TestQueuePutNext:
         crash."""
         assert music_player.store is not None
         await music_player.queue.put(
-            [QueueObject("https://yt.com/v=b", "B", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=b", title="B", requester=mock_author
+                )
+            ]
         )
 
         await music_player.queue_put_next(
-            QueueObject("https://yt.com/v=x", "X", mock_author), prefetch=False
+            QueueObject(
+                webpage_url="https://yt.com/v=x", title="X", requester=mock_author
+            ),
+            prefetch=False,
         )
 
         stored = [
@@ -533,9 +578,11 @@ class TestQueuePutNext:
         """The prefetch it suppresses is loop()'s queue-claiming one. This one only
         writes ytdl:stream:*, and it is what keeps the neutralize affordable: the
         song about to play is warmed even though no claim is held for it."""
-        newcomer = QueueObject("https://yt.com/v=x", "X", mock_author)
+        newcomer = QueueObject(
+            webpage_url="https://yt.com/v=x", title="X", requester=mock_author
+        )
         with patch(
-            "src.musicplayer.YTDL.prefetch_stream", new_callable=AsyncMock
+            "src.musicplayer.YTDL.prefetch_stream", new=passthrough_prefetch()
         ) as mock_pf:
             await music_player.queue_put_next(newcomer)
             await asyncio.sleep(0)
@@ -555,7 +602,11 @@ class TestQueueClear:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         for i in range(3):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
         assert music_player.queue.qsize() == 3
 
@@ -566,7 +617,11 @@ class TestQueueClear:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         for i in range(3):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
         assert len(music_player.queue._items) == 3
 
@@ -596,7 +651,11 @@ class TestQueueClear:
     ) -> None:
         """queue_clear() returns the song_queue display strings for the cleared songs."""
         qobjs = [
-            QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             for i in range(3)
         ]
         for q in qobjs:
@@ -626,9 +685,9 @@ class TestQueueClearFlushesPlayedSongs:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         tail = QueueObject(
-            "https://yt.com/v=heard",
-            "Heard Song",
-            mock_author,
+            webpage_url="https://yt.com/v=heard",
+            title="Heard Song",
+            requester=mock_author,
             ts=95,
             duration=240,
             is_resume=True,
@@ -647,19 +706,21 @@ class TestQueueClearFlushesPlayedSongs:
     async def test_flushed_row_points_at_the_card_that_hosted_the_play(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        """End of the chain: the tail's np_* fields become the row's host pair, so
+        """End of the chain: the tail's card becomes the row's host pair, so
         a play destroyed before its tail could finish is still traceable back to
         the message that carried its bar."""
         tail = QueueObject(
-            "https://yt.com/v=heard",
-            "Heard",
-            mock_author,
+            webpage_url="https://yt.com/v=heard",
+            title="Heard",
+            requester=mock_author,
             ts=95,
             is_resume=True,
             played_at=1752530000.0,
-            np_message_id=777777777777777777,
-            np_channel_id=888888888888888888,
-            np_dedicated=True,
+            np_card=NpCard(
+                message_id=777777777777777777,
+                channel_id=888888888888888888,
+                dedicated=True,
+            ),
         )
         await music_player.queue_put(tail)
 
@@ -677,7 +738,11 @@ class TestQueueClearFlushesPlayedSongs:
         # played_at stays 0.0: an ordinary queued song was never heard, and
         # recording it would invent a play out of a cancelled one.
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=never", "Never Played", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=never",
+                title="Never Played",
+                requester=mock_author,
+            )
         )
         await music_player.queue_put(unresolved("some song"))
 
@@ -690,11 +755,19 @@ class TestQueueClearFlushesPlayedSongs:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         played = QueueObject(
-            "https://yt.com/v=heard", "Heard", mock_author, ts=30, played_at=1.0
+            webpage_url="https://yt.com/v=heard",
+            title="Heard",
+            requester=mock_author,
+            ts=30,
+            played_at=1.0,
         )
         await music_player.queue_put(played)
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=queued", "Queued", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=queued",
+                title="Queued",
+                requester=mock_author,
+            )
         )
         await music_player.queue_put(unresolved("lazy song", mock_author))
 
@@ -711,7 +784,12 @@ class TestQueueClearFlushesPlayedSongs:
         error path. Swallowed, -clear would reply "queue cleared" over plays it
         dropped — and the queue is already gone by then, so nothing could retry."""
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=heard", "Heard", mock_author, played_at=1.0)
+            QueueObject(
+                webpage_url="https://yt.com/v=heard",
+                title="Heard",
+                requester=mock_author,
+                played_at=1.0,
+            )
         )
         # The class, not the instance: GuildHistory has __slots__.
         with patch.object(
@@ -731,9 +809,9 @@ class TestQueueClearFlushesPlayedSongs:
         for the one only queued. Player-level: the cog's tests mock queue_clear."""
         tails = [
             QueueObject(
-                f"https://yt.com/v={n}",
-                f"Song {n}",
-                mock_author,
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"Song {n}",
+                requester=mock_author,
                 ts=30 * n,
                 duration=240,
                 is_resume=True,
@@ -744,7 +822,11 @@ class TestQueueClearFlushesPlayedSongs:
         for tail in tails:
             await music_player.queue_put(tail)
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=next", "Never Heard", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Never Heard",
+                requester=mock_author,
+            )
         )
 
         await music_player.queue_clear()
@@ -767,16 +849,18 @@ class TestQueueClearFlushesPlayedSongs:
         -remove re-serializes the stamped object, and the restart path is then the
         only thing holding those ids."""
         tail = QueueObject(
-            "https://yt.com/v=tail",
-            "Tail",
-            mock_author,
+            webpage_url="https://yt.com/v=tail",
+            title="Tail",
+            requester=mock_author,
             ts=95,
             is_resume=True,
             played_at=1752530001.0,
+            np_card=NpCard(
+                message_id=777777777777777777,
+                channel_id=888888888888888888,
+                dedicated=True,
+            ),
         )
-        tail.np_message_id = 777777777777777777
-        tail.np_channel_id = 888888888888888888
-        tail.np_dedicated = True
 
         entry = SongQueueEntry.from_queue_object(tail)
         wire = entry.to_redis()
@@ -785,11 +869,10 @@ class TestQueueClearFlushesPlayedSongs:
         rebuilt = music_player.queue._rehydrate(parsed)
 
         assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.np_message_id == 777777777777777777
-        assert rebuilt.np_channel_id == 888888888888888888
-        assert rebuilt.np_dedicated is True
-        # And a rebuilt tail with a live ref gone takes the by-id branch.
-        assert rebuilt.np_host_ref is None
+        # The ids alone: a rebuilt tail with its live ref gone takes the by-id branch.
+        assert rebuilt.np_card == NpCard(
+            message_id=777777777777777777, channel_id=888888888888888888, dedicated=True
+        )
 
     async def test_clear_disposes_the_cards_of_the_tails_it_destroys(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -800,9 +883,9 @@ class TestQueueClearFlushesPlayedSongs:
         reached through the most-used escape hatch."""
         tails = [
             QueueObject(
-                f"https://yt.com/v={n}",
-                f"Song {n}",
-                mock_author,
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"Song {n}",
+                requester=mock_author,
                 ts=30 * n,
                 is_resume=True,
                 played_at=1752530000.0 + n,
@@ -812,7 +895,11 @@ class TestQueueClearFlushesPlayedSongs:
         for tail in tails:
             await music_player.queue_put(tail)
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=plain", "Plain", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=plain",
+                title="Plain",
+                requester=mock_author,
+            )
         )
         disposed: list[str] = []
 
@@ -837,12 +924,25 @@ class TestQueueClearFlushesPlayedSongs:
         queue_clear() — AFTER clear() destroyed the mirror. The user got "Failed"
         on a queue that was cleared, and every play in the batch was lost."""
         good = QueueObject(
-            "https://yt.com/v=good", "Good", mock_author, ts=30, played_at=1.0
+            webpage_url="https://yt.com/v=good",
+            title="Good",
+            requester=mock_author,
+            ts=30,
+            played_at=1.0,
         )
         bad = QueueObject(
-            "https://yt.com/v=bad", "Bad", mock_author, ts=30, played_at=2.0
+            webpage_url="https://yt.com/v=bad",
+            title="Bad",
+            requester=mock_author,
+            ts=30,
+            played_at=2.0,
         )
-        bad.np_message_id = {"nested": "object"}  # pyright: ignore[reportAttributeAccessIssue]
+        bad = dataclasses.replace(
+            bad,
+            np_card=NpCard(
+                message_id=cast(int, {"nested": "object"}), channel_id=8, dedicated=True
+            ),
+        )
 
         await music_player._flush_played([good, bad])
 
@@ -854,8 +954,10 @@ class TestQueueClearFlushesPlayedSongs:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         # The `> 0.0` comparison is itself a raise site on a null or string.
-        item = QueueObject("https://yt.com/v=x", "X", mock_author, ts=30)
-        item.played_at = None  # pyright: ignore[reportAttributeAccessIssue]
+        item = QueueObject(
+            webpage_url="https://yt.com/v=x", title="X", requester=mock_author, ts=30
+        )
+        item = dataclasses.replace(item, played_at=None)
 
         await music_player._flush_played([item])
 
@@ -869,9 +971,9 @@ class TestQueueClearFlushesPlayedSongs:
         destroyed it, and the fragment that parked it already declined to record
         itself — so this is the only writer left for 95s the listener heard."""
         tail = QueueObject(
-            "https://yt.com/v=heard",
-            "Heard",
-            mock_author,
+            webpage_url="https://yt.com/v=heard",
+            title="Heard",
+            requester=mock_author,
             ts=95,
             duration=240,
             is_resume=True,
@@ -891,7 +993,9 @@ class TestQueueClearFlushesPlayedSongs:
     ) -> None:
         """The other half of the same gate: a song that never played is not a
         play. played_at == 0.0 is the whole distinction."""
-        song = QueueObject("https://yt.com/v=new", "New", mock_author)
+        song = QueueObject(
+            webpage_url="https://yt.com/v=new", title="New", requester=mock_author
+        )
         await music_player.queue_put(song)
         assert music_player.queue.get_nowait() is song
 
@@ -907,7 +1011,11 @@ class TestQueueClearFlushesPlayedSongs:
         (commit_dequeue refuses and the song is thrown away), which is what
         makes this the ONE record rather than a duplicate of one."""
         tail = QueueObject(
-            "https://yt.com/v=heard", "Heard", mock_author, ts=95, played_at=1.0
+            webpage_url="https://yt.com/v=heard",
+            title="Heard",
+            requester=mock_author,
+            ts=95,
+            played_at=1.0,
         )
         await music_player.queue_put(tail)
         assert music_player.queue.get_nowait() is tail  # dequeued, uncommitted
@@ -929,7 +1037,11 @@ class TestQueueClearFlushesPlayedSongs:
         cleared song, and records it a SECOND time at its iteration end. The
         generation is what a refill cannot forge."""
         tail = QueueObject(
-            "https://yt.com/v=heard", "Heard", mock_author, ts=95, played_at=1.0
+            webpage_url="https://yt.com/v=heard",
+            title="Heard",
+            requester=mock_author,
+            ts=95,
+            played_at=1.0,
         )
         await music_player.queue_put(tail)
         assert music_player.queue.get_nowait() is tail
@@ -940,7 +1052,9 @@ class TestQueueClearFlushesPlayedSongs:
 
         # -play lands while the loop is still inside yt_stream.
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=new", "New", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=new", title="New", requester=mock_author
+            )
         )
 
         async with music_player.queue.commit_dequeue(generation) as committed:
@@ -958,13 +1072,17 @@ class TestQueueClearFlushesPlayedSongs:
         state only the generation can refuse — the prefetch claims the refill, so
         there IS a claim to settle, and without the check the stale commit would
         settle the new song's."""
-        first = QueueObject("https://yt.com/v=first", "First", mock_author)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=first", title="First", requester=mock_author
+        )
         await music_player.queue_put(first)
         assert music_player.queue.get_nowait() is first  # the loop claims
         generation = music_player.queue.generation
 
         await music_player.queue_clear()
-        refill = QueueObject("https://yt.com/v=refill", "Refill", mock_author)
+        refill = QueueObject(
+            webpage_url="https://yt.com/v=refill", title="Refill", requester=mock_author
+        )
         await music_player.queue_put(refill)
         assert music_player.queue.get_nowait() is refill  # the prefetch claims
         assert music_player.queue._cursor == 1  # so try_release() alone would say True
@@ -989,7 +1107,11 @@ class TestQueueShuffle:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         for i in range(3):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
 
         result = await music_player.queue_shuffle()
@@ -1005,13 +1127,14 @@ class TestQueueShuffle:
         prefetch keeps its claim through -shuffle: the song it holds stays pinned
         to the front of the very reorder the user asked for, its FFmpeg process
         is never reaped, and the guard counts one short."""
-        live_song.np_message_id = None
-        live_song.np_channel_id = None
-        live_song.np_dedicated = False
-        live_song.np_host_ref = None
+        live_song.np_card = None
         for i in range(4):
             await music_player.queue_put(
-                QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/watch?v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
             )
         # A prefetch that finished: it claimed the head and its task is done.
         music_player.queue.get_nowait()
@@ -1035,7 +1158,11 @@ class TestQueueShuffle:
         it, so the reorder does not cost the next transition a gap."""
         for i in range(4):
             await music_player.queue_put(
-                QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/watch?v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
             )
         music_player.current_song = live_song
         spawned: list[str] = []
@@ -1057,7 +1184,11 @@ class TestQueueShuffle:
         the head of a queue the user may still be editing."""
         for i in range(4):
             await music_player.queue_put(
-                QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/watch?v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
             )
         music_player.current_song = None
         assert await music_player.queue_shuffle() == "Shuffled!"
@@ -1072,7 +1203,11 @@ class TestQueueShuffle:
     ) -> None:
         for i in range(3):
             await music_player.queue_put(
-                QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/watch?v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
             )
         song = ytdl_instance({"webpage_url": "https://yt.com/watch?v=0"})
         song.cleanup = MagicMock()
@@ -1093,7 +1228,11 @@ class TestQueueShuffle:
     ) -> None:
         for i in range(4):
             await music_player.queue_put(
-                QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/watch?v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
             )
         music_player.current_song = live_song
         music_player.mark_retired()
@@ -1112,7 +1251,11 @@ class TestQueueShuffle:
         second task started over it leaves two claims the loop settles one of."""
         await music_player.queue.put(
             [
-                QueueObject(f"https://yt.com/v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
                 for i in range(6)
             ]
         )
@@ -1169,7 +1312,11 @@ class TestQueueShuffle:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         for i in range(5):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
 
         result = await music_player.queue_shuffle()
@@ -1179,7 +1326,11 @@ class TestQueueShuffle:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         for i in range(5):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
 
         await music_player.queue_shuffle()
@@ -1194,7 +1345,11 @@ class TestQueueShuffle:
         """Redis must be rebuilt from the re-queued items, not the pre-shuffle drain."""
         assert music_player.store is not None
         for i in range(5):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
 
         await music_player.queue_shuffle()
@@ -1214,11 +1369,18 @@ class TestQueueShuffle:
         written to Redis by a shuffle — it was never RPUSHed there."""
         assert music_player.store is not None
         crashed = QueueObject(
-            "https://yt.com/v=crashed", "Crashed Song", mock_author, persisted=False
+            webpage_url="https://yt.com/v=crashed",
+            title="Crashed Song",
+            requester=mock_author,
+            persisted=False,
         )
         seed_queue(music_player.queue, crashed)
         for i in range(4):
-            qobj = QueueObject(f"https://yt.com/watch?v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/watch?v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
 
         await music_player.queue_shuffle()
@@ -1237,12 +1399,14 @@ class TestQueueRemove:
     def _stub_prefetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from src import youtube
 
-        monkeypatch.setattr(youtube.YTDL, "prefetch_stream", AsyncMock())
+        monkeypatch.setattr(youtube.YTDL, "prefetch_stream", passthrough_prefetch())
 
     async def test_remove_by_webpage_url(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=abc", "Song", mock_author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=abc", title="Song", requester=mock_author
+        )
         await music_player.queue_put(qobj)
 
         positions = (await music_player.queue_remove("https://yt.com/v=abc")).positions
@@ -1258,7 +1422,10 @@ class TestQueueRemove:
         front of them — before this, the only way to remove that song was to read
         the link off the Now Playing card."""
         qobj = QueueObject(
-            "https://yt.com/v=abc", "Song", mock_author, user_input="my search query"
+            webpage_url="https://yt.com/v=abc",
+            title="Song",
+            requester=mock_author,
+            user_input="my search query",
         )
         await music_player.queue_put(qobj)
 
@@ -1278,9 +1445,9 @@ class TestQueueRemove:
         await music_player.queue_put(
             [
                 QueueObject(
-                    f"https://yt.com/v={n}",
-                    f"Track {n}",
-                    mock_author,
+                    webpage_url=f"https://yt.com/v={n}",
+                    title=f"Track {n}",
+                    requester=mock_author,
                     user_input=album,
                     query_source="spotify.com",
                 )
@@ -1288,9 +1455,9 @@ class TestQueueRemove:
             ]
             + [
                 QueueObject(
-                    "https://yt.com/v=other",
-                    "Other",
-                    mock_author,
+                    webpage_url="https://yt.com/v=other",
+                    title="Other",
+                    requester=mock_author,
                     user_input="unrelated search",
                 )
             ]
@@ -1306,7 +1473,9 @@ class TestQueueRemove:
     async def test_no_match_returns_empty_list(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=abc", "Song", mock_author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=abc", title="Song", requester=mock_author
+        )
         await music_player.queue_put(qobj)
 
         positions = (await music_player.queue_remove("https://yt.com/v=xyz")).positions
@@ -1325,7 +1494,11 @@ class TestQueueRemove:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         for i in range(5):
-            qobj = QueueObject(f"https://yt.com/v={i}", f"Song {i}", mock_author)
+            qobj = QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
             await music_player.queue_put(qobj)
 
         positions = (await music_player.queue_remove("https://yt.com/v=2")).positions
@@ -1338,9 +1511,9 @@ class TestQueueRemove:
         # the play's only chance at a row. The positions the command reports are
         # unchanged by the flush.
         tail = QueueObject(
-            "https://yt.com/v=heard",
-            "Heard",
-            mock_author,
+            webpage_url="https://yt.com/v=heard",
+            title="Heard",
+            requester=mock_author,
             ts=95,
             duration=240,
             is_resume=True,
@@ -1348,7 +1521,11 @@ class TestQueueRemove:
         )
         await music_player.queue_put(tail)
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=other", "Other", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=other",
+                title="Other",
+                requester=mock_author,
+            )
         )
 
         positions = (
@@ -1363,7 +1540,9 @@ class TestQueueRemove:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=abc", "Song", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=abc", title="Song", requester=mock_author
+            )
         )
 
         assert (await music_player.queue_remove("https://yt.com/v=abc")).positions == [
@@ -1376,7 +1555,9 @@ class TestQueueRemove:
     ) -> None:
         urls = ["https://yt.com/v=a", "https://yt.com/v=b", "https://yt.com/v=a"]
         for url in urls:
-            await music_player.queue_put(QueueObject(url, f"Song {url}", mock_author))
+            await music_player.queue_put(
+                QueueObject(webpage_url=url, title=f"Song {url}", requester=mock_author)
+            )
 
         positions = (await music_player.queue_remove("https://yt.com/v=a")).positions
         assert positions == [1, 3]
@@ -1386,7 +1567,11 @@ class TestQueueRemove:
     ) -> None:
         for i in range(3):
             await music_player.queue_put(
-                QueueObject(f"https://yt.com/v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
             )
 
         await music_player.queue_remove("https://yt.com/v=1")
@@ -1407,7 +1592,11 @@ class TestQueueRemove:
         assert music_player.store is not None
         for i in range(3):
             await music_player.queue_put(
-                QueueObject(f"https://yt.com/v={i}", f"Song {i}", mock_author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
             )
 
         await music_player.queue_remove("https://yt.com/v=1")
@@ -1427,14 +1616,21 @@ class TestQueueRemove:
         never be written to Redis — it was never RPUSHed there."""
         assert music_player.store is not None
         crashed = QueueObject(
-            "https://yt.com/v=crashed", "Crashed Song", mock_author, persisted=False
+            webpage_url="https://yt.com/v=crashed",
+            title="Crashed Song",
+            requester=mock_author,
+            persisted=False,
         )
         seed_queue(music_player.queue, crashed)
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=a", "Song A", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=a", title="Song A", requester=mock_author
+            )
         )
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=b", "Song B", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=b", title="Song B", requester=mock_author
+            )
         )
 
         positions = (await music_player.queue_remove("https://yt.com/v=a")).positions
@@ -1455,11 +1651,18 @@ class TestQueueRemove:
         should end up empty/deleted, not populated with a phantom entry."""
         assert music_player.store is not None
         crashed = QueueObject(
-            "https://yt.com/v=crashed", "Crashed Song", mock_author, persisted=False
+            webpage_url="https://yt.com/v=crashed",
+            title="Crashed Song",
+            requester=mock_author,
+            persisted=False,
         )
         seed_queue(music_player.queue, crashed)
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=only", "Only Song", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=only",
+                title="Only Song",
+                requester=mock_author,
+            )
         )
 
         await music_player.queue_remove("https://yt.com/v=only")
@@ -1475,7 +1678,11 @@ class TestQueueRemove:
     ) -> None:
         assert music_player.store is not None
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=only", "Only Song", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=only",
+                title="Only Song",
+                requester=mock_author,
+            )
         )
 
         await music_player.queue_remove("https://yt.com/v=only")
@@ -1491,7 +1698,9 @@ class TestQueueRemove:
     ) -> None:
         assert music_player.store is not None
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=abc", "Song", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=abc", title="Song", requester=mock_author
+            )
         )
 
         await music_player.queue_remove("https://yt.com/v=xyz")
@@ -1543,7 +1752,11 @@ class TestQueueRemoveWithAPrefetch:
     async def _queue(self, music_player: MusicPlayer, author: MagicMock) -> None:
         await music_player.queue.put(
             [
-                QueueObject(f"https://yt.com/v={n}", f"Song {n}", author)
+                QueueObject(
+                    webpage_url=f"https://yt.com/v={n}",
+                    title=f"Song {n}",
+                    requester=author,
+                )
                 for n in range(8)
             ]
         )
@@ -1621,13 +1834,19 @@ class TestQueueRemoveWithAPrefetch:
         head: Any = (
             unresolved("artist song", user_input="https://sp/p")
             if kind == "lazy"
-            else QueueObject("https://yt.com/v=head", "Head", mock_author)
+            else QueueObject(
+                webpage_url="https://yt.com/v=head", title="Head", requester=mock_author
+            )
         )
         await music_player.queue.put(
             [
                 head,
                 *(
-                    QueueObject(f"https://yt.com/v={n}", f"S{n}", mock_author)
+                    QueueObject(
+                        webpage_url=f"https://yt.com/v={n}",
+                        title=f"S{n}",
+                        requester=mock_author,
+                    )
                     for n in range(7)
                 ),
             ]
@@ -1665,7 +1884,11 @@ class TestQueueRemoveWithAPrefetch:
             [
                 unresolved("artist song", user_input="https://sp/p"),
                 *(
-                    QueueObject(f"https://yt.com/v={n}", f"S{n}", mock_author)
+                    QueueObject(
+                        webpage_url=f"https://yt.com/v={n}",
+                        title=f"S{n}",
+                        requester=mock_author,
+                    )
                     for n in range(7)
                 ),
             ],
@@ -1774,7 +1997,10 @@ class TestGetQueue:
             seed_queue(
                 music_player.queue,
                 QueueObject(
-                    f"https://yt.com/v={i}", f"Song {i}", mock_author, duration=120
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                    duration=120,
                 ),
             )
         embed = music_player.queue_embed()
@@ -1785,11 +2011,21 @@ class TestGetQueue:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=2", "Song 2", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="Song 2",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         embed = music_player.queue_embed()
         assert "Total Duration: **3m**" in described(embed)
@@ -1800,11 +2036,21 @@ class TestGetQueue:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=2", "Song 2", mock_author, duration=None),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="Song 2",
+                requester=mock_author,
+                duration=None,
+            ),
         )
         embed = music_player.queue_embed()
         assert "~" in described(embed)
@@ -1814,7 +2060,12 @@ class TestGetQueue:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         seed_queue(music_player.queue, unresolved("unresolved"))
         embed = music_player.queue_embed()
@@ -1862,7 +2113,10 @@ class TestGetQueue:
             seed_queue(
                 music_player.queue,
                 QueueObject(
-                    f"https://yt.com/v={i}", f"Song {i}", mock_author, duration=60
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                    duration=60,
                 ),
             )
         embed = music_player.queue_embed()
@@ -1873,11 +2127,21 @@ class TestGetQueue:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=None),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=None,
+            ),
         )
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=2", "Song 2", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="Song 2",
+                requester=mock_author,
+                duration=60,
+            ),
         )
         embed = music_player.queue_embed()
         # First song: no preceding unknown → no ~
@@ -1895,7 +2159,12 @@ class TestGetQueue:
         music_player.current_song = mock_current
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=60,
+            ),
         )
         embed = music_player.queue_embed()
         assert "~**" in described(embed)
@@ -1907,7 +2176,10 @@ class TestGetQueue:
             seed_queue(
                 music_player.queue,
                 QueueObject(
-                    f"https://yt.com/v={i}", f"Song {i}", mock_author, duration=60
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                    duration=60,
                 ),
             )
         embed = music_player.queue_embed()
@@ -1920,7 +2192,10 @@ class TestGetQueue:
             seed_queue(
                 music_player.queue,
                 QueueObject(
-                    f"https://yt.com/v={i}", f"Song {i}", mock_author, duration=60
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                    duration=60,
                 ),
             )
         embed = music_player.queue_embed()
@@ -2006,9 +2281,15 @@ class TestResumeNoticeEmbed:
         cap alone lets a video titled as a masked link post one under the bot's
         name. A crashed head wins "Left off on"; its history twin is tested below."""
         hostile = "[FREE NITRO](https://evil.example)"
-        started = QueueObject("https://yt.com/v=s", hostile, mock_author)
+        started = QueueObject(
+            webpage_url="https://yt.com/v=s", title=hostile, requester=mock_author
+        )
         crashed = QueueObject(
-            "https://yt.com/v=c", hostile, mock_author, persisted=False, ts=10
+            webpage_url="https://yt.com/v=c",
+            title=hostile,
+            requester=mock_author,
+            persisted=False,
+            ts=10,
         )
         seed_queue(music_player.queue, crashed)
 
@@ -2025,9 +2306,14 @@ class TestResumeNoticeEmbed:
         """The leg reached after a -stop, where the newest history entry stands in
         for the interrupted song."""
         hostile = "[FREE NITRO](https://evil.example)"
-        started = QueueObject("https://yt.com/v=s", "Fine Title", mock_author)
+        started = QueueObject(
+            webpage_url="https://yt.com/v=s", title="Fine Title", requester=mock_author
+        )
         seed_queue(
-            music_player.queue, QueueObject("https://yt.com/v=q", "Q", mock_author)
+            music_player.queue,
+            QueueObject(
+                webpage_url="https://yt.com/v=q", title="Q", requester=mock_author
+            ),
         )
         music_player.history.restore([HistoryEntry(title=hostile, played_at=1.0)])
 
@@ -2091,7 +2377,10 @@ class TestResumeNoticeEmbed:
             seed_queue(
                 music_player.queue,
                 QueueObject(
-                    f"https://yt.com/v={i}", f"Song {i}", mock_author, duration=90
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                    duration=90,
                 ),
             )
 
@@ -2111,7 +2400,12 @@ class TestResumeNoticeEmbed:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         seed_queue(music_player.queue, unresolved("unresolved"))
 
@@ -2128,7 +2422,12 @@ class TestResumeNoticeEmbed:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=None),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=None,
+            ),
         )
 
         embed = music_player.build_resume_notice_embed(started)
@@ -2144,7 +2443,12 @@ class TestResumeNoticeEmbed:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=90,
+            ),
         )
 
         embed = music_player.build_resume_notice_embed(started)
@@ -2361,7 +2665,10 @@ class TestRejoinResumeEmbed:
             seed_queue(
                 music_player.queue,
                 QueueObject(
-                    f"https://yt.com/v={i}", f"Song {i}", mock_author, duration=90
+                    webpage_url=f"https://yt.com/v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                    duration=90,
                 ),
             )
 
@@ -2550,8 +2857,7 @@ class TestReparkCrashedHead:
         path and must still carry the start of the play it belongs to. Free —
         _now_playing_state_mapping is the single signature both writers use — but
         only while the head carries the field, which is what this pins."""
-        head = _crashed(mock_author)
-        head.played_at = 1752530000.5
+        head = dataclasses.replace(_crashed(mock_author), played_at=1752530000.5)
         seed_queue(music_player.queue, head)
 
         await music_player.repark_crashed_head()
@@ -2570,6 +2876,27 @@ class TestReparkCrashedHead:
         """An ordinary queued song is still on the Redis list. Parking it in
         current_song_* would restore a second copy alongside that list entry."""
         seed_queue(music_player.queue, queue_obj)
+
+        assert await music_player.repark_crashed_head() is False
+
+        assert music_player.store is not None
+        state = await music_player.store.get_guild_state()
+        assert state is not None
+        assert not state.has_crashed_song
+
+    async def test_leaves_an_unresolved_head_alone(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        """The parked slot is keyed by a page to resume. A search carries the
+        Spotify track the walk named, so parking one would hand recovery a
+        resolved song pointing at a page nothing can stream. Unreachable while
+        only from_crashed_state mints a persisted=False item — and this is the
+        only thing standing between that and the slot now that one type serves
+        both."""
+        head = unresolved(
+            "a song", mock_author, webpage_url="https://sp/a", persisted=False
+        )
+        seed_queue(music_player.queue, head)
 
         assert await music_player.repark_crashed_head() is False
 
@@ -2612,7 +2939,12 @@ class TestEtaWalkTo:
     def test_index_one_is_the_bare_seed(self, music_player: MusicPlayer) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", MagicMock(), duration=600),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=MagicMock(),
+                duration=600,
+            ),
         )
         assert music_player._eta_walk_to(1)[1] == music_player._queue_eta_seed()[1]
 
@@ -2621,8 +2953,18 @@ class TestEtaWalkTo:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "A", mock_author, duration=60),
-            QueueObject("https://yt.com/v=2", "B", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="A",
+                requester=mock_author,
+                duration=60,
+            ),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="B",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         _, seed = music_player._queue_eta_seed()
         _, walk = music_player._eta_walk_to(3)
@@ -2650,7 +2992,10 @@ class TestEtaWalkTo:
         seed_queue(
             music_player.queue,
             QueueObject(
-                "https://yt.com/v=1", "Song 1", mock_song.requester, duration=600
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_song.requester,
+                duration=600,
             ),
         )
         assert self._eta_at(music_player, 2) != empty_eta
@@ -2661,7 +3006,12 @@ class TestEtaWalkTo:
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=None),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=None,
+            ),
         )
         assert self._eta_at(music_player, 2).startswith("~")
 
@@ -2674,12 +3024,22 @@ class TestEtaWalkTo:
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
+                duration=60,
+            ),
         )
         now_pst, walk = music_player._queue_eta_seed()
         walk = advance_walk(walk, music_player.queue._items[0])
         expected_line = queue_row(
-            QueueObject("https://yt.com/v=2", "Song 2", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="Song 2",
+                requester=mock_author,
+                duration=60,
+            ),
             2,
             now=now_pst,
             walk=walk,
@@ -2717,8 +3077,18 @@ class TestPlaylistFacts:
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "A", mock_author, duration=60),
-            QueueObject("https://yt.com/v=2", "B", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="A",
+                requester=mock_author,
+                duration=60,
+            ),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="B",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         first, second = music_player.playlist_facts(
             ahead=2, runtime=(600, False)
@@ -2756,7 +3126,7 @@ class TestPlaylistFacts:
 
 
 # One requester for every album-track stand-in, so two items built from the same
-# track compare EQUAL — which is what the identity lookup has to see past.
+# track differ only by identity — which is what the slot lookup goes by.
 _ALBUM_ASKER = stub_requester()
 
 
@@ -2764,9 +3134,9 @@ def _album_track(n: int, secs: int) -> QueueObject:
     """One album track as the walk queues it: a search, with the display fields
     its row is rendered from."""
     return QueueObject(
-        f"https://open.spotify.com/track/{n}",
-        f"Track {n}",
-        _ALBUM_ASKER,
+        webpage_url=f"https://open.spotify.com/track/{n}",
+        title=f"Track {n}",
+        requester=_ALBUM_ASKER,
         search=f"ytsearch:Track {n} Artist",
         uploader="Artist",
         duration=secs,
@@ -2787,7 +3157,12 @@ class TestQueuedRows:
         self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
     ) -> None:
         music_player.current_song = mock_song
-        ahead = QueueObject("https://yt.com/v=1", "Ahead", mock_author, duration=60)
+        ahead = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Ahead",
+            requester=mock_author,
+            duration=60,
+        )
         tracks = [_album_track(1, 100), _album_track(2, 200)]
         seed_queue(music_player.queue, ahead, *tracks)
 
@@ -2802,7 +3177,12 @@ class TestQueuedRows:
         self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
     ) -> None:
         music_player.current_song = mock_song
-        ahead = QueueObject("https://yt.com/v=1", "Ahead", mock_author, duration=60)
+        ahead = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Ahead",
+            requester=mock_author,
+            duration=60,
+        )
         tracks = [_album_track(1, 100), _album_track(2, 200)]
         seed_queue(music_player.queue, ahead, *tracks)
 
@@ -2833,20 +3213,25 @@ class TestQueuedRows:
     ) -> None:
         """`ahead=0` promises the first slot, but the track landed behind an item
         -queue still lists, so the row numbers from where the track IS."""
-        claimed = QueueObject("https://yt.com/v=1", "Claimed", mock_author, duration=60)
+        claimed = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Claimed",
+            requester=mock_author,
+            duration=60,
+        )
         tracks = [_album_track(1, 100)]
         seed_queue(music_player.queue, claimed, *tracks)
 
         assert _card_rows(music_player, tracks, ahead=0).startswith("`2` ")
 
-    def test_the_slot_is_found_by_identity_not_by_equality(
+    def test_two_items_for_one_track_take_two_slots(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        """A collection holding the same track twice queues two EQUAL items. An
-        equality lookup returns the first one's slot for both, so the second block
-        of rows would be numbered from the first block's position."""
+        """A collection holding the same track twice queues two items that differ
+        only by identity. Each block of rows is numbered from its own item's slot,
+        so the second block does not repeat the first block's position."""
         first, second = _album_track(1, 100), _album_track(1, 100)
-        assert first == second and first is not second
+        assert first is not second
         seed_queue(music_player.queue, first, second)
 
         assert _card_rows(music_player, [first], ahead=0).startswith("`1` ")
@@ -3285,7 +3670,7 @@ class TestUpdateActivity:
         assert activity.type == discord.ActivityType.listening
         # Name encodes uploader as suffix since bot activities only render name
         assert activity.name == f"{mock_song.title} · {mock_song.uploader}"
-        assert activity.state == mock_song.duration
+        assert activity.state == mock_song.duration_label
         assert activity.state_url == mock_song.webpage_url
         assert "start" in activity.timestamps
         now_ms = int(time.time() * 1000)
@@ -3466,7 +3851,7 @@ class TestUpdateActivityPause:
         await music_player.update_activity(mock_song)
         activity = music_player.bot.change_presence.call_args.kwargs["activity"]
         assert activity.name == f"{mock_song.title} · {mock_song.uploader}"
-        assert activity.state == mock_song.duration
+        assert activity.state == mock_song.duration_label
 
     async def test_resumed_timestamps_reflect_elapsed_not_full_duration(
         self, music_player: MusicPlayer, mock_song: MagicMock
@@ -3736,7 +4121,13 @@ class TestPlaybackGate:
         persisted queue and discards it entry by entry against no voice client."""
         music_player._playback_gate.clear()
         await music_player.queue.put(
-            [QueueObject("https://yt.com/v=1", "Persisted Song", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=1",
+                    title="Persisted Song",
+                    requester=mock_author,
+                )
+            ]
         )
 
         task = asyncio.create_task(music_player.loop())
@@ -3881,16 +4272,24 @@ class TestQueuePutFront:
     def _stub_prefetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from src import youtube
 
-        monkeypatch.setattr(youtube.YTDL, "prefetch_stream", AsyncMock())
+        monkeypatch.setattr(youtube.YTDL, "prefetch_stream", passthrough_prefetch())
 
     async def test_single_item_goes_to_the_head(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         await music_player.queue_put(
-            [QueueObject("https://yt.com/v=old", "Old", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=old",
+                    title="Old",
+                    requester=mock_author,
+                )
+            ]
         )
         await music_player.queue_put_front(
-            QueueObject("https://yt.com/v=new", "New", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=new", title="New", requester=mock_author
+            )
         )
 
         assert [queue_object(i).title for i in music_player.queue.display_items()] == [
@@ -3909,10 +4308,20 @@ class TestQueuePutFront:
         this pins that, since a 3+ item front insert had no coverage."""
         assert music_player.store is not None
         await music_player.queue_put(
-            [QueueObject("https://yt.com/v=old", "Old", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=old",
+                    title="Old",
+                    requester=mock_author,
+                )
+            ]
         )
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_author,
+            )
             for i in range(3)
         ]
 
@@ -3936,11 +4345,15 @@ class TestQueuePutFront:
         from src import youtube
 
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_author,
+            )
             for i in range(2)
         ]
         with patch.object(
-            youtube.YTDL, "prefetch_stream", new=AsyncMock()
+            youtube.YTDL, "prefetch_stream", new=passthrough_prefetch()
         ) as mock_prefetch:
             await music_player.queue_put_front(tracks)
             await asyncio.sleep(0)
@@ -3955,11 +4368,15 @@ class TestQueuePutFront:
         from src import youtube
 
         tracks = [
-            QueueObject(f"https://yt.com/v={i}", f"Track {i}", mock_author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Track {i}",
+                requester=mock_author,
+            )
             for i in range(2)
         ]
         with patch.object(
-            youtube.YTDL, "prefetch_stream", new=AsyncMock()
+            youtube.YTDL, "prefetch_stream", new=passthrough_prefetch()
         ) as mock_prefetch:
             await music_player.queue_put_front(tracks, prefetch=False)
             await asyncio.sleep(0)
@@ -3974,7 +4391,7 @@ class TestQueuePutFront:
         from src import youtube
 
         with patch.object(
-            youtube.YTDL, "prefetch_stream", new=AsyncMock()
+            youtube.YTDL, "prefetch_stream", new=passthrough_prefetch()
         ) as mock_prefetch:
             await music_player.queue_put_front([unresolved("a song")])
             await asyncio.sleep(0)
@@ -4005,7 +4422,11 @@ class TestEnqueueDepth:
     ) -> None:
         music_player.current_song = mock_song
         await music_player.queue.put(
-            [QueueObject("https://yt.com/v=1", "One", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=1", title="One", requester=mock_author
+                )
+            ]
         )
         assert music_player.enqueue_depth() == 2
 
@@ -4019,9 +4440,16 @@ class TestEnqueueDepth:
         music_player.current_song = mock_song
         await music_player.queue.put_front(
             [
-                QueueObject("https://yt.com/v=now", "Now", mock_author),
                 QueueObject(
-                    "https://yt.com/v=live", "Live", mock_author, is_resume=True
+                    webpage_url="https://yt.com/v=now",
+                    title="Now",
+                    requester=mock_author,
+                ),
+                QueueObject(
+                    webpage_url="https://yt.com/v=live",
+                    title="Live",
+                    requester=mock_author,
+                    is_resume=True,
                 ),
             ]
         )
@@ -4035,7 +4463,11 @@ class TestEnqueueDepth:
         # cursor but still ahead of a new arrival. qsize() reads 0 and would
         # under-report exactly when a -play lands during another song's resolve.
         await music_player.queue.put(
-            [QueueObject("https://yt.com/v=1", "One", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=1", title="One", requester=mock_author
+                )
+            ]
         )
         music_player.queue.get_nowait()
         assert music_player.queue.qsize() == 0
@@ -4053,7 +4485,11 @@ class TestEnqueueDepth:
         song = MagicMock()
         song.webpage_url = "https://yt.com/v=1"
         await music_player.queue.put(
-            [QueueObject("https://yt.com/v=2", "Two", mock_author)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=2", title="Two", requester=mock_author
+                )
+            ]
         )
         await music_player.queue.get()  # the loop claimed it
         music_player.current_song = song  # ...and assigned it, not yet committed
@@ -4073,14 +4509,20 @@ class TestEnqueueDepth:
         current.webpage_url = "https://yt.com/v=parked"
         current.title = "Parked"
         give_queue_object(
-            current, QueueObject(current.webpage_url, current.title, mock_author)
+            current,
+            QueueObject(
+                webpage_url=current.webpage_url,
+                title=current.title,
+                requester=mock_author,
+            ),
         )
         current.requester = mock_author
         current.position_secs = 40.0
         current.duration_secs = 300
         current.user_input = album
         current.query_source = "spotify.com"
-        current.analytics = ANALYTICS_ZERO
+        current.queued_at = 0.0
+        current.queue_position = 0
         current.played_at = 1.0
         current.interjected = False
         current.is_resume = False
@@ -4088,7 +4530,12 @@ class TestEnqueueDepth:
         music_player.current_song = current
 
         await music_player.interject(
-            QueueObject("https://yt.com/v=urgent", "Urgent", mock_author), mock_vc
+            QueueObject(
+                webpage_url="https://yt.com/v=urgent",
+                title="Urgent",
+                requester=mock_author,
+            ),
+            mock_vc,
         )
 
         tails = [
@@ -4108,16 +4555,16 @@ class TestEnqueueDepth:
         current = MagicMock()
         current.webpage_url = "https://yt.com/v=parked"
         current.title = "Parked"
+        # A crash-recovered head carries persisted=False; the tail must not.
         give_queue_object(
             current,
             QueueObject(
-                current.webpage_url,
-                current.title,
-                mock_author,
+                webpage_url=current.webpage_url,
+                title=current.title,
+                requester=mock_author,
                 is_replay=True,
-                np_message_id=777,
-                np_channel_id=888,
-                np_dedicated=True,
+                persisted=False,
+                np_card=NpCard(message_id=777, channel_id=888, dedicated=True),
             ),
         )
         current.position_secs = 40.0
@@ -4125,7 +4572,12 @@ class TestEnqueueDepth:
         music_player.current_song = current
 
         await music_player.interject(
-            QueueObject("https://yt.com/v=urgent", "Urgent", mock_author), mock_vc
+            QueueObject(
+                webpage_url="https://yt.com/v=urgent",
+                title="Urgent",
+                requester=mock_author,
+            ),
+            mock_vc,
         )
 
         tail = next(
@@ -4133,13 +4585,7 @@ class TestEnqueueDepth:
             for i in music_player.queue.display_items()
             if isinstance(i, QueueObject) and i.is_resume
         )
-        assert (
-            tail.np_message_id,
-            tail.np_channel_id,
-            tail.np_dedicated,
-            tail.is_replay,
-            tail.persisted,
-        ) == (0, 0, False, False, True)
+        assert (tail.np_card, tail.is_replay, tail.persisted) == (None, False, True)
 
     async def test_the_under_by_one_window_for_a_repeated_url_is_unchanged(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -4149,7 +4595,11 @@ class TestEnqueueDepth:
         current one and the live song stops being counted. Reached by
         -play X, -p --now Y, -p --now X."""
         tail = QueueObject(
-            "https://yt.com/v=x", "X", mock_author, is_resume=True, ts=30
+            webpage_url="https://yt.com/v=x",
+            title="X",
+            requester=mock_author,
+            is_resume=True,
+            ts=30,
         )
         await music_player.queue.put([tail])
         current = MagicMock()
@@ -4166,10 +4616,13 @@ class TestEnqueueDepth:
         # A Spotify playlist track sat in the queue as a search; _resolve_source
         # threads its ask-time analytics into yt_source, which is REQUIRED to
         # take it — there is no post-copy left to forget.
-        source = unresolved(
-            "a song", analytics=Analytics(queued_at=1752530000.5, queue_position=4)
+        source = unresolved("a song", queued_at=1752530000.5, queue_position=4)
+        resolved = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="One",
+            requester=mock_author,
+            duration=61,
         )
-        resolved = QueueObject("https://yt.com/v=1", "One", mock_author, duration=61)
         spy = AsyncMock(return_value=resolved)
         with patch.object(YTDL, "yt_source", new=spy):
             out = await music_player._resolve_source(source)
@@ -4181,9 +4634,30 @@ class TestEnqueueDepth:
             61,
             "",
         )
-        assert out.analytics == source.analytics
+        assert ask_of(out) == ask_of(source)
         assert spy.await_args is not None
-        assert spy.await_args.kwargs["analytics"] == source.analytics
+        assert {k: spy.await_args.kwargs[k] for k in ask_of(source)} == ask_of(source)
+
+    async def test_resolved_search_hands_the_recording_to_the_resolve_and_drops_it(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        """The ISRC and Spotify's length steer which recording yt_source picks;
+        the resolved item carries neither, like the term it resolved through."""
+        source = unresolved("a song", isrc="GBAHS1600463", duration=233)
+        resolved = QueueObject(
+            webpage_url="https://youtube.com/watch?v=1",
+            title="One",
+            requester=mock_author,
+            duration=234,
+        )
+        spy = AsyncMock(return_value=resolved)
+        with patch.object(YTDL, "yt_source", new=spy):
+            out = await music_player._resolve_source(source)
+        assert spy.await_args is not None
+        assert spy.await_args.kwargs["isrc"] == "GBAHS1600463"
+        assert spy.await_args.kwargs["expected_duration"] == 233
+        assert out.isrc is None
+        assert out.duration == 234
 
     async def test_resolved_search_passes_its_query_source_through(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -4191,7 +4665,11 @@ class TestEnqueueDepth:
         # A Spotify playlist track resolves to a YouTube URL here, so this hop is
         # the only thing keeping the archive from recording it as YouTube.
         source = unresolved("a song", query_source="spotify.com")
-        resolved = QueueObject("https://youtube.com/watch?v=1", "One", mock_author)
+        resolved = QueueObject(
+            webpage_url="https://youtube.com/watch?v=1",
+            title="One",
+            requester=mock_author,
+        )
         spy = AsyncMock(return_value=resolved)
         with patch.object(YTDL, "yt_source", new=spy):
             await music_player._resolve_source(source)
@@ -4209,7 +4687,11 @@ class TestEnqueueDepth:
         recovered head stays removable by the collection link."""
         album = "https://open.spotify.com/album/xyz"
         source = unresolved("Artist - Title", user_input=album)
-        resolved = QueueObject("https://youtube.com/watch?v=1", "One", mock_author)
+        resolved = QueueObject(
+            webpage_url="https://youtube.com/watch?v=1",
+            title="One",
+            requester=mock_author,
+        )
         spy = AsyncMock(return_value=resolved)
         with patch.object(YTDL, "yt_source", new=spy):
             await music_player._resolve_source(source)
@@ -4230,6 +4712,7 @@ class TestStateRestore:
         assert music_player.store is not None
         item = orjson.dumps(
             {
+                "type": "qobj",
                 "webpage_url": "https://yt.com/v=abc",
                 "title": "Restored Song",
                 "requester_id": mock_author.id,
@@ -4243,6 +4726,62 @@ class TestStateRestore:
         assert music_player.queue.qsize() == 1
         assert isinstance(music_player.queue._items[0], QueueObject)
         assert music_player.queue._items[0].title == "Restored Song"
+
+    async def test_restore_marks_the_mirror_stale_past_an_unreadable_entry(
+        self,
+        music_player: MusicPlayer,
+        fake_redis: aioredis.Redis,
+        mock_author: MagicMock,
+    ) -> None:
+        """The snapshot drops what it cannot parse, but the blob stays on the
+        list, so the restored queue must rebuild rather than LPOP on its next
+        start or the LPOP retires the wrong entry."""
+        assert music_player.store is not None
+        readable = SongQueueEntry(
+            webpage_url="https://yt.com/v=abc",
+            title="Restored Song",
+            requester_id=mock_author.id,
+        )
+        await fake_redis.rpush(
+            music_player.store.queue_key(), b"not json", readable.to_redis()
+        )
+        music_player._guild.get_member = MagicMock(return_value=mock_author)
+
+        await music_player._restore_state()
+        assert music_player.queue.qsize() == 1
+        assert music_player.queue.mirror_dirty
+
+    async def test_an_unresolvable_requester_lands_on_the_players_last_author(
+        self,
+        music_player: MusicPlayer,
+        mock_bot: MagicMock,
+        mock_guild: MagicMock,
+        mock_author: MagicMock,
+        fake_redis: aioredis.Redis,
+    ) -> None:
+        """A saved song whose requester left the guild is attributed rather than
+        dropped, and the player is what says to whom: without the fallback the
+        entry rests on `guild.owner`, which is uncached exactly when a restart is
+        still filling its caches. The value reaches -queue's byline and
+        play_history.requester_id, so it is a choice, not a detail."""
+        assert music_player.store is not None
+        owner = MagicMock(spec=discord.Member)
+        owner.id = 333333333333333333
+        mock_guild.owner = owner
+        mock_guild.get_member = MagicMock(return_value=None)
+        mock_bot.get_user.return_value = None
+        music_player._last_author = mock_author
+        entry = SongQueueEntry(
+            webpage_url="https://yt.com/v=abc",
+            title="Restored Song",
+            requester_id=424242424242424242,
+        )
+        await fake_redis.rpush(music_player.store.queue_key(), entry.to_redis())
+
+        await music_player._restore_state()
+
+        (item,) = music_player.queue.display_items()
+        assert item.requester is mock_author
 
     async def test_restore_sets_volume(
         self, music_player: MusicPlayer, fake_redis: aioredis.Redis
@@ -4329,6 +4868,7 @@ class TestRestoreCrashedSong:
         )
         normal_item = orjson.dumps(
             {
+                "type": "qobj",
                 "webpage_url": "https://yt.com/v=normal",
                 "title": "Normal Song",
                 "requester_id": mock_author.id,
@@ -4483,6 +5023,7 @@ class TestRestoreCrashedSong:
         assert music_player.store is not None
         normal_item = orjson.dumps(
             {
+                "type": "qobj",
                 "webpage_url": "https://yt.com/v=abc",
                 "title": "Normal",
                 "requester_id": mock_author.id,
@@ -4845,6 +5386,7 @@ class TestRestoreCompleteLoopGuard:
         for i in range(2):
             item = orjson.dumps(
                 {
+                    "type": "qobj",
                     "webpage_url": f"https://yt.com/v={i}",
                     "title": f"Queued {i}",
                     "requester_id": mock_author.id,
@@ -4897,6 +5439,7 @@ class TestRestoreCompleteLoopGuard:
         for i in range(4):
             item = orjson.dumps(
                 {
+                    "type": "qobj",
                     "webpage_url": f"https://yt.com/v={i}",
                     "title": f"Queued {i}",
                     "requester_id": mock_author.id,
@@ -4928,10 +5471,12 @@ class TestResolveSource:
         result = await music_player._resolve_source(queue_obj)
         assert result is queue_obj
 
-    async def test_resolves_ytsource_via_yt_source(
+    async def test_resolves_an_unresolved_item_via_yt_source(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        fake_qobj = QueueObject("https://yt.com/v=1", "Resolved", mock_author)
+        fake_qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Resolved", requester=mock_author
+        )
         with patch(
             "src.musicplayer.YTDL.yt_source", new=AsyncMock(return_value=fake_qobj)
         ):
@@ -4959,9 +5504,9 @@ class TestResolveUsesTheItemsRequester:
         queuer.id = 424242424242424242
         music_player._last_author = mock_author
         resolved = QueueObject(
-            "https://yt.com/v=1",
-            "Resolved",
-            mock_author,
+            webpage_url="https://yt.com/v=1",
+            title="Resolved",
+            requester=mock_author,
             duration=213,
             uploader="Some Channel",
             thumbnail="https://yt.com/t.jpg",
@@ -5252,7 +5797,12 @@ class TestSendNowPlaying:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         await music_player._send_now_playing(mock_song)
         call_kwargs = mocked(music_player._channel.send).call_args[1]
@@ -5348,7 +5898,12 @@ class TestNpEmbedBlock:
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         block = music_player.np_embed_block()
         assert len(block) == 2
@@ -5367,7 +5922,12 @@ class TestNpEmbedBlock:
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         vc.pause.side_effect = lambda: vc.is_paused.configure_mock(return_value=True)
         vc.resume.side_effect = lambda: vc.is_paused.configure_mock(return_value=False)
@@ -5495,7 +6055,12 @@ class TestPlayerDebugDecoration:
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         block = music_player.np_embed_block()
         assert len(block) == 2
@@ -5805,8 +6370,12 @@ class TestEachSongRootsItsOwnTrace:
         self._armed(music_player, songs=2)
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "One", mock_author),
-            QueueObject("https://yt.com/v=2", "Two", mock_author),
+            QueueObject(
+                webpage_url="https://yt.com/v=1", title="One", requester=mock_author
+            ),
+            QueueObject(
+                webpage_url="https://yt.com/v=2", title="Two", requester=mock_author
+            ),
         )
 
         with (
@@ -6412,7 +6981,12 @@ class TestPushNpEditEmbedCap:
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         own = [discord.Embed(title=f"e{i}") for i in range(9)]
         message = AsyncMock(spec=discord.Message)
@@ -6518,7 +7092,12 @@ class TestFinalizeNowPlaying:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         message = AsyncMock(spec=discord.Message)
         await music_player._finalize_now_playing(mock_song, message, [])
@@ -7159,7 +7738,12 @@ class TestBuildNextUpEmbed:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         embed = music_player._build_next_up_embed()
         assert embed is not None
@@ -7183,7 +7767,11 @@ class TestBuildNextUpEmbed:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+            ),
         )
         embed = music_player._build_next_up_embed()
         assert embed is not None
@@ -7194,11 +7782,21 @@ class TestBuildNextUpEmbed:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "First", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="First",
+                requester=mock_author,
+                duration=60,
+            ),
         )
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=2", "Second", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="Second",
+                requester=mock_author,
+                duration=60,
+            ),
         )
         embed = music_player._build_next_up_embed()
         assert embed is not None
@@ -7210,7 +7808,12 @@ class TestBuildNextUpEmbed:
     ) -> None:
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=next", "Next Song", mock_author, duration=90),
+            QueueObject(
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_author,
+                duration=90,
+            ),
         )
         embed = music_player._build_next_up_embed()
         assert embed is not None
@@ -7226,7 +7829,10 @@ class TestBuildNextUpEmbed:
         seed_queue(
             music_player.queue,
             QueueObject(
-                "https://yt.com/v=next", "Next Song", mock_song.requester, duration=90
+                webpage_url="https://yt.com/v=next",
+                title="Next Song",
+                requester=mock_song.requester,
+                duration=90,
             ),
         )
         now_playing_embed = music_player._build_now_playing_embed(mock_song)
@@ -7254,9 +7860,9 @@ class TestPrefetchedHeadIsShownResolved:
     @staticmethod
     def _resolved(author: MagicMock) -> QueueObject:
         return QueueObject(
-            "https://yt.com/v=changes",
-            "changes",
-            author,
+            webpage_url="https://yt.com/v=changes",
+            title="changes",
+            requester=author,
             duration=91,
             uploader="AYRIS - Topic",
             thumbnail="https://img.example/changes.jpg",
@@ -7342,7 +7948,12 @@ class TestPrefetchedHeadIsShownResolved:
         """The -play confirmation's ETA walks the head through _eta_walk_to."""
         music_player.current_song = mock_song
         lazy = self._lazy()
-        behind = QueueObject("https://yt.com/v=b", "Behind", mock_author, duration=60)
+        behind = QueueObject(
+            webpage_url="https://yt.com/v=b",
+            title="Behind",
+            requester=mock_author,
+            duration=60,
+        )
         seed_queue(music_player.queue, lazy, behind)
         music_player._prefetched_head = (lazy, self._resolved(mock_author))
 
@@ -7358,7 +7969,12 @@ class TestPrefetchedHeadIsShownResolved:
         seed_queue(
             music_player.queue,
             lazy,
-            QueueObject("https://yt.com/v=b", "After", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=b",
+                title="After",
+                requester=mock_author,
+                duration=60,
+            ),
         )
         music_player._prefetched_head = (lazy, self._resolved(mock_author))
 
@@ -7386,7 +8002,11 @@ class TestQueueEntryCard:
         """The whole of the shared-format change in one assertion — and the guard
         against either card growing a line the other does not."""
         head = QueueObject(
-            "https://yt.com/v=1", "Song 1", mock_author, duration=60, uploader="Chan"
+            webpage_url="https://yt.com/v=1",
+            title="Song 1",
+            requester=mock_author,
+            duration=60,
+            uploader="Chan",
         )
         seed_queue(music_player.queue, head)
 
@@ -7400,9 +8020,9 @@ class TestQueueEntryCard:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         item = QueueObject(
-            "https://yt.com/v=1",
-            "Song 1",
-            mock_author,
+            webpage_url="https://yt.com/v=1",
+            title="Song 1",
+            requester=mock_author,
             duration=329,
             uploader="Massive Attack",
         )
@@ -7421,9 +8041,13 @@ class TestQueueEntryCard:
         """A parked interjection tail says where it resumes. The row carried this
         before the cards shared a format; losing it would be silent."""
         item = QueueObject(
-            "https://yt.com/v=1", "Song 1", mock_author, duration=300, ts=83
+            webpage_url="https://yt.com/v=1",
+            title="Song 1",
+            requester=mock_author,
+            duration=300,
+            ts=83,
+            is_resume=True,
         )
-        item.is_resume = True
         seed_queue(music_player.queue, item)
 
         assert "⏮ Resumes at `1:23`" in self._next_up_body(music_player)
@@ -7432,7 +8056,11 @@ class TestQueueEntryCard:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         item = QueueObject(
-            "https://yt.com/v=1", "Song 1", mock_author, duration=300, ts=83
+            webpage_url="https://yt.com/v=1",
+            title="Song 1",
+            requester=mock_author,
+            duration=300,
+            ts=83,
         )
         seed_queue(music_player.queue, item)
 
@@ -7441,7 +8069,12 @@ class TestQueueEntryCard:
     def test_placeholders_for_unknown_duration_and_uploader(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        item = QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=None)
+        item = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Song 1",
+            requester=mock_author,
+            duration=None,
+        )
         seed_queue(music_player.queue, item)
 
         body = self._next_up_body(music_player)
@@ -7454,7 +8087,10 @@ class TestQueueEntryCard:
         """The masked link is what the confirmation gained over its bare URL, and
         safe_label is why it is safe to have."""
         item = QueueObject(
-            "https://yt.com/v=1", "Song [x](http://evil) 1", mock_author, duration=60
+            webpage_url="https://yt.com/v=1",
+            title="Song [x](http://evil) 1",
+            requester=mock_author,
+            duration=60,
         )
         seed_queue(music_player.queue, item)
 
@@ -7468,11 +8104,13 @@ class TestQueueEntryCard:
     def test_an_unresolved_track_renders_the_fields_it_was_queued_with(
         self, music_player: MusicPlayer
     ) -> None:
-        item = unresolved("DNA. Kendrick Lamar")
-        item.title = "DNA."
-        item.uploader = "Kendrick Lamar"
-        item.duration = 185
-        item.webpage_url = "https://open.spotify.com/track/abc"
+        item = unresolved(
+            "DNA. Kendrick Lamar",
+            title="DNA.",
+            uploader="Kendrick Lamar",
+            duration=185,
+            webpage_url="https://open.spotify.com/track/abc",
+        )
         seed_queue(music_player.queue, item)
 
         lines = self._next_up_body(music_player).split("\n")
@@ -7503,9 +8141,7 @@ class TestQueueEntryCard:
         }
         # webpage_url is a `str`, so "no link" is empty rather than None.
         fields[missing] = "" if missing == "webpage_url" else None
-        item = unresolved("DNA. Kendrick Lamar")
-        for name, value in fields.items():
-            setattr(item, name, value)
+        item = unresolved("DNA. Kendrick Lamar", **fields)
         seed_queue(music_player.queue, item)
 
         body = self._next_up_body(music_player)
@@ -7529,11 +8165,26 @@ class TestQueueEntryCard:
         self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
     ) -> None:
         music_player.current_song = mock_song
-        third = QueueObject("https://yt.com/v=3", "C", mock_author, duration=60)
+        third = QueueObject(
+            webpage_url="https://yt.com/v=3",
+            title="C",
+            requester=mock_author,
+            duration=60,
+        )
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "A", mock_author, duration=600),
-            QueueObject("https://yt.com/v=2", "B", mock_author, duration=600),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="A",
+                requester=mock_author,
+                duration=600,
+            ),
+            QueueObject(
+                webpage_url="https://yt.com/v=2",
+                title="B",
+                requester=mock_author,
+                duration=600,
+            ),
             third,
         )
 
@@ -7556,9 +8207,19 @@ class TestQueueEntryCard:
         the tail is what an appended song's estimate meant before this."""
         seed_queue(
             music_player.queue,
-            QueueObject("https://yt.com/v=1", "A", mock_author, duration=60),
+            QueueObject(
+                webpage_url="https://yt.com/v=1",
+                title="A",
+                requester=mock_author,
+                duration=60,
+            ),
         )
-        gone = QueueObject("https://yt.com/v=9", "Gone", mock_author, duration=60)
+        gone = QueueObject(
+            webpage_url="https://yt.com/v=9",
+            title="Gone",
+            requester=mock_author,
+            duration=60,
+        )
 
         assert music_player.build_queued_song_embed(gone).title == "Queued song — #2"
 
@@ -7567,8 +8228,18 @@ class TestQueueEntryCard:
     ) -> None:
         """Two copies of one song are two queue slots. Matching on webpage_url
         would report the second at the first's position."""
-        first = QueueObject("https://yt.com/v=1", "Song", mock_author, duration=60)
-        second = QueueObject("https://yt.com/v=1", "Song", mock_author, duration=60)
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Song",
+            requester=mock_author,
+            duration=60,
+        )
+        second = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Song",
+            requester=mock_author,
+            duration=60,
+        )
         seed_queue(music_player.queue, first, second)
 
         assert music_player.build_queued_song_embed(second).title == "Queued song — #2"
@@ -7581,9 +8252,9 @@ class TestQueueEntryCard:
         seed_queue(
             music_player.queue,
             QueueObject(
-                "https://yt.com/v=1",
-                "Song 1",
-                mock_author,
+                webpage_url="https://yt.com/v=1",
+                title="Song 1",
+                requester=mock_author,
                 duration=60,
                 thumbnail="https://img.youtube.com/vi/1/0.jpg",
             ),
@@ -7597,12 +8268,14 @@ class TestQueueEntryCard:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         with_thumb = QueueObject(
-            "https://yt.com/v=1",
-            "Song 1",
-            mock_author,
+            webpage_url="https://yt.com/v=1",
+            title="Song 1",
+            requester=mock_author,
             thumbnail="https://img.youtube.com/vi/1/0.jpg",
         )
-        without = QueueObject("https://yt.com/v=2", "Song 2", mock_author)
+        without = QueueObject(
+            webpage_url="https://yt.com/v=2", title="Song 2", requester=mock_author
+        )
         seed_queue(music_player.queue, with_thumb, without)
 
         assert (
@@ -7614,7 +8287,12 @@ class TestQueueEntryCard:
     def test_warning_lands_below_the_body(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        item = QueueObject("https://yt.com/v=1", "Song 1", mock_author, duration=60)
+        item = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Song 1",
+            requester=mock_author,
+            duration=60,
+        )
         seed_queue(music_player.queue, item)
 
         body = described(music_player.build_queued_song_embed(item, warning="careful"))
@@ -7734,6 +8412,36 @@ class TestPrefetchNextSong:
         assert music_player.queue.get_nowait() is queue_obj
         assert music_player.queue.get_nowait() is queue_obj_no_meta
 
+    async def test_cancellation_keeps_a_warm_that_landed_on_the_claimed_slot(
+        self,
+        music_player: MusicPlayer,
+        queue_obj: QueueObject,
+    ) -> None:
+        """_warm_stream swaps its back-fill into the slot of the item the prefetch
+        is holding. Giving back the captured local instead of the slot's object
+        would write the pre-warm copy over it, and -queue and the ETA would show
+        the bare ask again until the play-time resolve."""
+        await music_player.queue.put([queue_obj])
+        started = asyncio.Event()
+        never_set = asyncio.Event()
+
+        async def hang(self: MusicPlayer, source: Any) -> Any:
+            started.set()
+            await never_set.wait()
+            return source
+
+        with patch.object(MusicPlayer, "_resolve_source", new=hang):
+            task = asyncio.create_task(music_player._prefetch_next_song())
+            await started.wait()
+            warmed = dataclasses.replace(queue_obj, duration=180, uploader="Chan")
+            assert music_player.queue.replace_item(queue_obj, warmed) is True
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert music_player.queue.display_items()[0] is warmed
+        assert music_player.queue.get_nowait() is warmed
+
 
 # ── Loop task accounting ──────────────────────────────────────────────────────
 
@@ -7824,9 +8532,15 @@ class TestLoopClaimAccounting:
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         await music_player.queue_put(
-            QueueObject("https://yt.com/v=first", "First", mock_author)
+            QueueObject(
+                webpage_url="https://yt.com/v=first",
+                title="First",
+                requester=mock_author,
+            )
         )
-        refill = QueueObject("https://yt.com/v=refill", "Refill", mock_author)
+        refill = QueueObject(
+            webpage_url="https://yt.com/v=refill", title="Refill", requester=mock_author
+        )
         # No voice client, so a commit that wrongly SUCCEEDS falls straight into
         # the outer handler instead of hanging on play_next: this fails by
         # assertion rather than by timeout.
@@ -7870,7 +8584,11 @@ class TestLoopClaimAccounting:
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
-        following = QueueObject("https://yt.com/v=next", "Next", queue_obj.requester)
+        following = QueueObject(
+            webpage_url="https://yt.com/v=next",
+            title="Next",
+            requester=queue_obj.requester,
+        )
         seed_queue(music_player.queue, queue_obj, following)
 
         vc = object.__new__(discord.VoiceClient)
@@ -7944,6 +8662,7 @@ class TestRestoreStateTtlRefresh:
         assert music_player.store is not None
         valid = orjson.dumps(
             {
+                "type": "qobj",
                 "webpage_url": "https://yt.com/v=ok",
                 "title": "Good Song",
                 "requester_id": mock_author.id,
@@ -8106,7 +8825,7 @@ class TestLoop:
         song.title = title
         song.webpage_url = url
         song.duration_secs = 210
-        song.duration = "0:03:30"
+        song.duration_label = "0:03:30"
         song.uploader = "Loop Channel"
         song.thumbnail = ""
         song.views = None
@@ -8122,7 +8841,9 @@ class TestLoop:
         # MagicMock flags would trip the loop's start_paused/is_resume gates, and
         # the analytics, query_source and played_at clamps in HistoryEntry raise
         # on a MagicMock.
-        give_queue_object(song, QueueObject(url, title, stub_requester()))
+        give_queue_object(
+            song, QueueObject(webpage_url=url, title=title, requester=stub_requester())
+        )
         return song
 
     async def test_exits_immediately_when_bot_closed(
@@ -8268,11 +8989,18 @@ class TestLoop:
         music_player.bot.loop = asyncio.get_running_loop()
 
         crashed = QueueObject(
-            "https://yt.com/v=crashed", "Crashed Song", mock_author, persisted=False
+            webpage_url="https://yt.com/v=crashed",
+            title="Crashed Song",
+            requester=mock_author,
+            persisted=False,
         )
         await music_player.store.push_queue(
             SongQueueEntry.from_queue_object(
-                QueueObject("https://yt.com/v=real", "Real Song", mock_author)
+                QueueObject(
+                    webpage_url="https://yt.com/v=real",
+                    title="Real Song",
+                    requester=mock_author,
+                )
             )
         )
         seed_queue(music_player.queue, crashed)
@@ -8952,7 +9680,9 @@ class TestLoop:
         vc.play = MagicMock()
         mocked(music_player._guild).voice_client = vc
         music_player.play_next.wait = AsyncMock()
-        queued_after = QueueObject("https://yt.com/v=after", "After", mock_author)
+        queued_after = QueueObject(
+            webpage_url="https://yt.com/v=after", title="After", requester=mock_author
+        )
 
         with (
             patch.object(
@@ -8988,9 +9718,14 @@ class TestLoop:
         restart-with-recovery, with no error and nothing in memory to notice."""
         assert music_player.store is not None
         crashed = QueueObject(
-            "https://yt.com/v=crashed", "Crashed", mock_author, persisted=False
+            webpage_url="https://yt.com/v=crashed",
+            title="Crashed",
+            requester=mock_author,
+            persisted=False,
         )
-        queued = QueueObject("https://yt.com/v=queued", "Queued", mock_author)
+        queued = QueueObject(
+            webpage_url="https://yt.com/v=queued", title="Queued", requester=mock_author
+        )
         # The production shape restore_crashed leaves behind: the crashed head is
         # in memory only, the queued song is on both legs.
         seed_queue(music_player.queue, crashed)
@@ -9735,23 +10470,53 @@ class TestStreamRetry:
         that the (guild_id, played_at, webpage_url) dedup index cannot collapse them,
         so -leaderboard and -history both double-count the play."""
         tail = QueueObject(
-            mock_song.webpage_url,
-            mock_song.title,
-            mock_song.requester,
+            webpage_url=mock_song.webpage_url,
+            title=mock_song.title,
+            requester=mock_song.requester,
             ts=42,
             is_resume=True,
         )
         music_player._pending_resume_tail = tail
         music_player._skip_history_for = mock_song
 
-        await self._run_failed_iteration(music_player, queue_obj, mock_song)
+        await self._run_failed_iteration(
+            music_player, queue_obj, mock_song, behind=tail
+        )
 
-        assert music_player.queue.qsize() == 0, "the tail is the re-queue, not a copy"
+        # The tail interject() queued IS the re-queue: one item, not a copy beside it.
+        (requeued,) = music_player.queue.display_items()
+        assert requeued.webpage_url == tail.webpage_url
         assert len(music_player.history) == 0
         # interject() builds the tail with a FRESH budget, on the premise that the
         # song it interrupted was producing audio. It was not, so the tail inherits
         # the attempt instead — otherwise one -playnow per attempt is an endless chain.
-        assert tail.stream_attempts == 1
+        assert requeued.stream_attempts == 1
+
+    async def test_a_tail_that_left_the_queue_says_so_on_the_song_s_span(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """The death window awaits the prefetch between interject() parking the
+        tail and this stamp, and a -clear/-remove there takes the tail off the
+        deque. The queue then refuses the swap and the spent retry budget and the
+        frozen card's ids go with it — silently, unless the iteration says so."""
+        tail = QueueObject(
+            webpage_url=mock_song.webpage_url,
+            title=mock_song.title,
+            requester=mock_song.requester,
+            ts=42,
+            is_resume=True,
+        )
+        music_player._pending_resume_tail = tail
+        music_player._skip_history_for = mock_song
+
+        # Parked but never queued: the state a mutation in that window leaves.
+        with _recording_tracer() as exporter:
+            await self._run_failed_iteration(music_player, queue_obj, mock_song)
+
+        assert not music_player.queue.holds(tail)
+        (iteration,) = _iterations(exporter)
+        assert iteration.attributes is not None
+        assert iteration.attributes["song.tail_stamps_lost"] is True
 
     async def test_a_resume_flag_alone_does_not_make_a_retry_inherit_the_stamp(
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
@@ -9795,17 +10560,14 @@ class TestStreamRetry:
         it: that song never started, so the disposal is still owed."""
         mock_song.is_resume = True
         mock_song.start_offset = 95
-        mock_song.np_message_id = 777777777777777777
-        mock_song.np_channel_id = 888888888888888888
-        mock_song.np_dedicated = True
+        mock_song.np_card = NpCard(
+            message_id=777777777777777777, channel_id=888888888888888888, dedicated=True
+        )
 
         await self._run_failed_iteration(music_player, queue_obj, mock_song)
 
         retry = self._front(music_player)
-        assert retry.np_message_id == 0
-        assert retry.np_channel_id == 0
-        assert retry.np_dedicated is False
-        assert retry.np_host_ref is None
+        assert retry.np_card is None
 
     async def test_a_retry_never_comes_back_paused(
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
@@ -9912,7 +10674,9 @@ class TestStreamRetry:
         """The loop neutralizes the prefetch when it decides to retry, but a -shuffle,
         -remove or -replay can refill the slot before the requeue. A bare put_front
         lands behind that claim, and the next song plays instead of the retry."""
-        behind = QueueObject("https://yt.com/v=behind", "Behind", mock_author)
+        behind = QueueObject(
+            webpage_url="https://yt.com/v=behind", title="Behind", requester=mock_author
+        )
         await music_player.queue.put([behind])
         assert music_player.queue.get_nowait() is behind  # the refilled slot's claim
         claimed = _loop_song()
@@ -9961,7 +10725,9 @@ class TestStreamRetry:
         prefetched.requester = mock_song.requester
         # The song the prefetch claimed, sitting behind the one about to die.
         next_obj = QueueObject(
-            "https://yt.com/v=next", "The Next Song", mock_song.requester
+            webpage_url="https://yt.com/v=next",
+            title="The Next Song",
+            requester=mock_song.requester,
         )
 
         await self._run_failed_iteration(
@@ -10267,7 +11033,7 @@ class TestLoopAdditional:
         song.title = title
         song.webpage_url = url
         song.duration_secs = 210
-        song.duration = "0:03:30"
+        song.duration_label = "0:03:30"
         song.uploader = "Loop Channel"
         song.thumbnail = ""
         song.views = None
@@ -10283,7 +11049,9 @@ class TestLoopAdditional:
         # MagicMock flags would trip the loop's start_paused/is_resume gates, and
         # the analytics, query_source and played_at clamps in HistoryEntry raise
         # on a MagicMock.
-        give_queue_object(song, QueueObject(url, title, stub_requester()))
+        give_queue_object(
+            song, QueueObject(webpage_url=url, title=title, requester=stub_requester())
+        )
         song.persisted = True
         song.stream_attempts = 0
         song.failed_format_ids = frozenset()
@@ -10348,7 +11116,9 @@ class TestLoopAdditional:
         music_player.bot.loop = asyncio.get_running_loop()
 
         queue_obj2 = QueueObject(
-            "https://yt.com/watch?v=2", "Song 2", queue_obj.requester
+            webpage_url="https://yt.com/watch?v=2",
+            title="Song 2",
+            requester=queue_obj.requester,
         )
         seed_queue(music_player.queue, queue_obj, queue_obj2)
 
@@ -10427,7 +11197,9 @@ class TestLoopAdditional:
         music_player.bot.loop = asyncio.get_running_loop()
 
         queue_obj2 = QueueObject(
-            "https://yt.com/watch?v=2", "Song 2", queue_obj.requester
+            webpage_url="https://yt.com/watch?v=2",
+            title="Song 2",
+            requester=queue_obj.requester,
         )
 
         vc = object.__new__(discord.VoiceClient)
@@ -10543,7 +11315,11 @@ class TestLoopAdditional:
         and leaves the list alone, so a crash replays from the stale entry rather
         than losing the song.
         """
-        second = QueueObject("https://yt.com/watch?v=second", "Second", mock_author)
+        second = QueueObject(
+            webpage_url="https://yt.com/watch?v=second",
+            title="Second",
+            requester=mock_author,
+        )
         assert music_player.store is not None
         key = music_player.store.queue_key()
 
@@ -10573,7 +11349,13 @@ class TestLoopAdditional:
         # The guild is free the moment the bound fires.
         async with asyncio.timeout(0.5):
             await music_player.queue.put_front(
-                [QueueObject("https://yt.com/watch?v=third", "Third", mock_author)]
+                [
+                    QueueObject(
+                        webpage_url="https://yt.com/watch?v=third",
+                        title="Third",
+                        requester=mock_author,
+                    )
+                ]
             )
 
     async def test_a_start_transaction_that_did_not_land_marks_the_mirror_stale(
@@ -10591,7 +11373,11 @@ class TestLoopAdditional:
         start would retire the wrong one. The queue is told, the list is left as
         it is (a crash replays the song from it), and nothing else is written
         under the mutex."""
-        second = QueueObject("https://yt.com/watch?v=second", "Second", mock_author)
+        second = QueueObject(
+            webpage_url="https://yt.com/watch?v=second",
+            title="Second",
+            requester=mock_author,
+        )
         assert music_player.store is not None
         key = music_player.store.queue_key()
 
@@ -10625,8 +11411,16 @@ class TestLoopAdditional:
         stale head and leaves the drift in place forever. It replaces the list
         from memory in the same MULTI that parks the song, under the hold, and
         the queue reads clean again."""
-        second = QueueObject("https://yt.com/watch?v=second", "Second", mock_author)
-        third = QueueObject("https://yt.com/watch?v=third", "Third", mock_author)
+        second = QueueObject(
+            webpage_url="https://yt.com/watch?v=second",
+            title="Second",
+            requester=mock_author,
+        )
+        third = QueueObject(
+            webpage_url="https://yt.com/watch?v=third",
+            title="Third",
+            requester=mock_author,
+        )
         assert music_player.store is not None
         store = music_player.store
         key = store.queue_key()
@@ -10685,7 +11479,11 @@ class TestLoopAdditional:
         """Empty means DELETE, never skip: the single-song -play is the commonest
         shape, and a stale list left standing restores and replays the song on
         the next restart."""
-        second = QueueObject("https://yt.com/watch?v=second", "Second", mock_author)
+        second = QueueObject(
+            webpage_url="https://yt.com/watch?v=second",
+            title="Second",
+            requester=mock_author,
+        )
         assert music_player.store is not None
         store = music_player.store
         outcomes = iter([False])
@@ -10722,7 +11520,11 @@ class TestLoopAdditional:
         gate and the play raises with memory already popped and the LPOP never
         dispatched — a write that did not land by another route. It must be
         recorded like one, or the next start LPOPs the wrong entry."""
-        second = QueueObject("https://yt.com/watch?v=second", "Second", mock_author)
+        second = QueueObject(
+            webpage_url="https://yt.com/watch?v=second",
+            title="Second",
+            requester=mock_author,
+        )
         assert music_player.store is not None
         key = music_player.store.queue_key()
 
@@ -10860,10 +11662,16 @@ class TestInterject:
         live_song.elapsed_secs = 83.0
         music_player.current_song = live_song
         other = QueueObject(
-            "https://yt.com/v=other", "Other", mock_author, is_replay=True
+            webpage_url="https://yt.com/v=other",
+            title="Other",
+            requester=mock_author,
+            is_replay=True,
         )
         copy = QueueObject(
-            live_song.webpage_url, live_song.title, mock_author, is_replay=True
+            webpage_url=live_song.webpage_url,
+            title=live_song.title,
+            requester=mock_author,
+            is_replay=True,
         )
 
         await music_player.queue.put([other])
@@ -10918,7 +11726,7 @@ class TestInterject:
         assert tail.user_input == "https://open.spotify.com/playlist/abc"
         assert tail.query_source == "spotify.com"
         assert tail.played_at == 1234.5
-        assert tail.analytics == song.analytics
+        assert ask_of(tail) == ask_of(song)
         assert tail.interjected is True
         assert tail.duration == song.duration_secs
         assert tail.uploader == song.uploader
@@ -10937,7 +11745,11 @@ class TestInterject:
         the head and the tracks would mean "play one track of this now"."""
         music_player.current_song = live_song
         rest = [
-            QueueObject(f"https://yt.com/v=t{i}", f"Track {i}", mock_author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v=t{i}",
+                title=f"Track {i}",
+                requester=mock_author,
+            )
             for i in (2, 3)
         ]
 
@@ -10972,7 +11784,9 @@ class TestInterject:
     ) -> None:
         live_song.elapsed_secs = 42.0
         music_player.current_song = live_song
-        queued = QueueObject("https://yt.com/v=b", "Queued B", mock_author)
+        queued = QueueObject(
+            webpage_url="https://yt.com/v=b", title="Queued B", requester=mock_author
+        )
         await music_player.queue.put([queued])
 
         outcome = await music_player.interject(interject_obj, mock_vc)
@@ -11005,19 +11819,20 @@ class TestInterject:
         # interject() no longer stamps anything: the interruption arrives already
         # carrying the depth-0 analytics the command minted at dispatch, and the tail
         # is the same play, so it keeps the interrupted song's.
-        interject_obj.analytics = Analytics(queued_at=1752530500.5, queue_position=0)
+        interject_obj = dataclasses.replace(
+            interject_obj, queued_at=1752530500.5, queue_position=0
+        )
         live_song.elapsed_secs = 42.0
-        live_song.analytics = Analytics(queued_at=1752530000.5, queue_position=5)
+        live_song.queued_at = 1752530000.5
+        live_song.queue_position = 5
         music_player.current_song = live_song
 
         await music_player.interject(interject_obj, mock_vc)
 
-        assert interject_obj.analytics == Analytics(
-            queued_at=1752530500.5, queue_position=0
-        )
+        assert ask_of(interject_obj) == {"queued_at": 1752530500.5, "queue_position": 0}
         resume = music_player.queue.display_items()[1]
         assert isinstance(resume, QueueObject)
-        assert resume.analytics is live_song.analytics
+        assert ask_of(resume) == ask_of(live_song)
 
     async def test_resume_tail_inherits_the_query_source(
         self,
@@ -11258,9 +12073,9 @@ class TestInterject:
             # over once the next song is live.
             music_player._stopped_deliberately = False
             qobj = QueueObject(
-                f"https://yt.com/v=cut{n}",
-                f"Cut {n}",
-                mock_author,
+                webpage_url=f"https://yt.com/v=cut{n}",
+                title=f"Cut {n}",
+                requester=mock_author,
                 duration=120,
                 interjected=True,
             )
@@ -11321,7 +12136,8 @@ class TestInterject:
         live_song.is_resume = True  # this fragment is itself a resumed tail
         live_song.elapsed_secs = 95.0
         live_song.played_at = 1752530000.5
-        live_song.analytics = Analytics(queued_at=1752529000.5, queue_position=4)
+        live_song.queued_at = 1752529000.5
+        live_song.queue_position = 4
         music_player.current_song = live_song
 
         await music_player.interject(interject_obj, mock_vc)
@@ -11329,7 +12145,7 @@ class TestInterject:
         tail = music_player.queue.display_items()[1]
         assert isinstance(tail, QueueObject)
         assert tail.played_at == 1752530000.5
-        assert (tail.analytics.queued_at, tail.analytics.queue_position) == (
+        assert (tail.queued_at, tail.queue_position) == (
             1752529000.5,
             4,
         )
@@ -11356,11 +12172,7 @@ class TestInterject:
         assert music_player._skip_history_for is live_song
         # Still unstamped: nothing is known about the card yet.
         assert isinstance(tail, QueueObject)
-        assert (tail.np_message_id, tail.np_channel_id, tail.np_host_ref) == (
-            0,
-            0,
-            None,
-        )
+        assert tail.np_card is None
 
     async def test_no_resume_entry_parks_no_tail(
         self,
@@ -11822,7 +12634,13 @@ class TestDirectDequeueRespectsPersistence:
         music_player.bot.loop = asyncio.get_running_loop()
         await music_player.queue.put([head])
         await music_player.queue.put(
-            [QueueObject("https://yt.com/v=behind", "Behind", head.requester)]
+            [
+                QueueObject(
+                    webpage_url="https://yt.com/v=behind",
+                    title="Behind",
+                    requester=head.requester,
+                )
+            ]
         )
         vc = object.__new__(discord.VoiceClient)
         vc.play = MagicMock()
@@ -11863,7 +12681,10 @@ class TestDirectDequeueRespectsPersistence:
         self, music_player: MusicPlayer, mock_author: MagicMock, mock_song: MagicMock
     ) -> None:
         head = QueueObject(
-            "https://yt.com/v=crashed", "Crashed", mock_author, persisted=False
+            webpage_url="https://yt.com/v=crashed",
+            title="Crashed",
+            requester=mock_author,
+            persisted=False,
         )
         mirror = await self._run(music_player, head, mock_song)
         assert len(mirror) == 1 and b"v=behind" in mirror[0]
@@ -11873,7 +12694,9 @@ class TestDirectDequeueRespectsPersistence:
     ) -> None:
         """The other half: stopping the pop outright would leave the mirror
         permanently one entry ahead of memory."""
-        head = QueueObject("https://yt.com/v=1", "Queued", mock_author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Queued", requester=mock_author
+        )
         mirror = await self._run(music_player, head, mock_song)
         assert len(mirror) == 1 and b"v=behind" in mirror[0]
 
@@ -11922,7 +12745,10 @@ class TestDirectDequeueRespectsPersistence:
         self, music_player: MusicPlayer, mock_author: MagicMock, mock_song: MagicMock
     ) -> None:
         head = QueueObject(
-            "https://yt.com/v=crashed", "Crashed", mock_author, persisted=False
+            webpage_url="https://yt.com/v=crashed",
+            title="Crashed",
+            requester=mock_author,
+            persisted=False,
         )
         lpop_spy = await self._run_until_it_breaks(music_player, head, mock_song)
         lpop_spy.assert_not_awaited()
@@ -11930,7 +12756,9 @@ class TestDirectDequeueRespectsPersistence:
     async def test_a_persisted_claim_still_retires_its_entry(
         self, music_player: MusicPlayer, mock_author: MagicMock, mock_song: MagicMock
     ) -> None:
-        head = QueueObject("https://yt.com/v=1", "Queued", mock_author)
+        head = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Queued", requester=mock_author
+        )
         lpop_spy = await self._run_until_it_breaks(music_player, head, mock_song)
         lpop_spy.assert_awaited_once()
 
@@ -11966,9 +12794,9 @@ class TestNeutralizePrefetch:
         rebuild's own spelling: `persisted` and `user_input` were each lost at a
         rebuild that named its fields by hand, and this fails if one does again."""
         queued = QueueObject(
-            "https://yt.com/v=prefetched",
-            "Prefetched",
-            mock_author,
+            webpage_url="https://yt.com/v=prefetched",
+            title="Prefetched",
+            requester=mock_author,
             ts=45,
             user_input="typed",
             query_source="search",
@@ -11978,10 +12806,9 @@ class TestNeutralizePrefetch:
             persisted=False,
             played_at=12.5,
             is_replay=True,
-            analytics=Analytics(queued_at=99.0, queue_position=3),
-            np_message_id=11,
-            np_channel_id=12,
-            np_dedicated=True,
+            queued_at=99.0,
+            queue_position=3,
+            np_card=NpCard(message_id=11, channel_id=12, dedicated=True),
         )
 
         rebuilt = music_player._requeued_form(ytdl_instance(queued=queued))
@@ -12008,7 +12835,11 @@ class TestNeutralizePrefetch:
         keyword added here naming a neighbour's flag reads back clean there and
         fails here."""
         queued = dataclasses.replace(
-            QueueObject("https://yt.com/v=prefetched", "Prefetched", mock_author),
+            QueueObject(
+                webpage_url="https://yt.com/v=prefetched",
+                title="Prefetched",
+                requester=mock_author,
+            ),
             **{flipped: not _REQUEUE_CARRIED_BOOLS[flipped]},
         )
 
@@ -12036,7 +12867,11 @@ class TestNeutralizePrefetch:
     ) -> None:
         # Simulate the prefetch's own dequeue: pending pops, display keeps the
         # entry (the prefetch commit was still pending).
-        original = QueueObject("https://yt.com/v=next", "Next Song", mock_author)
+        original = QueueObject(
+            webpage_url="https://yt.com/v=next",
+            title="Next Song",
+            requester=mock_author,
+        )
         await music_player.queue.put([original])
         assert music_player.queue.get_nowait() is original
 
@@ -12073,7 +12908,11 @@ class TestNeutralizePrefetch:
         reads must exist on YTDL; one that does not raises AttributeError here
         rather than in production, where the claim is already stranded. `persisted`
         reached main missing, and a mock invented it as a truthy Mock."""
-        original = QueueObject("https://yt.com/v=next", "Next Song", mock_author)
+        original = QueueObject(
+            webpage_url="https://yt.com/v=next",
+            title="Next Song",
+            requester=mock_author,
+        )
         await music_player.queue.put([original])
         assert music_player.queue.get_nowait() is original
 
@@ -12086,9 +12925,7 @@ class TestNeutralizePrefetch:
             start_paused=True,
             query_source="spotify.com",
             played_at=1234.5,
-            np_message_id=77,
-            np_channel_id=88,
-            np_dedicated=True,
+            np_card=NpCard(message_id=77, channel_id=88, dedicated=True),
             is_replay=True,
         )
         song.cleanup = MagicMock()
@@ -12114,9 +12951,7 @@ class TestNeutralizePrefetch:
             rebuilt.start_paused,
             rebuilt.query_source,
             rebuilt.played_at,
-            rebuilt.np_message_id,
-            rebuilt.np_channel_id,
-            rebuilt.np_dedicated,
+            rebuilt.np_card,
             rebuilt.is_replay,
         ) == (
             "https://open.spotify.com/playlist/abc",
@@ -12126,9 +12961,7 @@ class TestNeutralizePrefetch:
             True,
             "spotify.com",
             1234.5,
-            77,
-            88,
-            True,
+            NpCard(message_id=77, channel_id=88, dedicated=True),
             True,
         )
 
@@ -12140,9 +12973,9 @@ class TestNeutralizePrefetch:
         holding a flagged, offset entry. A rebuild dropping ts/is_resume/start_paused
         restarts the interrupted song from 0:00, unpaused and unannounced."""
         original = QueueObject(
-            "https://yt.com/v=orig",
-            "Interrupted Song",
-            mock_author,
+            webpage_url="https://yt.com/v=orig",
+            title="Interrupted Song",
+            requester=mock_author,
             ts=151,
             duration=210,
             is_resume=True,
@@ -12180,15 +13013,18 @@ class TestNeutralizePrefetch:
         # nothing re-mints it: the archive would read "queued at unknown,
         # played immediately".
         original = QueueObject(
-            "https://yt.com/v=orig",
-            "Interrupted Song",
-            mock_author,
-            analytics=Analytics(queued_at=1752530000.5, queue_position=6),
+            webpage_url="https://yt.com/v=orig",
+            title="Interrupted Song",
+            requester=mock_author,
+            queued_at=1752530000.5,
+            queue_position=6,
         )
         await music_player.queue.put([original])
         assert music_player.queue.get_nowait() is original
 
-        live_song.analytics = Analytics(queued_at=1752530000.5, queue_position=6)
+        live_song.queued_at = 1752530000.5
+
+        live_song.queue_position = 6
         live_song.cleanup = MagicMock()
 
         async def _done() -> MagicMock:
@@ -12202,7 +13038,7 @@ class TestNeutralizePrefetch:
 
         rebuilt = music_player.queue.get_nowait()
         assert isinstance(rebuilt, QueueObject)
-        assert (rebuilt.analytics.queued_at, rebuilt.analytics.queue_position) == (
+        assert (rebuilt.queued_at, rebuilt.queue_position) == (
             1752530000.5,
             6,
         )
@@ -12214,27 +13050,31 @@ class TestNeutralizePrefetch:
         # strands the previous fragment's frozen card with nothing left that knows
         # to delete it. The runtime ref rides along too — it is what allows a
         # strip-edit, which the ids alone cannot do.
-        ref = NpHostRef(AsyncMock(spec=discord.Message), [], True)
+        ref = NpHostRef(message=AsyncMock(spec=discord.Message), own_embeds=[])
         original = QueueObject(
-            "https://yt.com/v=orig",
-            "Interrupted Song",
-            mock_author,
+            webpage_url="https://yt.com/v=orig",
+            title="Interrupted Song",
+            requester=mock_author,
             ts=151,
             is_resume=True,
-            np_message_id=777777777777777777,
-            np_channel_id=888888888888888888,
-            np_dedicated=True,
-            np_host_ref=ref,
+            np_card=NpCard(
+                message_id=777777777777777777,
+                channel_id=888888888888888888,
+                dedicated=True,
+                host_ref=ref,
+            ),
         )
         await music_player.queue.put([original])
         assert music_player.queue.get_nowait() is original
 
         live_song.start_offset = 151
         live_song.is_resume = True
-        live_song.np_message_id = 777777777777777777
-        live_song.np_channel_id = 888888888888888888
-        live_song.np_dedicated = True
-        live_song.np_host_ref = ref
+        live_song.np_card = NpCard(
+            message_id=777777777777777777,
+            channel_id=888888888888888888,
+            dedicated=True,
+            host_ref=ref,
+        )
         live_song.cleanup = MagicMock()
 
         async def _done() -> MagicMock:
@@ -12248,12 +13088,13 @@ class TestNeutralizePrefetch:
 
         rebuilt = music_player.queue.get_nowait()
         assert isinstance(rebuilt, QueueObject)
-        assert (rebuilt.np_message_id, rebuilt.np_channel_id, rebuilt.np_dedicated) == (
-            777777777777777777,
-            888888888888888888,
-            True,
-        )
-        assert rebuilt.np_host_ref is ref
+        assert rebuilt.np_card is not None
+        assert (
+            rebuilt.np_card.message_id,
+            rebuilt.np_card.channel_id,
+            rebuilt.np_card.dedicated,
+        ) == (777777777777777777, 888888888888888888, True)
+        assert rebuilt.np_card.host_ref is ref
 
     async def test_completed_task_rebuild_keeps_played_at(
         self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
@@ -12262,9 +13103,9 @@ class TestNeutralizePrefetch:
         # An interjection neutralizing it is exactly when that happens. Dropped here,
         # loop's or-stamp refiles the tail under whenever it eventually resumes.
         original = QueueObject(
-            "https://yt.com/v=orig",
-            "Interrupted Song",
-            mock_author,
+            webpage_url="https://yt.com/v=orig",
+            title="Interrupted Song",
+            requester=mock_author,
             ts=151,
             is_resume=True,
             played_at=1752530000.5,
@@ -12300,9 +13141,9 @@ class TestNeutralizePrefetch:
         past the cap. This is the inherit half of the asymmetry with interject()'s
         resume tail, which resets both (see its construction)."""
         original = QueueObject(
-            "https://yt.com/v=orig",
-            "Retrying Song",
-            mock_author,
+            webpage_url="https://yt.com/v=orig",
+            title="Retrying Song",
+            requester=mock_author,
             stream_attempts=2,
             failed_format_ids=frozenset({"251", "140"}),
         )
@@ -12333,9 +13174,9 @@ class TestNeutralizePrefetch:
         # Nothing downstream of the rebuild can recover the classification, so
         # dropping it here would archive an interjected-over song as unknown.
         original = QueueObject(
-            "https://yt.com/v=orig",
-            "Interrupted Song",
-            mock_author,
+            webpage_url="https://yt.com/v=orig",
+            title="Interrupted Song",
+            requester=mock_author,
             query_source="spotify.com",
         )
         await music_player.queue.put([original])
@@ -12371,7 +13212,11 @@ class TestNeutralizePrefetch:
         and returns without touching the deque. Pinned because the guard is what makes
         it safe — remove it and this is data loss again, not a no-op.
         """
-        original = QueueObject("https://yt.com/v=n", "Prefetched Song", mock_author)
+        original = QueueObject(
+            webpage_url="https://yt.com/v=n",
+            title="Prefetched Song",
+            requester=mock_author,
+        )
         await music_player.queue.put([original])
         assert music_player.queue.get_nowait() is original
         live_song.cleanup = MagicMock()
@@ -12387,7 +13232,11 @@ class TestNeutralizePrefetch:
 
         # A song queued AFTER the clear keeps its slot, and the stale prefetch is
         # discarded rather than resurrected — its FFmpeg subprocess killed with it.
-        later = QueueObject("https://yt.com/v=b", "Queued After Clear", mock_author)
+        later = QueueObject(
+            webpage_url="https://yt.com/v=b",
+            title="Queued After Clear",
+            requester=mock_author,
+        )
         await music_player.queue.put([later])
         await music_player._neutralize_prefetch()
         # cleanup() is handed to a thread, off the caller's place lock.
@@ -12410,9 +13259,9 @@ class TestNeutralizePrefetch:
         an unrelated song's entry.
         """
         original = QueueObject(
-            "https://yt.com/v=orig",
-            "Recovered Song",
-            mock_author,
+            webpage_url="https://yt.com/v=orig",
+            title="Recovered Song",
+            requester=mock_author,
             user_input="https://open.spotify.com/album/abc123",
             persisted=False,
         )
@@ -12444,7 +13293,10 @@ class TestNeutralizePrefetch:
         losing it would make a later interjection stack a resume entry for it
         instead of applying replace semantics."""
         original = QueueObject(
-            "https://yt.com/v=pn", "Interjected Song", mock_author, interjected=True
+            webpage_url="https://yt.com/v=pn",
+            title="Interjected Song",
+            requester=mock_author,
+            interjected=True,
         )
         await music_player.queue.put([original])
         assert music_player.queue.get_nowait() is original
@@ -12673,9 +13525,9 @@ class TestResumeEntryDisplay:
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         item = QueueObject(
-            "https://yt.com/v=1",
-            "Interrupted Song",
-            mock_author,
+            webpage_url="https://yt.com/v=1",
+            title="Interrupted Song",
+            requester=mock_author,
             ts=150,
             duration=210,
             is_resume=True,
@@ -12689,7 +13541,13 @@ class TestResumeEntryDisplay:
     ) -> None:
         """The same format as its is_resume twin two lines up, and as the bar,
         the presence and every other duration."""
-        item = QueueObject("https://yt.com/v=1", "T", mock_author, ts=90, duration=210)
+        item = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="T",
+            requester=mock_author,
+            ts=90,
+            duration=210,
+        )
         await music_player.queue.put([item])
         embed = music_player.queue_embed()
         assert "starts at `1:30`" in described(embed)
@@ -12724,14 +13582,19 @@ class TestHistorySkipMarker:
     """The _skip_history_for identity marker consumed by loop()'s history step."""
 
     async def _run_one_song(
-        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+        self,
+        music_player: MusicPlayer,
+        queue_obj: QueueObject,
+        mock_song: MagicMock,
+        *,
+        behind: Optional[QueueObject] = None,
     ) -> None:
         music_player._restore_complete.set()
         music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
-        seed_queue(music_player.queue, queue_obj)
+        seed_queue(music_player.queue, queue_obj, *([behind] if behind else []))
 
         vc = object.__new__(discord.VoiceClient)
         vc.play = MagicMock()
@@ -12775,31 +13638,52 @@ class TestHistorySkipMarker:
         assert music_player.history[0].title == mock_song.title
         assert music_player._skip_history_for is None
 
+    @pytest.mark.parametrize("dedicated", [True, False])
     async def test_matching_marker_stamps_the_tail_with_the_finished_host(
-        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+        self,
+        music_player: MusicPlayer,
+        queue_obj: QueueObject,
+        mock_song: MagicMock,
+        dedicated: bool,
     ) -> None:
         """The late-bound half of the NP-card cleanup: the tail learns which
-        message froze this fragment's bar, at the one moment that is settled."""
+        message froze this fragment's bar, at the one moment that is settled.
+        Both flags run each way because a `dedicated` that does not track the
+        host sends _dispose_previous_np_card down the wrong branch — a strip
+        edit where the card should be deleted, or the reverse."""
+        own = discord.Embed(title="reply")
         host = AsyncMock(spec=discord.Message)
         host.id = 777777777777777777
         host.channel.id = 888888888888888888
         music_player._np_host_message = host
-        music_player._np_host_own_embeds = []
-        music_player._np_host_dedicated = True
+        music_player._np_host_own_embeds = [own]
+        music_player._np_host_dedicated = dedicated
 
-        tail = QueueObject("https://yt.com/v=t", "Tail", MagicMock(), is_resume=True)
+        tail = QueueObject(
+            webpage_url="https://yt.com/v=t",
+            title="Tail",
+            requester=MagicMock(),
+            is_resume=True,
+        )
         music_player._skip_history_for = mock_song
         music_player._pending_resume_tail = tail
 
         with patch.object(MusicPlayer, "_fire_finalize_now_playing", new=MagicMock()):
-            await self._run_one_song(music_player, queue_obj, mock_song)
+            await self._run_one_song(music_player, queue_obj, mock_song, behind=tail)
 
-        assert (tail.np_message_id, tail.np_channel_id) == (
+        # The stamped tail is what the queue now holds in the tail's slot.
+        (stamped,) = music_player.queue.display_items()
+        assert stamped.webpage_url == tail.webpage_url
+        assert stamped.np_card is not None
+        assert (stamped.np_card.message_id, stamped.np_card.channel_id) == (
             777777777777777777,
             888888888888888888,
         )
-        assert tail.np_dedicated is True
-        assert tail.np_host_ref is not None and tail.np_host_ref.message is host
+        assert stamped.np_card.dedicated is dedicated
+        assert (
+            stamped.np_card.host_ref is not None
+            and stamped.np_card.host_ref.message is host
+        )
         assert music_player._pending_resume_tail is None
 
     async def test_a_stale_tail_is_not_stamped_by_a_later_fragment(
@@ -12814,15 +13698,21 @@ class TestHistorySkipMarker:
         music_player._np_host_message = host
         music_player._np_host_dedicated = True
 
-        tail = QueueObject("https://yt.com/v=t", "Tail", MagicMock(), is_resume=True)
+        tail = QueueObject(
+            webpage_url="https://yt.com/v=t",
+            title="Tail",
+            requester=MagicMock(),
+            is_resume=True,
+        )
         music_player._skip_history_for = MagicMock()  # some other, ended song
         music_player._pending_resume_tail = tail
 
         with patch.object(MusicPlayer, "_fire_finalize_now_playing", new=MagicMock()):
-            await self._run_one_song(music_player, queue_obj, mock_song)
+            await self._run_one_song(music_player, queue_obj, mock_song, behind=tail)
 
-        assert (tail.np_message_id, tail.np_channel_id) == (0, 0)
-        assert tail.np_host_ref is None
+        # Untouched: the queue still holds the very object, with no ids on it.
+        assert music_player.queue.display_items()[-1] is tail
+        assert tail.np_card is None
         assert music_player._pending_resume_tail is None  # cleared either way
 
     async def test_a_song_is_claimable_across_the_post_song_prefetch_await(
@@ -12879,7 +13769,12 @@ class TestHistorySkipMarker:
         slot receives a LATER fragment's card ids and deletes the wrong message —
         so the exception handler has to release it, and until now nothing asserted
         that it did."""
-        tail = QueueObject("https://yt.com/v=t", "Tail", MagicMock(), is_resume=True)
+        tail = QueueObject(
+            webpage_url="https://yt.com/v=t",
+            title="Tail",
+            requester=MagicMock(),
+            is_resume=True,
+        )
         music_player._pending_resume_tail = tail
         music_player._skip_history_for = mock_song
 
@@ -12888,7 +13783,7 @@ class TestHistorySkipMarker:
         music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
-        seed_queue(music_player.queue, queue_obj)
+        seed_queue(music_player.queue, queue_obj, tail)
         vc = object.__new__(discord.VoiceClient)
         vc.play = MagicMock()
         mocked(music_player._guild).voice_client = vc
@@ -12914,7 +13809,9 @@ class TestHistorySkipMarker:
             await music_player.loop()
 
         assert music_player._pending_resume_tail is None
-        assert (tail.np_message_id, tail.np_channel_id) == (0, 0)
+        # Untouched: the tail's slot still holds the very object, with no ids.
+        assert music_player.queue.display_items()[-1] is tail
+        assert tail.np_card is None
 
     async def test_one_marker_suffices_at_depth(
         self,
@@ -12940,7 +13837,11 @@ class TestHistorySkipMarker:
             # The loop's vc.play() between rounds: the previous stop is over.
             music_player._stopped_deliberately = False
             await music_player.interject(
-                QueueObject(f"https://yt.com/v=cut{n}", f"Cut {n}", mock_author),
+                QueueObject(
+                    webpage_url=f"https://yt.com/v=cut{n}",
+                    title=f"Cut {n}",
+                    requester=mock_author,
+                ),
                 mock_vc,
             )
             await record_marker()
@@ -12965,19 +13866,28 @@ class TestDisposePreviousNpCard:
     An interjection stack accumulates one dead partial bar each: song end
     RELEASES the host rather than retiring it, by design."""
 
-    def _song(self, **attrs: Any) -> MagicMock:
+    def _song(self, **card: Any) -> MagicMock:
+        """A song double carrying a card built from whatever the test names — the
+        wire values untyped, since the guard under test treats them as hostile —
+        or no card at all when nothing is named."""
         song = MagicMock()
-        song.np_message_id = 0
-        song.np_channel_id = 0
-        song.np_dedicated = False
-        song.np_host_ref = None
-        for name, value in attrs.items():
-            setattr(song, name, value)
+        song.np_card = (
+            NpCard(
+                message_id=card.get("np_message_id", 0),
+                channel_id=card.get("np_channel_id", 0),
+                dedicated=card.get("np_dedicated", False),
+                host_ref=card.get("np_host_ref"),
+            )
+            if card
+            else None
+        )
         return song
 
     async def test_dedicated_ref_is_deleted(self, music_player: MusicPlayer) -> None:
         message = AsyncMock(spec=discord.Message)
-        song = self._song(np_host_ref=NpHostRef(message, [], True))
+        song = self._song(
+            np_host_ref=NpHostRef(message=message, own_embeds=[]), np_dedicated=True
+        )
 
         await music_player._dispose_previous_np_card(song)
 
@@ -13043,9 +13953,11 @@ class TestDisposePreviousNpCard:
         ):
             message = AsyncMock(spec=discord.Message)
             message.delete = AsyncMock(side_effect=exc)
-            song = self._song(np_host_ref=None, np_dedicated=True)
-            song.np_message_id = 777777777777777777
-            song.np_channel_id = 888888888888888888
+            song = self._song(
+                np_dedicated=True,
+                np_message_id=777777777777777777,
+                np_channel_id=888888888888888888,
+            )
             music_player.bot.get_partial_messageable = MagicMock(
                 return_value=MagicMock(
                     get_partial_message=MagicMock(return_value=message)
@@ -13057,7 +13969,7 @@ class TestDisposePreviousNpCard:
     async def test_a_truthy_non_bool_dedicated_flag_never_authorizes_a_delete(
         self, music_player: MusicPlayer
     ) -> None:
-        """np_dedicated is the AUTHORIZATION, not a target — the only thing
+        """The card's `dedicated` is the AUTHORIZATION, not a target — the only thing
         between deleting the bot's own card and deleting a user's command reply.
         parse_queue_entry coerces nothing, so a wire "false" arrives as a truthy
         string; truthiness would read that as permission to delete."""
@@ -13080,7 +13992,9 @@ class TestDisposePreviousNpCard:
         reconstructed from ids, which is why the by-id path skips non-dedicated."""
         message = AsyncMock(spec=discord.Message)
         own = [discord.Embed(title="the reply's own embed")]
-        song = self._song(np_host_ref=NpHostRef(message, own, False))
+        song = self._song(
+            np_host_ref=NpHostRef(message=message, own_embeds=own), np_dedicated=False
+        )
 
         await music_player._dispose_previous_np_card(song)
 
@@ -13168,7 +14082,7 @@ class TestDisposePreviousNpCard:
         message = AsyncMock(spec=discord.Message)
         music_player.bot.get_partial_messageable = MagicMock()
         song = self._song(
-            np_host_ref=NpHostRef(message, [], True),
+            np_host_ref=NpHostRef(message=message, own_embeds=[]),
             np_message_id=7,
             np_channel_id=8,
             np_dedicated=True,
@@ -13264,9 +14178,9 @@ class TestInterjectPostNeutralizeRecheck:
         completed, and dropping one loses a song a listener was promised back."""
         parked = [
             QueueObject(
-                f"https://yt.com/v={n}",
-                f"Parked {n}",
-                mock_author,
+                webpage_url=f"https://yt.com/v={n}",
+                title=f"Parked {n}",
+                requester=mock_author,
                 ts=30 * n,
                 is_resume=True,
                 played_at=1752530000.0 + n,
@@ -13373,7 +14287,9 @@ class TestInterjectStoppedSong:
         assert music_player._stopped_deliberately  # current is stopped, not replaced
         parked = music_player.queue.display_items()
 
-        second = QueueObject("https://yt.com/v=2", "Second", mock_author)
+        second = QueueObject(
+            webpage_url="https://yt.com/v=2", title="Second", requester=mock_author
+        )
         outcome = await music_player.interject(second, mock_vc)
 
         assert outcome is None
@@ -13477,9 +14393,9 @@ class TestReplayQueueCard:
         cards, one above the other. Unmarked it reads as a duplicate queue entry
         rather than as the replay the user just asked for."""
         replay = QueueObject(
-            live_song.webpage_url,
-            live_song.title,
-            mock_author,
+            webpage_url=live_song.webpage_url,
+            title=live_song.title,
+            requester=mock_author,
             duration=210,
             is_replay=True,
         )
@@ -13497,7 +14413,10 @@ class TestReplayQueueCard:
         self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
     ) -> None:
         queued = QueueObject(
-            "https://yt.com/v=b", "Queued B", mock_author, duration=210
+            webpage_url="https://yt.com/v=b",
+            title="Queued B",
+            requester=mock_author,
+            duration=210,
         )
         await music_player.queue.put([queued])
         music_player.current_song = live_song
@@ -13547,7 +14466,7 @@ class TestReplayLoopStart:
                     music_player,
                     vc,
                     requester=mocked(queue_obj.requester),
-                    analytics=REPLAY_ASK,
+                    **REPLAY_ASK,
                 )
 
         music_player.play_next.wait = AsyncMock(side_effect=wait_then_replay)
@@ -13680,7 +14599,11 @@ class TestReplayAgainstTheRealLoop:
         self, music_player: MusicPlayer, mock_author: MagicMock, latency: str
     ) -> None:
         a, b, c = (
-            QueueObject(f"https://yt.com/v={v}", f"Song {v}", mock_author)
+            QueueObject(
+                webpage_url=f"https://yt.com/v={v}",
+                title=f"Song {v}",
+                requester=mock_author,
+            )
             for v in "abc"
         )
         await music_player.queue.put([a, b, c])
@@ -13748,7 +14671,7 @@ class TestReplayAgainstTheRealLoop:
                 GuildRedisStore, "push_queue_front", new=_push_while_the_song_ends
             ):
                 outcome = await replay_cmd.replay_current(
-                    music_player, vc, requester=mock_author, analytics=REPLAY_ASK
+                    music_player, vc, requester=mock_author, **REPLAY_ASK
                 )
             async with asyncio.timeout(5):
                 await loop
@@ -13785,7 +14708,7 @@ class TestReplayAgainstTheRealLoop:
                 patch("src.commands.replay._REPLAY_RESOLVE_TIMEOUT", 0.01),
             ):
                 await replay_cmd.replay_current(
-                    music_player, mock_vc, requester=replayer, analytics=REPLAY_ASK
+                    music_player, mock_vc, requester=replayer, **REPLAY_ASK
                 )
             assert music_player._prefetch_task is other
         finally:
@@ -13886,7 +14809,12 @@ class TestInterjectLoopStart:
         order: list[str] = []
         mock_song.is_resume = True
         mock_song.start_offset = 42
-        mock_song.np_host_ref = NpHostRef(AsyncMock(spec=discord.Message), [], True)
+        mock_song.np_card = NpCard(
+            message_id=7,
+            channel_id=8,
+            dedicated=True,
+            host_ref=NpHostRef(message=AsyncMock(spec=discord.Message), own_embeds=[]),
+        )
 
         async def track_send(self_inner: Any, _song: object) -> None:
             # The sleep is what makes the ordering OBSERVABLE. _spawn_background
@@ -14608,7 +15536,9 @@ class TestEnqueueWarmBound:
         async def _prefetch(_item: Any, *, redis: Any) -> None:
             held.append(sem.locked())
 
-        qobj = QueueObject("https://yt.com/v=1", "One", mock_author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_author
+        )
         with (
             patch("src.musicplayer.prefetch_warm_slot", return_value=sem),
             patch.object(YTDL, "prefetch_stream", new=_prefetch),
@@ -14618,12 +15548,30 @@ class TestEnqueueWarmBound:
         assert held == [True], "the extraction ran outside the bound"
         assert not sem.locked(), "the slot outlived the warm"
 
+    async def test_a_warm_puts_its_back_fill_into_the_queue(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        """What prefetch_stream learned reaches the queue's slot for the item, not
+        the object the caller kept: the copy is what the cards read from here on."""
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_author
+        )
+        seed_queue(music_player.queue, qobj)
+        filled = dataclasses.replace(qobj, duration=180, uploader="Channel")
+        with patch.object(YTDL, "prefetch_stream", new=AsyncMock(return_value=filled)):
+            await music_player._warm_stream(qobj)
+
+        assert music_player.queue.display_items()[0] is filled
+        assert qobj.duration is None
+
     async def test_an_enqueue_warms_through_the_bound(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
         """The wiring, not the bound: queue_put spawning YTDL.prefetch_stream
         directly would leave the semaphore in place and bypassed."""
-        qobj = QueueObject("https://yt.com/v=1", "One", mock_author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_author
+        )
         warmed: list[Any] = []
         warm = AsyncMock(side_effect=lambda item: warmed.append(item))
 
@@ -14682,7 +15630,9 @@ class TestTheSkipNoticeShowsSafeText:
             "ERROR: [youtube] abc: Sign in to confirm your age; please report this "
             "issue on https://github.com/yt-dlp/yt-dlp/issues"
         )
-        qobj = QueueObject("https://yt.com/v=1", "One", mock_author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="One", requester=mock_author
+        )
 
         with patch.object(YTDL, "yt_stream", new=AsyncMock(side_effect=boom)):
             assert await music_player._stream_source(qobj) is None
@@ -14716,7 +15666,11 @@ class TestQueuePutNextClearsAClaimThatArrivedLate:
             patch.object(MusicPlayer, "queue_put_front", new=AsyncMock()),
         ):
             await music_player.queue_put_next(
-                QueueObject("https://yt.com/v=1", "Next", mock_author)
+                QueueObject(
+                    webpage_url="https://yt.com/v=1",
+                    title="Next",
+                    requester=mock_author,
+                )
             )
 
         assert len(calls) == 2
@@ -14738,7 +15692,11 @@ class TestQueuePutNextClearsAClaimThatArrivedLate:
             patch.object(MusicPlayer, "queue_put_front", new=AsyncMock()),
         ):
             await music_player.queue_put_next(
-                QueueObject("https://yt.com/v=1", "Next", mock_author)
+                QueueObject(
+                    webpage_url="https://yt.com/v=1",
+                    title="Next",
+                    requester=mock_author,
+                )
             )
 
         assert len(calls) == 1

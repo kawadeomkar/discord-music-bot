@@ -37,11 +37,11 @@ from typing import Optional, Union
 
 import discord
 
-from src.guild_state import Analytics, QueueEntry, SearchQueueEntry, SongQueueEntry
+from src.guild_state import SongQueueEntry
 from src.redis_client import GuildRedisStore
 from src.sources import is_link, unwrap
 from src.util import get_logger
-from src.youtube import QueueObject
+from src.queue_item import NpCard, QueueObject
 
 log = get_logger(__name__)
 
@@ -53,7 +53,7 @@ log = get_logger(__name__)
 _LREM_MAX_ENTRIES = 16
 
 # Entries serialized and RPUSHed per round trip by a bulk put. Serialization measured
-# ~1.5ms per thousand at ~400 bytes an entry, which is how long each chunk holds the
+# ~2.1ms per thousand at ~540 bytes an entry, which is how long each chunk holds the
 # event loop; the RPUSH between chunks is what yields it.
 _PUT_CHUNK = 1000
 
@@ -137,12 +137,10 @@ class RemoveOutcome:
     mode: Optional[RemoveMode] = None
 
 
-def _to_entry(item: QueueObject) -> QueueEntry:
-    """Live queue item → at-rest entry for the Redis mirror. An item still
-    waiting to resolve keeps the `"ytsource"` shape it has always had on the
-    wire, so a rollback can still read the list."""
-    if item.unresolved:
-        return SearchQueueEntry.from_queue_object(item)
+def _to_entry(item: QueueObject) -> SongQueueEntry:
+    """Live queue item → at-rest entry for the Redis mirror. One shape for every
+    item: one still waiting to resolve writes its term under `ytsearch` and is
+    restored unresolved. See docs/ARCHITECTURE.md#one-queue-item."""
     return SongQueueEntry.from_queue_object(item)
 
 
@@ -185,6 +183,7 @@ class GuildQueue:
         "_generation",
         "_mirror_dirty",
         "_listed",
+        "_mirror_written",
         "_user_lookup",
     )
 
@@ -211,10 +210,14 @@ class GuildQueue:
         # did not land, or a mirror write cut short. Cleared by the next write that
         # replaces the list: a rebuild, a DELETE, or the next song start.
         self._mirror_dirty = False
-        # The entry the list holds for an item requeue_front() swapped in, which
-        # serializes as its resolved or rebuilt form. Keyed by id() and holding the
-        # item, so the id cannot be reused while the record lives.
-        self._listed: dict[int, tuple[QueueObject, QueueEntry]] = {}
+        # The entry the list holds for an item requeue_front() or replace_item()
+        # swapped in, which serializes differently from it. Keyed on the item,
+        # which hashes by identity.
+        self._listed: dict[QueueObject, SongQueueEntry] = {}
+        # The objects mirror_entries() serialized for the song start's rebuild,
+        # so note_mirror_write drops the records of exactly those once that write
+        # lands. Replaced by the next mirror_entries().
+        self._mirror_written: list[QueueObject] = []
 
     @contextlib.contextmanager
     def _mirror_write(self) -> Iterator[None]:
@@ -274,10 +277,26 @@ class GuildQueue:
             self._cursor -= 1
             claimed = self._items[0]
             if item is not claimed:
-                self._listed[id(item)] = (item, self._mirror_entry(claimed))
-                self._listed.pop(id(claimed), None)
+                self._listed[item] = self._mirror_entry(claimed)
+                self._listed.pop(claimed, None)
             self._items[0] = item
         self._sync_wake()
+
+    def replace_item(self, item: QueueObject, new: QueueObject) -> bool:
+        """Swap `new` into the slot `item` holds, pending or claimed, and carry the
+        slot's mirror record with it: the list keeps the bytes it holds for `item`
+        until the next rebuild, so an LREM and the claimed-entry guard keep
+        matching through the record while the live object differs. False when
+        `item` is no longer held, and nothing moves."""
+        for index, held in enumerate(self._items):
+            if held is item:
+                if new is not item:
+                    entry = self._mirror_entry(item)
+                    self._listed.pop(item, None)
+                    self._listed[new] = entry
+                    self._items[index] = new
+                return True
+        return False
 
     def empty(self) -> bool:
         return self._cursor >= len(self._items)
@@ -469,7 +488,7 @@ class GuildQueue:
             finally:
                 # After the write, which LREMs by these records.
                 for item in removed_items:
-                    self._listed.pop(id(item), None)
+                    self._listed.pop(item, None)
 
         return RemoveOutcome(
             removed=removed_items,
@@ -502,17 +521,23 @@ class GuildQueue:
 
     async def restore_entries(
         self,
-        entries: Sequence[QueueEntry],
+        entries: Sequence[SongQueueEntry],
         *,
         requester_fallback: Union[discord.Member, discord.User, None] = None,
+        unreadable: int = 0,
     ) -> int:
         """Re-queue persisted entries after a restart, in order, in memory only
-        (they are already on the Redis list). Returns the number restored.
+        (they are already on the Redis list). Returns the number restored and
+        reports it on one unconditional INFO line, which names `unreadable`
+        beside the count so the restore is read against the list it came off.
 
-        An entry nobody can be found for is dropped and counted in a warning, and
-        the mirror is marked stale so the shorter queue is written back for good.
+        An entry nobody can be found for is dropped and counted in a warning.
+        `unreadable` is how many list entries the snapshot could not parse; they
+        were dropped before reaching here. Either kind of drop marks the mirror
+        stale so the shorter queue is written back for good.
         `requester_fallback` is the caller's last resort, ahead of the guild
-        owner, for entries persisted before searches carried a requester id."""
+        owner, for an entry whose requester id no longer resolves to a member
+        or to a cached user."""
         count = 0
         dropped = 0
         for entry in entries:
@@ -522,17 +547,25 @@ class GuildQueue:
                 continue
             self._items.append(item)
             count += 1
-        if dropped:
+        if dropped or unreadable:
             # The list keeps a dropped entry at its position and memory does not,
             # so a commit-time LPOP would retire its neighbour. The flag routes
             # the next enqueue and the next song start through a rebuild instead.
             self._mirror_dirty = True
+        if dropped:
             log.warning(
                 f"dropped {dropped} restored queue "
                 f"{'entry' if dropped == 1 else 'entries'} with no resolvable "
                 f"requester in guild {self._guild.id}; the Redis list still holds "
                 "them until the next mirror rebuild"
             )
+        # Unconditional, an empty restore included: a restart that restored
+        # nothing is a fact, not an absence of one. The unreadable count rides
+        # along so the number is read against the list it came off.
+        summary = f"Restored {count} queued songs for guild {self._guild.id}"
+        if unreadable:
+            summary += f", past {unreadable} the snapshot could not read"
+        log.info(summary)
         self._sync_wake()
         return count
 
@@ -591,7 +624,7 @@ class GuildQueue:
         (I1)."""
         if self._cursor == 0:
             return False
-        self._listed.pop(id(self._items.popleft()), None)
+        self._listed.pop(self._items.popleft(), None)
         self._cursor -= 1
         self._sync_wake()
         return True
@@ -645,16 +678,24 @@ class GuildQueue:
     def note_mirror_write(self, *, landed: bool, retired: bool) -> None:
         """Record the start transaction's outcome, from inside commit_dequeue's
         hold. A write that landed leaves the list correct; one that did not,
-        while memory dropped an entry, leaves the list one ahead."""
+        while memory dropped an entry, leaves the list one ahead. The start
+        rebuilds exactly when the mirror is stale, so a landed write over a stale
+        mirror is a rebuild of what mirror_entries() serialized, and the records
+        for those objects go with it (_drop_listed)."""
         if landed:
+            if self._mirror_dirty:
+                self._drop_listed(self._mirror_written)
+            self._mirror_written = []
             self._mirror_dirty = False
         elif retired:
             self._mirror_dirty = True
 
-    def mirror_entries(self) -> list[QueueEntry]:
+    def mirror_entries(self) -> list[SongQueueEntry]:
         """The persisted subset of the deque, claimed prefix included, in order —
-        what a rebuild writes."""
-        return [self._mirror_entry(s) for s in self._items if is_persisted(s)]
+        what a rebuild writes: each live object's own serialization. The objects
+        are held for note_mirror_write, which answers for exactly these."""
+        self._mirror_written = [s for s in self._items if is_persisted(s)]
+        return [_to_entry(s) for s in self._mirror_written]
 
     async def redis_pop_for(
         self, item: Optional[QueueObject], *, persisted: Optional[bool] = None
@@ -686,8 +727,10 @@ class GuildQueue:
         (_LREM_MAX_ENTRIES) and guarded twice more because LREM matches exact
         bytes: skipped when a removed blob equals a claimed item's (LREM takes the
         head-most copy — the entry awaiting its commit-time LPOP), and falling
-        through to the rebuild on a short count. Every item is serialized as the
-        list holds it (_mirror_entry)."""
+        through to the rebuild on a short count. An LREM names each entry as the
+        list holds it (_mirror_entry); a rebuild writes every live object's own
+        serialization and, once it lands, drops the records of the objects it
+        serialized (_drop_listed)."""
         if self._store is None:
             return
         survivors = sum(1 for s in items if is_persisted(s))
@@ -716,29 +759,36 @@ class GuildQueue:
                     f"queue mirror diverged from memory in guild {self._guild.id}; "
                     "rebuilding instead of removing"
                 )
+        written = [s for s in items if is_persisted(s)]
         with self._mirror_write():
-            landed = await self._store.rebuild_queue(
-                [self._mirror_entry(s) for s in items if is_persisted(s)]
-            )
+            landed = await self._store.rebuild_queue([_to_entry(s) for s in written])
         # Only a rebuild that landed answers for the whole list; one that did not
         # leaves it as unknown as before, and the next enqueue tries again.
         self._mirror_dirty = not landed
+        if landed:
+            self._drop_listed(written)
 
     def holds(self, item: QueueObject) -> bool:
-        """Whether this exact object is on the deque, claimed prefix included.
-        Identity, not equality: the caller is asking about the object it just
-        inserted, and two entries for one song compare equal."""
+        """Whether this exact object is on the deque, claimed prefix included: the
+        caller is asking about the object it just inserted."""
         return any(held is item for held in self._items)
 
-    def _mirror_entry(self, item: QueueObject) -> QueueEntry:
+    def _mirror_entry(self, item: QueueObject) -> SongQueueEntry:
         """The entry the list holds for `item`: its own serialization, or, for an
-        item requeue_front() swapped in, the entry of what it replaced. Every
-        write that must match the list byte for byte (a rebuild, an LREM, the
-        claimed-entry guard) serializes through here."""
-        listed = self._listed.get(id(item))
-        if listed is not None and listed[0] is item:
-            return listed[1]
-        return _to_entry(item)
+        item requeue_front() or replace_item() swapped in, the entry of what it
+        replaced. Every write that must match the list byte for byte (an LREM, the
+        claimed-entry guard) serializes through here; a rebuild writes the live
+        objects instead and drops the records it answered for (_drop_listed)."""
+        listed = self._listed.get(item)
+        return listed if listed is not None else _to_entry(item)
+
+    def _drop_listed(self, written: Sequence[QueueObject]) -> None:
+        """Drop the swap records of the objects a landed rebuild serialized: the
+        list holds their own bytes now. Both rebuild legs serialize before their
+        await and land after it, so a swap in that window keeps its record — the
+        bytes on the list are still the ones it replaced."""
+        for item in written:
+            self._listed.pop(item, None)
 
     def _claimed_blobs(self, dropped_blobs: Sequence[bytes]) -> bool:
         """True when any entry about to be LREMed serializes exactly like a
@@ -754,7 +804,7 @@ class GuildQueue:
 
     def _rehydrate(
         self,
-        entry: QueueEntry,
+        entry: SongQueueEntry,
         *,
         requester_fallback: Union[discord.Member, discord.User, None] = None,
     ) -> Optional[QueueObject]:
@@ -763,7 +813,9 @@ class GuildQueue:
         persisted ID as a member of this guild, else that ID's cached user (a
         member who left keeps their plays and their searches under one
         requester), else requester_fallback, else guild.owner, else the entry is
-        dropped."""
+        dropped. The player passes `_last_author` there, which is the bot member
+        on a cold start and the author of whichever command ran most recently
+        once one has — an attribution, not a claim about who queued the song."""
         requester: Union[discord.Member, discord.User, None] = None
         if entry.requester_id is not None:
             requester = self._guild.get_member(entry.requester_id)
@@ -777,9 +829,6 @@ class GuildQueue:
             )
         if requester is None:
             return None
-        analytics = Analytics(
-            queued_at=entry.queued_at, queue_position=entry.queue_position
-        )
         # Interned: a restored 10,000-track playlist repeats one collection id, one
         # pasted link and one query source, and orjson hands each row its own copy.
         collection_id = sys.intern(entry.collection_id)
@@ -787,28 +836,10 @@ class GuildQueue:
             sys.intern(entry.user_input) if entry.user_input is not None else None
         )
         query_source = sys.intern(entry.query_source)
-        if isinstance(entry, SearchQueueEntry):
-            return QueueObject(
-                # What a listing shows for it until the resolve lands, as the walk
-                # named them: dropping these reads "resolving..." again after a
-                # restart, for a track the queue could already describe.
-                entry.webpage_url or "",
-                entry.title or "",
-                requester,
-                ts=entry.ts,
-                user_input=user_input,
-                duration=entry.duration,
-                uploader=entry.uploader,
-                analytics=analytics,
-                query_source=query_source,
-                search=entry.ytsearch or entry.url or "",
-                source_id=entry.source_id,
-                collection_id=collection_id,
-            )
         return QueueObject(
-            entry.webpage_url,
-            entry.title,
-            requester,
+            webpage_url=entry.webpage_url,
+            title=entry.title,
+            requester=requester,
             ts=entry.ts,
             user_input=user_input,
             duration=entry.duration,
@@ -818,14 +849,27 @@ class GuildQueue:
             interjected=entry.interjected,
             is_resume=entry.is_resume,
             start_paused=entry.start_paused,
-            analytics=analytics,
+            queued_at=entry.queued_at,
+            queue_position=entry.queue_position,
             query_source=query_source,
             source_id=entry.source_id,
             collection_id=collection_id,
             played_at=entry.played_at,
-            # No np_host_ref: a live Message cannot survive a restart, so a
-            # rehydrated tail can only delete a dedicated card by id.
-            np_message_id=entry.np_message_id,
-            np_channel_id=entry.np_channel_id,
-            np_dedicated=entry.np_dedicated,
+            # The card by its ids alone: a live Message cannot survive a
+            # restart, so a rehydrated tail can only delete a dedicated card.
+            # No message id means no card.
+            np_card=(
+                NpCard(
+                    message_id=entry.np_message_id,
+                    channel_id=entry.np_channel_id,
+                    dedicated=entry.np_dedicated,
+                )
+                if entry.np_message_id
+                else None
+            ),
+            # Non-empty for an item that had not resolved: without it the item
+            # comes back looking resolved, pointed at the page the walk named,
+            # and the stream attempt fails on it.
+            search=entry.search,
+            isrc=entry.isrc,
         )

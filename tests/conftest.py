@@ -30,7 +30,8 @@ from src.recovery import VoiceWatchdog
 from src.settings import GuildSettings
 from src.musicplayer import MusicPlayer
 from src.spotify import Spotify
-from src.youtube import QueueObject, close_probe_session
+from src.queue_item import QueueObject
+from src.youtube import close_probe_session
 from tests.helpers import (
     add_settings_state,
     give_queue_object,
@@ -550,7 +551,7 @@ def mock_song() -> MagicMock:
     requester.id = 123456
     requester.display_name = "TestUser"
     song.webpage_url = "https://www.youtube.com/watch?v=testid"
-    song.duration = "0:03:30"
+    song.duration_label = "0:03:30"
     song.uploader = "Test Channel"
     song.views = 1_000_000
     song.likes = 50_000
@@ -569,7 +570,12 @@ def mock_song() -> MagicMock:
     # MagicMock, and played_at starts unstamped for the loop's or-stamp to fill.
     # A test assigning any of them moves it on the entry, so a rebuild reading
     # song.queued sees what the test set.
-    give_queue_object(song, QueueObject(song.webpage_url, song.title, requester))
+    give_queue_object(
+        song,
+        QueueObject(
+            webpage_url=song.webpage_url, title=song.title, requester=requester
+        ),
+    )
     # The cached info-dict a real YTDL keeps. A real dict, not a MagicMock: the loop
     # reads `traceparent` off it to link this song's trace to the extraction that
     # minted its URL, and a MagicMock there would be a str where a str is parsed.
@@ -691,7 +697,8 @@ def ytdl_instance(
     """Factory that creates a YTDL instance with FFmpegOpusAudio.__init__ patched out."""
     from unittest.mock import patch
     import discord as d
-    from src.youtube import YTDL, QueueObject, YTDLVideoInfo
+    from src.queue_item import QueueObject
+    from src.youtube import YTDL, YTDLVideoInfo
 
     def _make(data: Optional[dict] = None, **carried: Any) -> Any:
         default_data = {
@@ -721,9 +728,9 @@ def ytdl_instance(
         if "start_offset" in carried:
             carried["ts"] = carried.pop("start_offset")
         queued = carried.pop("queued", None) or QueueObject(
-            str(default_data["webpage_url"]),
-            str(default_data["title"]),
-            carried.pop("requester", mock_author),
+            webpage_url=str(default_data["webpage_url"]),
+            title=str(default_data["title"]),
+            requester=carried.pop("requester", mock_author),
             **carried,
         )
         with patch.object(d.FFmpegOpusAudio, "__init__", new=noop_ffmpeg_init):

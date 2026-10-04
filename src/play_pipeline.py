@@ -4,7 +4,7 @@ interjection — put the interrupted song back where it was.
 Three stages in the order they run: `queue_source` turns a parsed source into
 something enqueueable; `enqueue_playlist` / `enqueue_single` place it and send
 the confirmation; `interject_flow` is the `--now` path, shared with `-play` on
-a paused song. The playlist errors and the two Resolved* shapes live here
+a paused song. The playlist errors and the collection result live here
 because nothing outside this pipeline constructs them.
 """
 
@@ -12,13 +12,22 @@ import asyncio
 import contextlib
 import re
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Optional, TypeGuard, Union, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Optional,
+    Self,
+    TypeGuard,
+    Union,
+    assert_never,
+)
 from collections.abc import Awaitable, Callable, Sequence
 
 import discord
 from discord.ext import commands
 
-from src.guild_state import Analytics
+from src.queue_item import QueueObject
 from src.musicplayer import InterjectOutcome, MusicPlayer
 from src.play_placement import (
     Placement,
@@ -58,7 +67,7 @@ from src.util import (
     truncate_embed_title,
     verbatim_code,
 )
-from src.youtube import YTDL, QueueObject
+from src.youtube import YTDL, YoutubePlaylist
 
 if TYPE_CHECKING:
     # A runtime import would close the cycle (musicbot imports this module).
@@ -70,10 +79,10 @@ log = get_logger(__name__)
 # thousand, which is how long each chunk holds the event loop.
 _SEARCH_BUILD_CHUNK = 1000
 
-# Items re-minted per event-loop turn by _rebase_positions. Measured 0.43 ms a
-# thousand, so 2,000 is the chunk that holds the event loop for about a
-# millisecond: 10,000 tracks pay five of those instead of one slice of 4.3 ms.
-_REBASE_CHUNK = 2000
+# Items re-minted per event-loop turn by _mint_positions. Each is a whole
+# dataclass copy, measured 3.2 ms a thousand, so 300 is the chunk that holds the
+# event loop for about a millisecond: 10,000 tracks pay 34 of those.
+_REBASE_CHUNK = 300
 
 # Blank lines and the "... and N more" tail the rows add around themselves.
 _DESCRIPTION_MARGIN = 64
@@ -130,8 +139,8 @@ class EmptyPlaylistError(PlaylistInputError):
 
 
 # kw_only: `title` and `link` are adjacent Optional[str]s that transpose silently.
-# frozen: nothing writes a field back; the enqueue re-mints the ITEMS in place
-# (with_queue_position) and rebinds its own local for the list.
+# frozen: nothing writes a field back; the enqueue re-mints the ITEMS into a new
+# list (with_queue_position) and rebinds its own local for it.
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResolvedPlaylist:
     """A collection resolved to queue items. A Spotify collection's items are
@@ -152,6 +161,45 @@ class ResolvedPlaylist:
     thumbnail: Optional[str] = None
     short: bool = False
 
+    @classmethod
+    def from_spotify(
+        cls, playlist: SpotifyPlaylist, tracks: list[QueueObject], *, link: str
+    ) -> Self:
+        """A walked Spotify collection as the enqueue takes it. `tracks` are the
+        items minted from `playlist.titles`, not `playlist.tracks` — those are
+        the walk's display rows — and `link` is the canonical collection URL the
+        source rebuilds; the pasted spelling travels separately, as `origin`."""
+        return cls(
+            tracks=tracks,
+            title=playlist.name,
+            link=link,
+            unavailable=playlist.unavailable,
+            artists=playlist.artists,
+            thumbnail=playlist.thumbnail,
+            short=playlist.short,
+        )
+
+    @classmethod
+    def from_youtube(
+        cls,
+        playlist: YoutubePlaylist,
+        tracks: list[QueueObject],
+        *,
+        link: str,
+        skipped: int,
+    ) -> Self:
+        """A walked YouTube playlist as the enqueue takes it. `tracks` is what is
+        left of `playlist.tracks` after the link's `index=` dropped `skipped`
+        leading ones, and `link` is the canonical playlist URL, which the walk
+        itself does not carry."""
+        return cls(
+            tracks=tracks,
+            title=playlist.title,
+            link=link,
+            skipped=skipped,
+            unavailable=playlist.unavailable,
+        )
+
 
 def _apply_playlist_index(
     tracks: list[QueueObject],
@@ -167,15 +215,13 @@ def _apply_playlist_index(
         return tracks, 0
     if index > len(tracks):
         raise PlaylistIndexError(index, len(tracks))
-    kept = tracks[index - 1 :]
     dropped = index - 1
     # Positions were assigned before this slice; the dropped tracks never
     # enqueue, so rebase or every kept track records N-1 too deep.
-    for track in kept:
-        track.analytics = replace(
-            track.analytics,
-            queue_position=track.analytics.queue_position - dropped,
-        )
+    kept = [
+        replace(track, queue_position=track.queue_position - dropped)
+        for track in tracks[index - 1 :]
+    ]
     return kept, dropped
 
 
@@ -191,7 +237,7 @@ def _apply_playlist_timestamp(
     # Substring, not equality: yt_playlist takes the entry's own `url` when it
     # has one, so the shape is not guaranteed.
     if source.source_id in tracks[0].webpage_url:
-        tracks[0].ts = ts
+        tracks[0] = replace(tracks[0], ts=ts)
 
 
 def effective_start_offset(
@@ -275,9 +321,8 @@ def plays_after_note(
 
 
 def with_queue_position(item: QueueObject, position: int) -> QueueObject:
-    """Re-mint one item's `queue_position`, in place."""
-    item.analytics = replace(item.analytics, queue_position=position)
-    return item
+    """`item` with its `queue_position` re-minted."""
+    return replace(item, queue_position=position)
 
 
 def _is_spotify_collection(
@@ -362,18 +407,19 @@ async def _searches_for(
     titles: Sequence[str],
     *,
     requester: Union[discord.User, discord.Member],
-    analytics: Analytics,
+    queued_at: float,
+    queue_position: int,
     origin: str,
     collection_id: str,
     rows: Sequence[SpotifyTrack] = (),
 ) -> list[QueueObject]:
     """A Spotify collection's titles as queue items still to resolve, yielding the
     loop every chunk so 10,000 of them do not hold it. Positions count on from
-    `analytics` across chunks, as they would in one pass. The Spotify token, the
-    pasted collection link, the requester and both ids are set here, the last
-    point that knows where these came from: a track's id comes off the link its own
-    row carries, and a row without one (a local file) stamps "" and is removable by
-    the collection link alone.
+    `queue_position` across chunks, as they would in one pass. The Spotify token, the
+    pasted collection link, the requester and both ids are set here, the last point
+    that knows where these came from: a track's id comes off the link its own row
+    carries, and a row without one (a local file) stamps "" and is removable by the
+    collection link alone.
 
     `rows` is the walk's display rows, one per title, which is what a listing shows
     until the search resolves; a set that does not pair up is dropped whole, because
@@ -404,18 +450,19 @@ async def _searches_for(
             QueueObject(
                 # The track's own page until the search resolves: what the listing
                 # links, and what -remove accepts for it.
-                row.url or "" if row else "",
+                webpage_url=row.url or "" if row else "",
                 # Empty without a row: every renderer falls back to the term.
-                row.name if row else "",
-                requester,
+                title=row.name if row else "",
+                requester=requester,
                 search=f"ytsearch:{title}",
                 user_input=origin,
                 query_source=QUERY_SOURCE_SPOTIFY,
                 uploader=byline(row) if row else None,
                 duration=row.duration_secs if row else None,
-                analytics=replace(
-                    analytics, queue_position=analytics.queue_position + offset
-                ),
+                # What the resolve at dequeue searches before the term.
+                isrc=row.isrc if row else None,
+                queued_at=queued_at,
+                queue_position=queue_position + offset,
                 source_id=_spotify_track_id(row.url) if row else "",
                 collection_id=collection_id,
             )
@@ -423,12 +470,25 @@ async def _searches_for(
     return tracks
 
 
+async def _mint_positions(
+    tracks: Sequence[QueueObject], base: int
+) -> list[QueueObject]:
+    """`tracks` re-minted onto consecutive `queue_position`s from `base`, yielding
+    the loop every _REBASE_CHUNK. Every collection pass that moves a depth goes
+    through here, so one chunk rule bounds them all."""
+    minted: list[QueueObject] = []
+    for offset, track in enumerate(tracks):
+        if offset and offset % _REBASE_CHUNK == 0:
+            await asyncio.sleep(0)
+        minted.append(with_queue_position(track, base + offset))
+    return minted
+
+
 async def _rebase_positions(
     tracks: Sequence[QueueObject], minted_from: int, base: int
 ) -> Sequence[QueueObject]:
     """Move a resolved collection's `queue_position`s from one head depth to
-    another, returning `tracks` unchanged when the head has not moved and yielding
-    the loop every chunk otherwise.
+    another, returning `tracks` unchanged when the head has not moved.
 
     Called twice per collection enqueue. The first is unconditional: the resolve
     mints depths against the ASK, which is 0 for every collection, so the pass is
@@ -436,12 +496,7 @@ async def _rebase_positions(
     lock, moves only when another request placed in between."""
     if base == minted_from:
         return tracks
-    rebased: list[QueueObject] = []
-    for offset, track in enumerate(tracks):
-        if offset and offset % _REBASE_CHUNK == 0:
-            await asyncio.sleep(0)
-        rebased.append(with_queue_position(track, base + offset))
-    return rebased
+    return await _mint_positions(tracks, base)
 
 
 def _head_depth(mp: MusicPlayer, placement: Placement) -> int:
@@ -511,17 +566,25 @@ def front_insert_depth(mp: MusicPlayer) -> int:
 
 @_tracer.start_as_current_span("bot.warm_front_track")
 async def _warm_front_track(
-    tracks: Sequence[QueueObject], placement: Placement, *, cog: MusicBot
+    tracks: Sequence[QueueObject],
+    placement: Placement,
+    *,
+    mp: MusicPlayer,
+    cog: MusicBot,
 ) -> None:
     """Warm the stream URL of a playlist's head when it is about to play. Bulk
     enqueues pass prefetch=False, and under `--next` queue_put_next killed the
     loop's one-ahead prefetch, so the head is left with no warm at all. An item
-    that has not resolved has no URL yet; it resolves at dequeue."""
+    that has not resolved has no URL yet; it resolves at dequeue. The head is
+    queued already, so what the warm back-fills goes into its slot — or nowhere,
+    when it has left the queue, and only display fields go with it."""
     if placement is not Placement.NEXT or not tracks:
         return
     head = tracks[0]
     if not head.unresolved:
-        await YTDL.prefetch_stream(head, redis=cog.redis)
+        warmed = await YTDL.prefetch_stream(head, redis=cog.redis)
+        if warmed is not None:
+            mp.queue.replace_item(head, warmed)
 
 
 def playing_next_embed(
@@ -545,7 +608,8 @@ async def queue_source(
     ctx: commands.Context,
     source: Union[SpotifySource, YTSource, SoundcloudSource],
     *,
-    analytics: Analytics,
+    queued_at: float,
+    queue_position: int,
     origin: str,
     mode: ResolveMode,
     on_progress: Optional[ProgressFn] = None,
@@ -553,10 +617,11 @@ async def queue_source(
     start_offset: Optional[int] = None,
     cog: MusicBot,
 ) -> Union[QueueObject, ResolvedPlaylist]:
-    """Resolve a parsed source into something enqueueable. `analytics` is the
-    command's ask-time head value; playlist tracks derive per-track positions
-    from it. `origin` is the raw command argument, carried onto every item —
-    for a collection the link, not the per-track search its expansion made.
+    """Resolve a parsed source into something enqueueable. `queued_at` and
+    `queue_position` are the command's ask-time head values; playlist tracks
+    derive per-track positions from the depth. `origin` is the raw command
+    argument, carried onto every item — for a collection the link, not the
+    per-track search its expansion made.
 
     `mode` is required and has no default: interjection resolves through this
     same helper, so "a search may go flat" cannot be decided from the input
@@ -577,25 +642,19 @@ async def queue_source(
     reach the song by one route."""
     if _is_spotify_collection(source):
         playlist = await _spotify_collection(source, on_progress=on_progress, cog=cog)
-        return ResolvedPlaylist(
-            # Items that are still searches: a collection nobody plays to the end
-            # never resolves its tail, and the ask depth they are minted against
-            # is rebased onto the head's at the insert.
-            tracks=await _searches_for(
-                playlist.titles,
-                requester=ctx.author,
-                analytics=analytics,
-                origin=origin,
-                rows=playlist.tracks,
-                collection_id=source.collection_id,
-            ),
-            title=playlist.name,
-            link=source.url,
-            unavailable=playlist.unavailable,
-            artists=playlist.artists,
-            thumbnail=playlist.thumbnail,
-            short=playlist.short,
+        # Items that are still searches: a collection nobody plays to the end
+        # never resolves its tail, and the ask depth they are minted against is
+        # rebased onto the head's at the insert.
+        searches = await _searches_for(
+            playlist.titles,
+            requester=ctx.author,
+            queued_at=queued_at,
+            queue_position=queue_position,
+            origin=origin,
+            rows=playlist.tracks,
+            collection_id=source.collection_id,
         )
+        return ResolvedPlaylist.from_spotify(playlist, searches, link=source.url)
     if isinstance(source, YTSource) and source.type is SourceType.PLAYLIST:
         if not source.collection_id:
             raise ValueError("YTSource with type=PLAYLIST must have collection_id set")
@@ -603,7 +662,8 @@ async def queue_source(
             source.playlist_url,
             ctx.author,
             query_source=query_source_of(source),
-            analytics=analytics,
+            queued_at=queued_at,
+            queue_position=queue_position,
             user_input=origin,
             collection_id=source.collection_id,
             redis=cog.redis,
@@ -614,17 +674,22 @@ async def queue_source(
         _apply_playlist_timestamp(
             tracks, source, effective_start_offset(source, start_offset)
         )
-        return ResolvedPlaylist(
-            tracks=tracks,
-            title=playlist.title,
-            link=source.playlist_url,
-            skipped=skipped,
-            unavailable=playlist.unavailable,
+        return ResolvedPlaylist.from_youtube(
+            playlist, tracks, link=source.playlist_url, skipped=skipped
         )
     ts = effective_start_offset(source, start_offset)
     search: str
+    # What Spotify knows about the recording, and nothing else does: every other
+    # source IS the recording it names.
+    isrc: Optional[str] = None
+    expected_duration: Optional[int] = None
     if isinstance(source, SpotifySource):
-        search = await cog._require_spotify().track(source.id)
+        row = await cog._require_spotify().track(source.id)
+        search, isrc, expected_duration = (
+            row.search_title,
+            row.isrc,
+            row.duration_secs,
+        )
     elif isinstance(source, YTSource):
         search = source.ytsearch or source.url or ""
     elif isinstance(source, SoundcloudSource):
@@ -646,10 +711,13 @@ async def queue_source(
         source_id=source.source_id,
         collection_id=source.collection_id,
         query_source=query_source_of(source),
-        analytics=analytics,
+        queued_at=queued_at,
+        queue_position=queue_position,
         user_input=origin,
         flat=flat,
         pool_slot=pool_slot,
+        isrc=isrc,
+        expected_duration=expected_duration,
     )
 
 
@@ -661,7 +729,8 @@ async def enqueue_playlist(
     mp: MusicPlayer,
     req: PlayRequest,
     *,
-    analytics: Analytics,
+    queued_at: float,
+    queue_position: int,
     origin: str,
     placement: Placement = Placement.TAIL,
     release_hold: Callable[[], Awaitable[None]] = _nothing_to_release,
@@ -669,8 +738,9 @@ async def enqueue_playlist(
 ) -> None:
     """Queue a resolved playlist under the place lock and notify the channel.
     Every collection arrives as queue items, whether or not they are resolved
-    yet. Positions are minted at the resolve and rebased here: `analytics`
-    carries the ask time, and its depth is replaced by the one the head takes."""
+    yet. Positions are minted at the resolve and rebased here, from
+    `queue_position`, the depth the resolve minted from, to the one the head
+    takes."""
     # A collection front-inserts in full, in order, under either flag. NEXT goes
     # through queue_put_next, for the claim the loop's prefetch holds.
     enqueue = {
@@ -688,7 +758,12 @@ async def enqueue_playlist(
     tracks: Sequence[QueueObject] = qobj.tracks
     count = len(tracks)
     ahead = 0
-    log.info(f"{collection_noun(source)} track count: {count}")
+    # The provider leads the noun: a 10,000-track Spotify paste enqueues
+    # searches still to resolve, a YouTube one enqueues pages, and this line is
+    # where an operator tells the two apart.
+    log.info(
+        f"{query_source_of(source)} {collection_noun(source)} track count: {count}"
+    )
     heading = [_playlist_heading(qobj.title, qobj.link)]
     if qobj.artists:
         heading.append(f"by {safe_label(', '.join(qobj.artists), ECHO_ROW_MAX)}")
@@ -705,7 +780,7 @@ async def enqueue_playlist(
     # this head's, and off the lock no sibling -play spends its place bound on the
     # pass. The one under the lock moves only when a sibling placed in between.
     provisional = _head_depth(mp, placement)
-    tracks = await _rebase_positions(tracks, analytics.queue_position, provisional)
+    tracks = await _rebase_positions(tracks, queue_position, provisional)
     async with cog._plays.place(req) as verdict:
         if verdict.placed:
             ahead = _songs_ahead(mp, placement)
@@ -759,7 +834,7 @@ async def enqueue_playlist(
         )
     await asyncio.gather(
         _reply(ctx, embeds, together=True),
-        _warm_front_track(tracks, placement, cog=cog),
+        _warm_front_track(tracks, placement, mp=mp, cog=cog),
     )
 
 
@@ -828,18 +903,15 @@ async def enqueue_single(
         # guild spends its place bound waiting on the lock.
         await mp.settle_prefetch()
     # Minted before the lock, like the playlist branch's: `--now`/`--next` take a
-    # collection in full, so this is up to 9,999 entries of event-loop time every
-    # sibling -play in the guild would spend its place bound waiting out.
+    # collection in full, so up to 9,999 re-mints — 32 ms — is what every sibling
+    # -play in the guild would otherwise spend its place bound waiting out.
     # _rebase_positions inside is a no-op unless another request placed between.
     provisional = _head_depth(mp, placement) + 1
-    follow_on = [
-        with_queue_position(item, provisional + offset)
-        for offset, item in enumerate(follow_on)
-    ]
+    follow_on = await _mint_positions(follow_on, provisional)
     async with cog._plays.place(req) as verdict:
         if verdict.placed:
             depth = _head_depth(mp, placement)
-            qobj.analytics = replace(qobj.analytics, queue_position=depth)
+            qobj = replace(qobj, queue_position=depth)
             if placement is Placement.COLD_FRONT:
                 await mp.queue_put_front(qobj)
             elif placement is Placement.NEXT:
@@ -895,10 +967,8 @@ async def _resolve_interjection_source(
     one `-remove <the link>` takes it all back out. `origin` is the raw command
     argument — for a playlist the link, not the generated titles."""
     # Ask-time analytics: the snowflake time, depth 0 for the head. Tracks behind
-    # it derive 1, 2, … from this base; the caller re-mints the head's own depth.
-    analytics = Analytics(
-        queued_at=ctx.message.created_at.timestamp(), queue_position=0
-    )
+    # it derive 1, 2, … from that base; the caller re-mints the head's own depth.
+    queued_at = ctx.message.created_at.timestamp()
     if _is_spotify_collection(source):
         playlist = await _spotify_collection(source, on_progress=on_progress, cog=cog)
         if playlist.short:
@@ -906,7 +976,8 @@ async def _resolve_interjection_source(
         tracks = await _searches_for(
             playlist.titles,
             requester=ctx.author,
-            analytics=analytics,
+            queued_at=queued_at,
+            queue_position=0,
             origin=origin,
             rows=playlist.tracks,
             collection_id=source.collection_id,
@@ -918,11 +989,14 @@ async def _resolve_interjection_source(
             tracks[0].search,
             redis=cog.redis,
             query_source=tracks[0].query_source,
-            analytics=analytics,
+            queued_at=queued_at,
+            queue_position=0,
             user_input=origin,
             source_id=tracks[0].source_id,
             collection_id=tracks[0].collection_id,
             pool_slot=pool_slot,
+            isrc=tracks[0].isrc,
+            expected_duration=tracks[0].duration,
         )
         return head, list(tracks[1:])
     if isinstance(source, YTSource) and source.type is SourceType.PLAYLIST:
@@ -930,7 +1004,8 @@ async def _resolve_interjection_source(
             source.playlist_url,
             ctx.author,
             query_source=query_source_of(source),
-            analytics=analytics,
+            queued_at=queued_at,
+            queue_position=0,
             user_input=origin,
             collection_id=source.collection_id,
             redis=cog.redis,
@@ -957,7 +1032,8 @@ async def _resolve_interjection_source(
     qobj = await queue_source(
         ctx,
         source,
-        analytics=analytics,
+        queued_at=queued_at,
+        queue_position=0,
         origin=origin,
         mode=ResolveMode.FULL,
         pool_slot=pool_slot,
@@ -1048,17 +1124,20 @@ async def interject_flow(
             await ctx.send(embed=notice_embed(refusal, discord.Color.red()))
             return
         # The head only: `interjected` is attribution, which song cut the line.
-        qobj.interjected = True
+        qobj = replace(qobj, interjected=True)
 
         # The head only, awaited: a cache miss at dequeue is yt-dlp dead air between
         # the interrupt and the new song, and the current song plays through the wait.
         # A gate, not a hint — this flow stops what is playing, so a head that could
-        # not be extracted must not get that far. Also back-fills the embed fields.
-        if not await YTDL.prefetch_stream(qobj, redis=cog.redis):
+        # not be extracted must not get that far. Hands the head back with its embed
+        # fields back-filled.
+        warmed = await YTDL.prefetch_stream(qobj, redis=cog.redis)
+        if warmed is None:
             raise RuntimeError(
                 "Could not get a playable stream for that song, so the current "
                 "song was left alone."
             )
+        qobj = warmed
 
         # Before the lock: the neutralize can wait on a prefetch pinned in the
         # yt-dlp executor, which under _place would hold the guild's lock.
@@ -1082,11 +1161,10 @@ async def interject_flow(
                 if outcome is None:
                     # The song ended during the resolve, so this interrupted nothing:
                     # the marker comes off and the song front-inserts instead.
-                    qobj.interjected = False
                     # interject() also returns None when the loop moved on to a
                     # DIFFERENT song, which this insert waits behind: depth 1.
-                    qobj.analytics = replace(
-                        qobj.analytics, queue_position=front_insert_depth(mp)
+                    qobj = replace(
+                        qobj, interjected=False, queue_position=front_insert_depth(mp)
                     )
                     # queue_put_next, for the claim the loop's prefetch holds.
                     # prefetch=False — the stream URL was warmed above.
@@ -1098,7 +1176,7 @@ async def interject_flow(
         if resumed:
             # Clear the marker: a queued song must not trigger replace semantics
             # later. The interjection's 0 is replaced at the insert.
-            qobj.interjected = False
+            qobj = replace(qobj, interjected=False)
             note = (
                 collection_note(
                     url,
