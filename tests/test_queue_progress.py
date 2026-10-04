@@ -342,11 +342,13 @@ class TestEnqueueProgressState:
 class TestIsCollection:
     def test_only_collections_get_a_card(self) -> None:
         assert is_collection(_yt_playlist())
-        assert is_collection(SpotifySource(SourceType.PLAYLIST, "pid"))
-        assert is_collection(SpotifySource(SourceType.ALBUM, "aid"))
-        assert not is_collection(SpotifySource(SourceType.TRACK, "tid"))
-        assert not is_collection(YTSource("https://yt.com/v=1", type=SourceType.TRACK))
-        assert not is_collection(SoundcloudSource("https://soundcloud.com/a/b"))
+        assert is_collection(SpotifySource(type=SourceType.PLAYLIST, id="pid"))
+        assert is_collection(SpotifySource(type=SourceType.ALBUM, id="aid"))
+        assert not is_collection(SpotifySource(type=SourceType.TRACK, id="tid"))
+        assert not is_collection(
+            YTSource(url="https://yt.com/v=1", type=SourceType.TRACK)
+        )
+        assert not is_collection(SoundcloudSource(url="https://soundcloud.com/a/b"))
 
 
 # ── the driver ────────────────────────────────────────────────────────────────
@@ -376,7 +378,7 @@ class TestTheDelayThreshold:
 
     async def test_an_albums_card_calls_it_an_album(self, card_ctx: MagicMock) -> None:
         _fast()
-        album = SpotifySource(SourceType.ALBUM, "aid")
+        album = SpotifySource(type=SourceType.ALBUM, id="aid")
 
         async with enqueue_progress(card_ctx, album, delay=_FAST_DELAY):
             await asyncio.sleep(0.08)

@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.54.0 — 2026-09-24
+## 2.57.0 — 2026-10-04
 
 **`-remove` matches differently: a link now removes the narrowest thing it names.** No
 configuration, no data migration, and a rollback is only a redeploy — a queued entry from
@@ -46,6 +46,93 @@ link the song plays. What they cannot answer is a Spotify or short link against 
 resolved to, or a collection link spelled differently from the paste — for those, use the
 link `-queue` shows, or re-paste the original. Each identity rides the queue entry, adding
 about 80 bytes to a stamped track.
+
+## 2.55.0 — 2026-10-02
+
+**Spotify links now play the album recording, not the music video.** A Spotify track
+carries the recording's ISRC, and YouTube indexes that on the label's own upload, so the
+bot searches it before falling back to the title. "Shape of You" used to queue the
+4:24 official video — dialogue, then the song — and now queues the 3:54 album master
+Spotify names. Album tracks get the same treatment through one extra Spotify request per
+50 tracks; a track with no ISRC, or whose ISRC YouTube does not know, resolves by title
+exactly as before.
+
+Two things to know. Spotify links resolved in the last 24 hours keep the video they
+already resolved to until that entry ages out. And the Spotify caches are re-keyed by
+this release: the first play of a playlist or album after deploying walks it again.
+Rolling back is safe — the old build ignores the new keys and re-walks once itself.
+
+## 2.54.1 — 2026-09-27
+
+**The reader for the queue entry builds before 2.54.0 wrote is gone.** Nothing changes in
+chat, and nothing this build writes to Redis changes. What goes with the reader is the
+old-shape tally 2.54.0 asked you to watch: the restart line reports the restored count
+and, when a queue held entries it could not read, how many.
+
+- **Deploy this only once that tally has read zero across restarts**, which is what
+  2.54.0 put it there for. If a queue does still hold an old-shape track, that track is
+  dropped and does not play. Nothing else in that queue is affected: the list is
+  rewritten once, so no other song shifts position or replays, and the restart logs one
+  warning per server naming how many entries it dropped and the shape it met
+  (`entry type 'ytsource'`).
+- **Roll back freely, to 2.53.7 or newer.** No entry this build writes is new to the
+  build before it. A track already dropped does not come back, though — the rollback
+  restores the reader, not the queue.
+
+## 2.54.0 — 2026-09-26
+
+**A collection track that has not resolved yet is written to Redis as an ordinary queued
+song.** Nothing changes in chat: the same tracks queue, show and play the same way. What
+moves is the shape of the saved entry, so this is the release the 2.53.2 note pointed
+forward at.
+
+- **Do not roll back past 2.53.7 once this build has run.** 2.53.7 is the first build
+  that can read the new entry; an older one restores such a track as a song it believes
+  is playable, pointing at the Spotify track page — at nothing at all when the collection
+  gave no link for it — and neither plays. Each one posts an error as its turn comes and
+  the queue moves on to the next. Rolling back TO 2.53.7 is safe.
+- **The first `-remove` touching a track an earlier build queued rewrites the whole queue
+  list once.** Removal matches an entry by its exact saved bytes, and those tracks were
+  saved in the old shape, so the first attempt misses and the list is rebuilt instead.
+  That rebuild logs one `queue mirror diverged from memory` warning for the guild, which
+  is expected here and not a sign of damage. Nothing is lost and nothing is duplicated;
+  afterwards every entry is in the new shape and removals are one-shot again. `-clear`
+  never has to match bytes — it deletes the list — so it costs nothing extra.
+- **Each restart reports, per guild, how many restored entries were still in the old
+  shape** — on the line that gives the restored count, and as `restore.old_shape_entries`
+  on that guild's restore span. A guild whose saved queue was empty gets the count with
+  no tally after it, so every `N of M` in the log is a list that was really read. A zero
+  covers only the guilds this start actually put a player back into. A server the bot had
+  been told to leave, one whose saved voice or text channel is gone, and one whose
+  reconnect failed are all skipped — the last two say so in their own warning — and each
+  keeps its saved queue for the 24 hours that list lives, counted by nobody. So read the
+  zeros alongside the `Recovery skipped` and `Could not rejoin voice` warnings, and give
+  the last of those a full day before you believe them. To settle it outright rather than
+  infer it, scan the `guild:*:queue` lists for entries whose `"type"` is `"ytsource"`.
+- **A queued collection costs a little more Redis**: ~540 bytes per unresolved track
+  against ~400 before, so a 10,000-track playlist holds ~5 MB of queue mirror rather than
+  ~4 MB, against the 256 MB the bundled Redis is given. Nothing to do; noted so the number
+  is not a surprise.
+
+## 2.53.7 — 2026-09-26
+
+**This build can read a queue entry the next one writes.** Nothing changes in chat, and
+nothing this build writes to Redis changes. A queued song entry may now carry the search
+term of a collection track that has not resolved yet; this build reads that entry back and
+restores the track as still-to-resolve, while it keeps writing such tracks in the shape
+earlier builds read.
+
+- **Deploy this before the release that stops writing the old shape.** That release says
+  so in its own section; with this one running underneath it, rolling it back lands on a
+  build that can still play every queued track.
+- **Coming back down to this build rewrites a queue list once.** Every track the newer
+  build queued still plays, but this build writes those tracks in the old shape again,
+  so the first `-remove` in a server holding one rewrites that server's whole queue
+  list instead of deleting out of it, and logs `queue mirror diverged from memory in
+  guild …` at WARNING when it does — expected here, not damage. (`-clear` deletes the
+  list outright, so it never matches bytes and never pays this.) Once per server,
+  nothing is lost, and there is nothing to do about it.
+- **Roll back freely.** No entry this build writes is new to the build before it.
 
 ## 2.53.4 — 2026-09-26
 
@@ -82,10 +169,16 @@ release, so a crash recovers the playing song on this build or on the one before
 
 ## 2.53.2 — 2026-09-26
 
-**A queue holds one kind of item.** Nothing changes in chat. A collection's tracks used to
-wait as a different type from an ordinary queued song, and the two carried the same fields
-side by side; now there is one, resolved or not.
+**A queue holds one kind of item.** Nothing changes in chat but the one case below. A
+collection's tracks used to wait as a different type from an ordinary queued song, and the
+two carried the same fields side by side; now there is one, resolved or not.
 
+- **A saved song nobody can be matched to is credited to the bot.** A restart resolves
+  every saved song's requester up front now, the same way for a collection track still
+  waiting to resolve as for an ordinary queued song. One whose requester has left the
+  server, and who the bot has not seen anywhere else, keeps its place in the queue and is
+  shown and archived under the bot itself — or under whoever ran the command that brought
+  the bot back, if one did. It used to name the server owner. Nothing to do.
 - **Deploying and rolling back are both just a redeploy.** A track still waiting to
   resolve is written to Redis in the shape earlier builds already read, so no build reads
   the queue any differently for this change. That shape goes in a later release, which

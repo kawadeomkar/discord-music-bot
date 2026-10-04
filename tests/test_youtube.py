@@ -1,4 +1,4 @@
-"""Tests for src/youtube.py — QueueObject, YTDL config, yt_source, yt_stream, and stream cache."""
+"""Tests for src/youtube.py — YTDL config, yt_source, yt_stream, and stream cache."""
 
 import asyncio
 import copy
@@ -30,14 +30,12 @@ from yt_dlp.utils import DownloadError, UnsupportedError
 
 from src import ytdlp_pool as ytdlp_pool_module
 from src.telemetry import configure_worker_logging
-from src.guild_state import Analytics
+from src.queue_item import NpCard, NpHostRef, QueueObject
 from src import youtube
 from src.play_placement import ResolveWaitExpired
 from src.youtube import (
     YTDL,
     YTDL_OPTS,
-    NpHostRef,
-    QueueObject,
     _CANDIDATE_FIELDS,
     _DEGRADED_FORMAT_WARNED,
     _STREAM_CACHE_FIELDS,
@@ -52,6 +50,7 @@ from src.youtube import (
     _source_entry_is_stale,
     _YTDL_FLAT_SEARCH_OPTS,
     _mine_audio_candidates,
+    _search_terms,
     select_search_entry,
     _YTDL_PLAYLIST_OPTS,
     _YTDL_STREAM_OPTS,
@@ -79,11 +78,11 @@ from src.youtube import (
     YTDLVideoMetadata,
     YoutubePlaylist,
 )
-from tests.helpers import noop_ffmpeg_init, settle
+from tests.helpers import Ask, ask_of, noop_ffmpeg_init, settle
 
 # Ask-time analytics for direct yt_source/yt_playlist calls — the command paths
 # mint this at dispatch; both params are REQUIRED so a call site cannot forget.
-_ANALYTICS = Analytics(queued_at=1752529000.5, queue_position=0)
+_ANALYTICS: Ask = {"queued_at": 1752529000.5, "queue_position": 0}
 
 
 @pytest.fixture(autouse=True)
@@ -157,14 +156,14 @@ class TestYTDLDuration:
         # Same rendering as the progress bar's labels — not timedelta's
         # "0:03:00", which disagreed with the bar for the same song.
         song = ytdl_instance({"duration": 180})
-        assert song.duration == "3:00"
+        assert song.duration_label == "3:00"
         assert song.duration_secs == 180
 
     def test_duration_over_an_hour_keeps_hours(
         self, ytdl_instance: Callable[..., Any]
     ) -> None:
         song = ytdl_instance({"duration": 3725})
-        assert song.duration == "1:02:05"
+        assert song.duration_label == "1:02:05"
 
     def test_null_duration_does_not_raise(
         self, ytdl_instance: Callable[..., Any]
@@ -175,7 +174,7 @@ class TestYTDLDuration:
         construction."""
         song = ytdl_instance({"duration": None})
         assert song.duration_secs == 0
-        assert song.duration == "0:00"
+        assert song.duration_label == "0:00"
 
     def test_missing_duration_key_does_not_raise(
         self, ytdl_instance: Callable[..., Any], mock_channel: MagicMock
@@ -187,7 +186,11 @@ class TestYTDLDuration:
                 mock_channel,
                 data["url"],
                 data=data,
-                queued=QueueObject(data["webpage_url"], "Test Song", MagicMock()),
+                queued=QueueObject(
+                    webpage_url=data["webpage_url"],
+                    title="Test Song",
+                    requester=MagicMock(),
+                ),
             )
         assert song.duration_secs == 0
 
@@ -289,6 +292,9 @@ def _carried_queueobject_fields() -> set[str]:
         "ts",
         # Empty by the time anything can stream the item: the resolve clears it.
         "search",
+        # Read by the resolve and nowhere else: a playing song is already the
+        # recording this named, so there is nothing left for it to steer.
+        "isrc",
     }
     return {f.name for f in dataclasses.fields(QueueObject)} - not_carried
 
@@ -329,9 +335,9 @@ class TestYtStreamCarriesTheQueueObjectsFields:
     async def test_user_input_survives_the_hop(self, mock_ctx: MagicMock) -> None:
         album = "https://open.spotify.com/album/abc123"
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test",
-            "Test Song",
-            mock_ctx.author,
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
             user_input=album,
         )
 
@@ -342,16 +348,21 @@ class TestYtStreamCarriesTheQueueObjectsFields:
     ) -> None:
         """The one ask field a playing song WRITES, asserted on a real source: the
         doubles re-implement this setter on their own type, so every loop test
-        that stamps the start passes whether or not youtube.py's setter does."""
+        that stamps the start passes whether or not youtube.py's setter does.
+        The stamp lands on the entry the source holds, not on the object the
+        song was built from."""
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
         )
         song = ytdl_instance(queued=qobj)
 
         song.played_at = 5.0
 
-        assert qobj.played_at == 5.0
+        assert song.queued.played_at == 5.0
         assert song.played_at == 5.0
+        assert qobj.played_at == 0.0
 
     async def test_no_queueobject_field_is_silently_left_behind(
         self, mock_ctx: MagicMock
@@ -361,7 +372,10 @@ class TestYtStreamCarriesTheQueueObjectsFields:
         identity below is what that claim rests on. `ts` is the one field renamed
         at the boundary, so it is the one asserted by hand."""
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author, ts=45
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
+            ts=45,
         )
 
         song = await self._played(qobj)
@@ -377,9 +391,9 @@ class TestYtStreamCarriesTheQueueObjectsFields:
         import dataclasses
 
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test",
-            "Test Song",
-            mock_ctx.author,
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
             ts=45,
             user_input="typed",
             query_source="search",
@@ -391,12 +405,15 @@ class TestYtStreamCarriesTheQueueObjectsFields:
             persisted=False,
             played_at=12.5,
             is_replay=True,
-            analytics=Analytics(queued_at=99.5, queue_position=7),
-            np_message_id=555,
-            np_channel_id=666,
-            np_dedicated=True,
-            np_host_ref=NpHostRef(
-                message=MagicMock(spec=discord.Message), own_embeds=[], dedicated=True
+            queued_at=99.5,
+            queue_position=7,
+            np_card=NpCard(
+                message_id=555,
+                channel_id=666,
+                dedicated=True,
+                host_ref=NpHostRef(
+                    message=MagicMock(spec=discord.Message), own_embeds=[]
+                ),
             ),
             stream_attempts=2,
             failed_format_ids=frozenset({"251"}),
@@ -437,7 +454,9 @@ class TestYtStreamCarriesTheQueueObjectsFields:
         crossed pair holding the same value reads back clean."""
         qobj = replace(
             QueueObject(
-                "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author
+                webpage_url="https://www.youtube.com/watch?v=test",
+                title="Test Song",
+                requester=mock_ctx.author,
             ),
             **{flipped: not _CARRIED_BOOLS[flipped]},
         )
@@ -455,119 +474,111 @@ class TestYtStreamCarriesTheQueueObjectsFields:
         the crash-recovered head is NOT on the Redis list, and a rebuild defaulting
         to True writes it into the mirror, where its dequeue never LPOPs."""
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test",
-            "Test Song",
-            mock_ctx.author,
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
             persisted=False,
         )
 
         assert (await self._played(qobj)).persisted is False
 
 
-class TestQueueObject:
-    def test_required_fields(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject(
-            webpage_url="https://www.youtube.com/watch?v=abc",
-            title="My Song",
-            requester=mock_author,
-        )
-        assert qobj.webpage_url == "https://www.youtube.com/watch?v=abc"
-        assert qobj.title == "My Song"
-        assert qobj.requester is mock_author
-
-    def test_ts_defaults_to_none(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/watch?v=1", "Title", mock_author)
-        assert qobj.ts is None
-
-    def test_ts_can_be_set(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/watch?v=1", "Title", mock_author, ts=90)
-        assert qobj.ts == 90
-
-    def test_optional_fields_default_to_none(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/watch?v=1", "Title", mock_author)
-        assert qobj.user_input is None
-        assert qobj.duration is None
-        assert qobj.uploader is None
-
-    def test_optional_fields_can_be_set(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject(
-            "https://yt.com/watch?v=1",
-            "Title",
-            mock_author,
-            user_input="search term",
-            duration=180,
-            uploader="My Channel",
-        )
-        assert qobj.user_input == "search term"
-        assert qobj.duration == 180
-        assert qobj.uploader == "My Channel"
-
-    def test_is_dataclass(self, mock_author: MagicMock) -> None:
-        import dataclasses
-
-        assert dataclasses.is_dataclass(QueueObject)
-
-    def test_equality(self, mock_author: MagicMock) -> None:
-        q1 = QueueObject("https://yt.com/watch?v=1", "Song", mock_author)
-        q2 = QueueObject("https://yt.com/watch?v=1", "Song", mock_author)
-        assert q1 == q2
-
-    def test_inequality_different_url(self, mock_author: MagicMock) -> None:
-        q1 = QueueObject("https://yt.com/watch?v=1", "Song", mock_author)
-        q2 = QueueObject("https://yt.com/watch?v=2", "Song", mock_author)
-        assert q1 != q2
-
-
 class TestEnrichQueueObject:
+    def test_returns_the_same_object_when_nothing_is_missing(
+        self, mock_author: MagicMock
+    ) -> None:
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Song",
+            requester=mock_author,
+            duration=120,
+            uploader="Chan",
+            thumbnail="https://img.yt.com/x.jpg",
+        )
+        assert (
+            _enrich_queueobject(
+                qobj, {"duration": 1, "uploader": "Other", "thumbnail": "https://i/y"}
+            )
+            is qobj
+        )
+
+    def test_leaves_the_object_it_was_handed_as_it_was(
+        self, mock_author: MagicMock
+    ) -> None:
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song", requester=mock_author
+        )
+        filled = _enrich_queueobject(qobj, {"duration": 180})
+        assert filled is not qobj
+        assert (qobj.duration, filled.duration) == (None, 180)
+
     def test_sets_duration_when_none(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/v=1", "Song", mock_author)
-        _enrich_queueobject(qobj, {"duration": 180, "uploader": "Chan"})
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song", requester=mock_author
+        )
+        qobj = _enrich_queueobject(qobj, {"duration": 180, "uploader": "Chan"})
         assert qobj.duration == 180
 
     def test_does_not_overwrite_existing_duration(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/v=1", "Song", mock_author, duration=120)
-        _enrich_queueobject(qobj, {"duration": 999, "uploader": "Chan"})
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1",
+            title="Song",
+            requester=mock_author,
+            duration=120,
+        )
+        qobj = _enrich_queueobject(qobj, {"duration": 999, "uploader": "Chan"})
         assert qobj.duration == 120
 
     def test_sets_uploader_when_none(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/v=1", "Song", mock_author)
-        _enrich_queueobject(qobj, {"uploader": "My Channel"})
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song", requester=mock_author
+        )
+        qobj = _enrich_queueobject(qobj, {"uploader": "My Channel"})
         assert qobj.uploader == "My Channel"
 
     def test_does_not_overwrite_existing_uploader(self, mock_author: MagicMock) -> None:
         qobj = QueueObject(
-            "https://yt.com/v=1", "Song", mock_author, uploader="Original"
+            webpage_url="https://yt.com/v=1",
+            title="Song",
+            requester=mock_author,
+            uploader="Original",
         )
-        _enrich_queueobject(qobj, {"uploader": "New Channel"})
+        qobj = _enrich_queueobject(qobj, {"uploader": "New Channel"})
         assert qobj.uploader == "Original"
 
     def test_handles_missing_keys_gracefully(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/v=1", "Song", mock_author)
-        _enrich_queueobject(qobj, {})
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song", requester=mock_author
+        )
+        qobj = _enrich_queueobject(qobj, {})
         assert qobj.duration is None
         assert qobj.uploader is None
         assert qobj.thumbnail is None
 
     def test_sets_thumbnail_when_none(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/v=1", "Song", mock_author)
-        _enrich_queueobject(qobj, {"thumbnail": "https://img.yt.com/x.jpg"})
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song", requester=mock_author
+        )
+        qobj = _enrich_queueobject(qobj, {"thumbnail": "https://img.yt.com/x.jpg"})
         assert qobj.thumbnail == "https://img.yt.com/x.jpg"
 
     def test_does_not_overwrite_existing_thumbnail(
         self, mock_author: MagicMock
     ) -> None:
         qobj = QueueObject(
-            "https://yt.com/v=1",
-            "Song",
-            mock_author,
+            webpage_url="https://yt.com/v=1",
+            title="Song",
+            requester=mock_author,
             thumbnail="https://img.yt.com/original.jpg",
         )
-        _enrich_queueobject(qobj, {"thumbnail": "https://img.yt.com/new.jpg"})
+        qobj = _enrich_queueobject(qobj, {"thumbnail": "https://img.yt.com/new.jpg"})
         assert qobj.thumbnail == "https://img.yt.com/original.jpg"
 
     def test_duration_cast_to_int(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/v=1", "Song", mock_author)
-        _enrich_queueobject(qobj, {"duration": 180.7})
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=1", title="Song", requester=mock_author
+        )
+        qobj = _enrich_queueobject(qobj, {"duration": 180.7})
         assert qobj.duration == 180
         assert isinstance(qobj.duration, int)
 
@@ -667,7 +678,7 @@ class TestYTSource:
                 mock_ctx.author,
                 "ytsearch:test song",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -692,7 +703,7 @@ class TestYTSource:
                 mock_ctx.author,
                 "ytsearch:test song",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -707,7 +718,7 @@ class TestYTSource:
                     mock_ctx.author,
                     "ytsearch:nothing",
                     query_source="youtube.com",
-                    analytics=_ANALYTICS,
+                    **_ANALYTICS,
                     user_input=None,
                     source_id="",
                     collection_id="",
@@ -736,7 +747,7 @@ class TestYTSource:
                     mock_ctx.author,
                     url,
                     query_source="youtube.com",
-                    analytics=_ANALYTICS,
+                    **_ANALYTICS,
                     user_input=None,
                     source_id="",
                     collection_id="",
@@ -759,7 +770,7 @@ class TestYTSource:
                     mock_ctx.author,
                     "ytsearch:test",
                     query_source="youtube.com",
-                    analytics=_ANALYTICS,
+                    **_ANALYTICS,
                     user_input=None,
                     source_id="",
                     collection_id="",
@@ -791,7 +802,7 @@ class TestYTSource:
                 mock_ctx.author,
                 "ytsearch:test",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -823,7 +834,7 @@ class TestYTSource:
                 mock_ctx.author,
                 "ytsearch:test",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -845,7 +856,7 @@ class TestYTSource:
                 mock_ctx.author,
                 "my search query",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -872,7 +883,7 @@ class TestYTSource:
             "cached search",
             redis=fake_redis,
             query_source="youtube.com",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=None,
             source_id="",
             collection_id="",
@@ -900,7 +911,7 @@ class TestYTSource:
             "cached search",
             redis=fake_redis,
             query_source="youtube.com",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=None,
             source_id="",
             collection_id="",
@@ -923,7 +934,7 @@ class TestYTSource:
                 "some search",
                 redis=fake_redis,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -934,7 +945,7 @@ class TestYTSource:
             "some search",
             redis=fake_redis,
             query_source="youtube.com",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=None,
             source_id="",
             collection_id="",
@@ -953,7 +964,7 @@ class TestYTSource:
                 "https://yt.com/watch?v=ts_test",
                 ts=45,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -974,7 +985,7 @@ class TestYTSource:
                 "https://yt.com/v=dl",
                 download=True,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1012,13 +1023,14 @@ class TestYTPlaylistAnalytics:
                 "https://yt.com/playlist?list=X",
                 mock_ctx.author,
                 query_source="youtube.com",
-                analytics=Analytics(queued_at=1752529000.5, queue_position=2),
+                queued_at=1752529000.5,
+                queue_position=2,
                 user_input="https://yt.com/playlist?list=PL1",
                 collection_id="",
             )
         tracks = playlist.tracks
-        assert [t.analytics.queue_position for t in tracks] == [2, 3, 4]
-        assert all(t.analytics.queued_at == 1752529000.5 for t in tracks)
+        assert [t.queue_position for t in tracks] == [2, 3, 4]
+        assert all(t.queued_at == 1752529000.5 for t in tracks)
         assert all(t.query_source == "youtube.com" for t in tracks)
 
     async def test_skipped_entries_leave_no_gap_in_the_positions(
@@ -1036,14 +1048,14 @@ class TestYTPlaylistAnalytics:
                 "https://yt.com/playlist?list=X",
                 mock_ctx.author,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input="https://yt.com/playlist?list=PL1",
                 collection_id="",
             )
         tracks = playlist.tracks
         assert [t.title for t in tracks] == ["Ta", "Tb", "Tc"]
         assert playlist.unavailable == 2
-        assert [t.analytics.queue_position for t in tracks] == [0, 1, 2]
+        assert [t.queue_position for t in tracks] == [0, 1, 2]
 
 
 class TestExtractSingleflight:
@@ -1384,7 +1396,7 @@ class TestSearchEntrySelection:
                 mock_ctx.author,
                 "some song",
                 query_source="search",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input="some song",
                 source_id="",
                 collection_id="",
@@ -1424,6 +1436,130 @@ class TestSearchEntrySelection:
         assert result.title == "First"
 
 
+class TestYTSourceTermLadder:
+    """A Spotify track resolves through its ISRC first and its title second. The
+    fallback exists because an ISRC finds nothing at all for anything the label
+    never uploaded an art track for."""
+
+    _FOUND = {
+        "webpage_url": "https://www.youtube.com/watch?v=art",
+        "title": "Shape of You",
+        "url": "https://cdn/art",
+        "duration": 234,
+    }
+
+    @staticmethod
+    def _answers(mapping: dict[str, Any]) -> Any:
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            return mapping.get(search)
+
+        return extract
+
+    async def test_the_isrc_search_resolves_and_the_title_is_never_asked(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        asked: list[str] = []
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            asked.append(search)
+            return self._FOUND
+
+        with patch("src.youtube._extract_for_source", new=extract):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:Shape of You Ed Sheeran",
+                query_source="spotify",
+                **_ANALYTICS,
+                user_input=None,
+                isrc="GBAHS1600463",
+                source_id="",
+                collection_id="",
+            )
+
+        assert asked == ['ytsearch:"GBAHS1600463"']
+        assert result.duration == 234
+
+    async def test_an_isrc_that_finds_nothing_falls_through_to_the_title(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        asked: list[str] = []
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            asked.append(search)
+            return None if search.startswith('ytsearch:"') else self._FOUND
+
+        with patch("src.youtube._extract_for_source", new=extract):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:Shape of You Ed Sheeran",
+                query_source="spotify",
+                **_ANALYTICS,
+                user_input=None,
+                isrc="GBAHS1600463",
+                source_id="",
+                collection_id="",
+            )
+
+        assert asked == [
+            'ytsearch:"GBAHS1600463"',
+            "ytsearch:Shape of You Ed Sheeran",
+        ]
+        assert result.title == "Shape of You"
+
+    async def test_the_last_term_raises_what_it_always_raised(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """The ladder swallows a miss only while it has somewhere to go. The
+        caller's error path is unchanged."""
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            return None
+
+        with (
+            patch("src.youtube._extract_for_source", new=extract),
+            pytest.raises(Exception, match="Could not find song"),
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:nothing at all",
+                query_source="spotify",
+                **_ANALYTICS,
+                user_input=None,
+                isrc="GBAHS1600463",
+                source_id="",
+                collection_id="",
+            )
+
+    async def test_each_term_caches_under_its_own_key(
+        self, mock_ctx: MagicMock, fake_redis: Any
+    ) -> None:
+        """The fallback is spent once per track per TTL: the second play reads the
+        title term's entry rather than re-asking for the ISRC."""
+        calls: list[str] = []
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            calls.append(search)
+            return None if search.startswith('ytsearch:"') else self._FOUND
+
+        with patch("src.youtube._extract_for_source", new=extract):
+            for _ in range(2):
+                await YTDL.yt_source(
+                    mock_ctx.author,
+                    "ytsearch:Shape of You Ed Sheeran",
+                    query_source="spotify",
+                    **_ANALYTICS,
+                    user_input=None,
+                    isrc="GBAHS1600463",
+                    redis=fake_redis,
+                    source_id="",
+                    collection_id="",
+                )
+
+        # The ISRC miss is not cached — only a resolve writes an entry — so it is
+        # re-asked, and the title term is not.
+        assert calls.count("ytsearch:Shape of You Ed Sheeran") == 1
+
+
 class TestYTSourceUnifiedExtraction:
     """The unified single-extraction play path: one stream-opts yt-dlp call
     populates both the ytdl:source and ytdl:stream
@@ -1443,7 +1579,7 @@ class TestYTSourceUnifiedExtraction:
                 mock_ctx.author,
                 "https://yt.com/watch?v=direct",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1471,7 +1607,7 @@ class TestYTSourceUnifiedExtraction:
                 mock_ctx.author,
                 "some song",
                 query_source="ytsearch",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1492,7 +1628,7 @@ class TestYTSourceUnifiedExtraction:
                 "unified search",
                 redis=fake_redis,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1530,7 +1666,7 @@ class TestYTSourceUnifiedExtraction:
                     "ytsearch:Fantasy Snow Strippers",
                     redis=fake_redis,
                     query_source="youtube.com",
-                    analytics=_ANALYTICS,
+                    **_ANALYTICS,
                     user_input=None,
                     flat=flat,
                     source_id="",
@@ -1564,7 +1700,7 @@ class TestYTSourceUnifiedExtraction:
                     "odd",
                     redis=fake_redis,
                     query_source="youtube.com",
-                    analytics=_ANALYTICS,
+                    **_ANALYTICS,
                     user_input=None,
                     source_id="",
                     collection_id="",
@@ -1583,7 +1719,7 @@ class TestYTSourceUnifiedExtraction:
                 "prefetch noop search",
                 redis=fake_redis,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1606,7 +1742,7 @@ class TestYTSourceUnifiedExtraction:
                 "dead probe search",
                 redis=fake_redis,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1635,7 +1771,7 @@ class TestYTSourceUnifiedExtraction:
                 "https://soundcloud.com/artist/track",
                 redis=fake_redis,
                 query_source="soundcloud.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1658,7 +1794,7 @@ class TestYTSourceUnifiedExtraction:
                 mock_ctx.author,
                 "no redis search",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1676,7 +1812,7 @@ class TestYTSourceUnifiedExtraction:
                 mock_ctx.author,
                 "metadata search",
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -1688,7 +1824,11 @@ class TestYTSourceUnifiedExtraction:
 
 class TestYTStreamRuntimeError:
     async def test_raises_when_extract_returns_none(self, mock_ctx: MagicMock) -> None:
-        qobj = QueueObject("https://yt.com/v=none", "None Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=none",
+            title="None Song",
+            requester=mock_ctx.author,
+        )
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         with patch("src.youtube._ytdlp_extract", return_value=None):
@@ -1702,7 +1842,9 @@ class TestYTStream:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
         )
 
         with (
@@ -1722,7 +1864,9 @@ class TestYTStream:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
         )
 
         captured_options = {}
@@ -1759,7 +1903,10 @@ class TestYTStream:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author, ts=90
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
+            ts=90,
         )
 
         captured_options = {}
@@ -1795,7 +1942,10 @@ class TestYTStream:
         that costs an Opus pre-skip packet for nothing, and made "no seek" and "seek
         to zero" two different code paths."""
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author, ts=0
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
+            ts=0,
         )
         captured: dict[str, str] = {}
 
@@ -1829,7 +1979,10 @@ class TestYTStream:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author, ts=90
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
+            ts=90,
         )
 
         with (
@@ -1847,7 +2000,9 @@ class TestYTStream:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test", "Test Song", mock_ctx.author
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
         )
 
         with (
@@ -1869,10 +2024,11 @@ class TestYTStream:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test",
-            "Test Song",
-            mock_ctx.author,
-            analytics=Analytics(queued_at=1752529000.5, queue_position=4),
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
+            queued_at=1752529000.5,
+            queue_position=4,
         )
 
         with (
@@ -1881,8 +2037,8 @@ class TestYTStream:
         ):
             result = await YTDL.yt_stream(qobj, channel)
 
-        assert result.analytics.queued_at == 1752529000.5
-        assert result.analytics.queue_position == 4
+        assert result.queued_at == 1752529000.5
+        assert result.queue_position == 4
 
 
 class TestStreamUrlTtl:
@@ -1954,7 +2110,9 @@ class TestRevokedStreamUrl:
         # The cached URL is dead; the freshly extracted replacement plays.
         playable_urls.side_effect = [StreamProbe.DEAD, StreamProbe.PLAYABLE]
         fresh = _fake_ytdl_data(webpage_url=webpage_url, title="Fresh Song")
-        qobj = QueueObject(webpage_url, "Revoked Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Revoked Song", requester=mock_ctx.author
+        )
         channel = AsyncMock(spec=discord.TextChannel)
 
         with (
@@ -1983,7 +2141,9 @@ class TestRevokedStreamUrl:
         # Probe blocked on the cached URL; the replacement's edge answers.
         playable_urls.side_effect = [StreamProbe.UNCONFIRMED, StreamProbe.PLAYABLE]
         fresh = _fake_ytdl_data(webpage_url=webpage_url, title="Fresh Edge")
-        qobj = QueueObject(webpage_url, "Stuck Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Stuck Song", requester=mock_ctx.author
+        )
         channel = AsyncMock(spec=discord.TextChannel)
 
         with (
@@ -2007,7 +2167,9 @@ class TestRevokedStreamUrl:
         probes keep failing, which multiplies extraction load against YouTube."""
         webpage_url = "https://yt.com/v=unprobeable"
         playable_urls.return_value = StreamProbe.UNCONFIRMED
-        qobj = QueueObject(webpage_url, "Unprobeable Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Unprobeable Song", requester=mock_ctx.author
+        )
         channel = AsyncMock(spec=discord.TextChannel)
 
         with (
@@ -2035,7 +2197,9 @@ class TestRevokedStreamUrl:
         webpage_url = "https://yt.com/v=always_dead"
         await self._cache(fake_redis, webpage_url)
         playable_urls.return_value = StreamProbe.DEAD
-        qobj = QueueObject(webpage_url, "Dead Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Dead Song", requester=mock_ctx.author
+        )
         channel = AsyncMock(spec=discord.TextChannel)
 
         with (
@@ -2055,7 +2219,9 @@ class TestRevokedStreamUrl:
     ) -> None:
         """prefetch_stream must not cache a URL that is already dead."""
         webpage_url = "https://yt.com/v=prefetch_dead"
-        qobj = QueueObject(webpage_url, "Prefetch Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Prefetch Song", requester=mock_ctx.author
+        )
 
         with (
             patch(
@@ -2079,7 +2245,9 @@ class TestRevokedStreamUrl:
         long enough to keep the cache working through a blip, short enough that a wrong
         entry cannot hold a song down."""
         webpage_url = "https://yt.com/v=prefetch_unconfirmed"
-        qobj = QueueObject(webpage_url, "Prefetch Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Prefetch Song", requester=mock_ctx.author
+        )
 
         with (
             patch(
@@ -2109,7 +2277,9 @@ class TestRevokedStreamUrl:
         playable_urls.side_effect = [StreamProbe.UNCONFIRMED, StreamProbe.PLAYABLE]
         # No `expire` -> _stream_url_ttl returns None -> nothing is cached for it.
         fresh = _fake_ytdl_data(webpage_url=webpage_url, url="https://cdn/no-expiry")
-        qobj = QueueObject(webpage_url, "Drop", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Drop", requester=mock_ctx.author
+        )
 
         with (
             patch("src.youtube._ytdlp_extract", return_value=fresh),
@@ -2133,7 +2303,9 @@ class TestRevokedStreamUrl:
             StreamProbe.UNCONFIRMED,  # cached entry: free drop
             StreamProbe.PLAYABLE,  # the one real extraction still gets its chance
         ]
-        qobj = QueueObject(webpage_url, "Budget", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Budget", requester=mock_ctx.author
+        )
 
         with (
             patch(
@@ -2163,7 +2335,9 @@ class TestRevokedStreamUrl:
             StreamProbe.DEAD,  # unused at budget 1; keeps a raised budget failing on
             # the call-count assertion rather than on an exhausted mock
         ]
-        qobj = QueueObject(webpage_url, "Exhausted", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Exhausted", requester=mock_ctx.author
+        )
 
         with (
             patch(
@@ -2197,7 +2371,9 @@ class TestRevokedStreamUrl:
             StreamProbe.DEAD,  # first real extraction
             StreamProbe.PLAYABLE,  # the raised budget buys a second, and it wins
         ]
-        qobj = QueueObject(webpage_url, "Dial", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Dial", requester=mock_ctx.author
+        )
 
         with (
             patch(
@@ -2226,7 +2402,9 @@ class TestRevokedStreamUrl:
             await _probe_stream_url("https://anything")
         assert probe_path_looks_broken()
 
-        qobj = QueueObject(webpage_url, "Streak", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Streak", requester=mock_ctx.author
+        )
         with (
             patch("src.youtube._ytdlp_extract") as mock_extract,
             patch.object(discord.FFmpegOpusAudio, "__init__", new=noop_ffmpeg_init),
@@ -2256,7 +2434,9 @@ class TestRevokedStreamUrl:
         webpage_url = "https://yt.com/v=prefetch_noreextract"
         await self._cache(fake_redis, webpage_url, title="Cached Original")
         playable_urls.return_value = StreamProbe.UNCONFIRMED
-        qobj = QueueObject(webpage_url, "Prefetch", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Prefetch", requester=mock_ctx.author
+        )
 
         with (
             patch("src.youtube._ytdlp_extract") as mock_extract,
@@ -2371,7 +2551,9 @@ class TestRevokedStreamUrl:
         can be dropped or misnamed with every behavioural test still green."""
         webpage_url = "https://yt.com/v=span_attr"
         playable_urls.return_value = StreamProbe.UNCONFIRMED
-        qobj = QueueObject(webpage_url, "Span", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Span", requester=mock_ctx.author
+        )
         attrs: dict[str, Any] = {}
         span = MagicMock()
         span.set_attribute = lambda k, v: attrs.__setitem__(k, v)
@@ -2400,7 +2582,9 @@ class TestRevokedStreamUrl:
         everything because probes are failing" is indistinguishable in a trace from
         "uncacheable, no usable expiry" and from a revoked URL."""
         webpage_url = "https://yt.com/v=span_prefetch"
-        qobj = QueueObject(webpage_url, "SpanPrefetch", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="SpanPrefetch", requester=mock_ctx.author
+        )
         attrs: dict[str, Any] = {}
         span = MagicMock()
         span.set_attribute = lambda k, v: attrs.__setitem__(k, v)
@@ -2431,7 +2615,9 @@ class TestRevokedStreamUrl:
         Dropping it on this path would silence it with no other symptom."""
         webpage_url = "https://yt.com/v=fmt_unconfirmed"
         playable_urls.return_value = StreamProbe.UNCONFIRMED
-        qobj = QueueObject(webpage_url, "Fmt", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Fmt", requester=mock_ctx.author
+        )
 
         with (
             patch(
@@ -2459,7 +2645,9 @@ class TestRevokedStreamUrl:
         playable_urls.return_value = cast(
             StreamProbe, SimpleNamespace(value="not-a-verdict")
         )
-        qobj = QueueObject(webpage_url, "Bogus", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Bogus", requester=mock_ctx.author
+        )
 
         with (
             patch(
@@ -2537,7 +2725,9 @@ class TestCandidateLadderWalk:
     async def _play(
         self, fake_redis: aioredis.Redis, webpage_url: str, author: Any, **kwargs: Any
     ) -> YTDL:
-        qobj = QueueObject(webpage_url, "Laddered Song", author)
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Laddered Song", requester=author
+        )
         with patch.object(discord.FFmpegOpusAudio, "__init__", new=noop_ffmpeg_init):
             return await YTDL.yt_stream(
                 qobj, AsyncMock(spec=discord.TextChannel), redis=fake_redis, **kwargs
@@ -2571,7 +2761,8 @@ class TestCandidateLadderWalk:
 
         with patch("src.youtube._extract_once", new=AsyncMock(return_value=shared)):
             resolved = await YTDL._resolve_playable_stream(
-                QueueObject(url, "Shared", mock_ctx.author), fake_redis
+                QueueObject(webpage_url=url, title="Shared", requester=mock_ctx.author),
+                fake_redis,
             )
 
         assert resolved.get("format_id") == "140"
@@ -2596,9 +2787,9 @@ class TestCandidateLadderWalk:
         ]  # 140, walked first, is healthy
 
         qobj = QueueObject(
-            url,
-            "Laddered Song",
-            mock_ctx.author,
+            webpage_url=url,
+            title="Laddered Song",
+            requester=mock_ctx.author,
             failed_format_ids=frozenset({"251"}),
         )
         with (
@@ -2772,7 +2963,10 @@ class TestCandidateLadderWalk:
         playable_urls.return_value = StreamProbe.PLAYABLE
 
         qobj = QueueObject(
-            url, "Retrying Song", mock_ctx.author, failed_format_ids=frozenset({"251"})
+            webpage_url=url,
+            title="Retrying Song",
+            requester=mock_ctx.author,
+            failed_format_ids=frozenset({"251"}),
         )
         with patch.object(discord.FFmpegOpusAudio, "__init__", new=noop_ffmpeg_init):
             song = await YTDL.yt_stream(
@@ -2792,7 +2986,10 @@ class TestCandidateLadderWalk:
         playable_urls.return_value = StreamProbe.PLAYABLE
 
         qobj = QueueObject(
-            url, "Single Format", mock_ctx.author, failed_format_ids=frozenset({"251"})
+            webpage_url=url,
+            title="Single Format",
+            requester=mock_ctx.author,
+            failed_format_ids=frozenset({"251"}),
         )
         with patch.object(discord.FFmpegOpusAudio, "__init__", new=noop_ffmpeg_init):
             song = await YTDL.yt_stream(
@@ -2864,7 +3061,11 @@ class TestStreamCache:
             orjson.dumps(cached_data),
             ex=3600,
         )
-        qobj = QueueObject("https://yt.com/v=cache_hit", "Cached Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=cache_hit",
+            title="Cached Song",
+            requester=mock_ctx.author,
+        )
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
 
@@ -2883,7 +3084,11 @@ class TestStreamCache:
             webpage_url="https://yt.com/v=cache_miss",
             title="Miss Song",
         )
-        qobj = QueueObject("https://yt.com/v=cache_miss", "Miss Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=cache_miss",
+            title="Miss Song",
+            requester=mock_ctx.author,
+        )
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
 
@@ -2902,7 +3107,11 @@ class TestStreamCache:
         fake_data = _fake_ytdl_data(webpage_url="https://yt.com/v=err")
         bad_redis = AsyncMock()
         bad_redis.get = AsyncMock(side_effect=ConnectionError("Redis down"))
-        qobj = QueueObject("https://yt.com/v=err", "Error Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=err",
+            title="Error Song",
+            requester=mock_ctx.author,
+        )
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
 
@@ -2988,7 +3197,11 @@ class TestStreamExtractionSingleflight:
             await gate.wait()
             return _fake_ytdl_data(webpage_url="https://yt.com/v=race")
 
-        qobj = QueueObject("https://yt.com/v=race", "Raced Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=race",
+            title="Raced Song",
+            requester=mock_ctx.author,
+        )
         with patch("src.youtube._run_extract", new=_slow):
             tasks = [
                 asyncio.create_task(YTDL.prefetch_stream(qobj, redis=fake_redis)),
@@ -3022,7 +3235,11 @@ class TestStreamExtractionSingleflight:
             tasks = [
                 asyncio.create_task(
                     YTDL.prefetch_stream(
-                        QueueObject(f"https://yt.com/v=s{i}", "Song", mock_ctx.author),
+                        QueueObject(
+                            webpage_url=f"https://yt.com/v=s{i}",
+                            title="Song",
+                            requester=mock_ctx.author,
+                        ),
                         redis=fake_redis,
                     )
                 )
@@ -3036,43 +3253,60 @@ class TestStreamExtractionSingleflight:
 
 
 class TestPrefetchStream:
-    """Its bool is a gate, not a hint: _interject_flow stops what is already
-    playing, so a head this could not extract must not get that far. Anything
-    unprovable answers True — the bot plays without Redis."""
+    """Its answer is a gate, not a hint: None means an extraction was tried and
+    produced nothing, and _interject_flow stops what is already playing, so a
+    head it could not extract must not get that far. Anything unprovable answers
+    with the item — the bot plays without Redis."""
 
     async def test_a_failed_extraction_reports_not_warmed(
         self, mock_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         from src.youtube import ExtractionError
 
-        qobj = QueueObject("https://yt.com/v=pfg1", "Boom", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pfg1", title="Boom", requester=mock_ctx.author
+        )
         with patch("src.youtube._ytdlp_extract", side_effect=ExtractionError("nope")):
-            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is False
+            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is None
 
     async def test_an_empty_extraction_reports_not_warmed(
         self, mock_ctx: MagicMock, fake_redis: Redis
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=pfg2", "Nothing", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pfg2",
+            title="Nothing",
+            requester=mock_ctx.author,
+        )
         with patch("src.youtube._ytdlp_extract", return_value=None):
-            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is False
+            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is None
 
     async def test_a_warmed_song_reports_warmed(
         self, mock_ctx: MagicMock, fake_redis: Redis
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=pfg3", "Fine", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pfg3", title="Fine", requester=mock_ctx.author
+        )
         data = _fake_ytdl_data(webpage_url="https://yt.com/v=pfg3", title="Fine")
         with patch("src.youtube._ytdlp_extract", return_value=data):
-            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is True
+            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is not None
 
     async def test_no_redis_reports_warmed(self, mock_ctx: MagicMock) -> None:
         """Nothing to warm and nothing provable — not a "not playable" answer."""
-        qobj = QueueObject("https://yt.com/v=pfg4", "No Redis", mock_ctx.author)
-        assert await YTDL.prefetch_stream(qobj, redis=None) is True
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pfg4",
+            title="No Redis",
+            requester=mock_ctx.author,
+        )
+        assert await YTDL.prefetch_stream(qobj, redis=None) is qobj
 
     async def test_an_already_cached_song_reports_warmed(
         self, mock_ctx: MagicMock, fake_redis: Redis
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=pfg5", "Cached", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pfg5",
+            title="Cached",
+            requester=mock_ctx.author,
+        )
         await fake_redis.set(
             "ytdl:stream:https://yt.com/v=pfg5",
             orjson.dumps(
@@ -3080,7 +3314,7 @@ class TestPrefetchStream:
             ),
         )
         with patch("src.youtube._ytdlp_extract") as extract:
-            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is True
+            assert await YTDL.prefetch_stream(qobj, redis=fake_redis) is not None
         extract.assert_not_called()
 
     async def test_populates_cache_on_miss(
@@ -3090,7 +3324,11 @@ class TestPrefetchStream:
         fake_data = _fake_ytdl_data(
             webpage_url="https://yt.com/v=pf1", title="Prefetch Song"
         )
-        qobj = QueueObject("https://yt.com/v=pf1", "Prefetch Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pf1",
+            title="Prefetch Song",
+            requester=mock_ctx.author,
+        )
 
         with patch(
             "src.youtube._ytdlp_extract", return_value=fake_data
@@ -3104,7 +3342,11 @@ class TestPrefetchStream:
 
     async def test_no_op_when_redis_none(self, mock_ctx: MagicMock) -> None:
         """prefetch_stream returns immediately when redis is None — no exception."""
-        qobj = QueueObject("https://yt.com/v=pf2", "No Redis", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pf2",
+            title="No Redis",
+            requester=mock_ctx.author,
+        )
         with patch("src.youtube._ytdlp_extract") as mock_extract:
             await YTDL.prefetch_stream(qobj, redis=None)
         mock_extract.assert_not_called()
@@ -3119,7 +3361,11 @@ class TestPrefetchStream:
             orjson.dumps(fake_data),
             ex=3600,
         )
-        qobj = QueueObject("https://yt.com/v=pf3", "Already Cached", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pf3",
+            title="Already Cached",
+            requester=mock_ctx.author,
+        )
         with patch("src.youtube._ytdlp_extract") as mock_extract:
             await YTDL.prefetch_stream(qobj, redis=fake_redis)
         mock_extract.assert_not_called()
@@ -3133,7 +3379,11 @@ class TestPrefetchStream:
         shape the code can no longer produce."""
         from src.youtube import ExtractionError
 
-        qobj = QueueObject("https://yt.com/v=pf4", "Error Song", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pf4",
+            title="Error Song",
+            requester=mock_ctx.author,
+        )
         with patch(
             "src.youtube._ytdlp_extract",
             side_effect=ExtractionError(
@@ -3156,7 +3406,11 @@ class TestPrefetchStream:
             url=f"https://r2.googlevideo.com/stream?expire={soon}",
             webpage_url="https://yt.com/v=pf5",
         )
-        qobj = QueueObject("https://yt.com/v=pf5", "Nearly Expired", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=pf5",
+            title="Nearly Expired",
+            requester=mock_ctx.author,
+        )
         with patch("src.youtube._ytdlp_extract", return_value=fake_data):
             await YTDL.prefetch_stream(qobj, redis=fake_redis)
         cached = await fake_redis.get("ytdl:stream:https://yt.com/v=pf5")
@@ -3206,7 +3460,11 @@ class TestOpusPassthrough:
             patch.object(discord.FFmpegOpusAudio, "__init__", new=capture_init),
         ):
             await YTDL.yt_stream(
-                QueueObject("https://yt.com/v=x", "Song", MagicMock()),
+                QueueObject(
+                    webpage_url="https://yt.com/v=x",
+                    title="Song",
+                    requester=MagicMock(),
+                ),
                 AsyncMock(spec=discord.TextChannel),
                 volume=volume,
             )
@@ -3313,9 +3571,9 @@ class TestYTStreamCarriedFields:
         search entry's ytsearch is a title this code generated."""
         song = await self._stream(
             QueueObject(
-                "https://www.youtube.com/watch?v=test",
-                "Test Song",
-                mock_ctx.author,
+                webpage_url="https://www.youtube.com/watch?v=test",
+                title="Test Song",
+                requester=mock_ctx.author,
                 user_input="https://open.spotify.com/album/abc",
             )
         )
@@ -3327,9 +3585,9 @@ class TestYTStreamCarriedFields:
         still-queued song — deleting it, with no error."""
         song = await self._stream(
             QueueObject(
-                "https://www.youtube.com/watch?v=test",
-                "Test Song",
-                mock_ctx.author,
+                webpage_url="https://www.youtube.com/watch?v=test",
+                title="Test Song",
+                requester=mock_ctx.author,
                 persisted=False,
             )
         )
@@ -3339,9 +3597,9 @@ class TestYTStreamCarriedFields:
         """The loop reads both off the PLAYING song to decide whether to retry."""
         song = await self._stream(
             QueueObject(
-                "https://www.youtube.com/watch?v=test",
-                "Test Song",
-                mock_ctx.author,
+                webpage_url="https://www.youtube.com/watch?v=test",
+                title="Test Song",
+                requester=mock_ctx.author,
                 stream_attempts=2,
                 failed_format_ids=frozenset({"251"}),
             )
@@ -3356,9 +3614,9 @@ class TestYTStreamInterjectionFlags:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test",
-            "Test Song",
-            mock_ctx.author,
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
             ts=90,
             is_resume=True,
             start_paused=True,
@@ -3387,9 +3645,9 @@ class TestYTStreamInterjectionFlags:
         channel = AsyncMock(spec=discord.TextChannel)
         channel.send = AsyncMock()
         qobj = QueueObject(
-            "https://www.youtube.com/watch?v=test",
-            "Test Song",
-            mock_ctx.author,
+            webpage_url="https://www.youtube.com/watch?v=test",
+            title="Test Song",
+            requester=mock_ctx.author,
             ts=151,
             is_resume=is_resume,
         )
@@ -3732,6 +3990,101 @@ class TestSearchEntryPicker:
         """An all-playlist result used to IndexError inside the diagnostic."""
         assert select_search_entry(cast(Any, [{"_type": "playlist"}, None])) is None
 
+    # "Shape of You" as YouTube answers it: the music video first, two re-uploads
+    # of the album master behind it. Spotify says 233 s.
+    _SHAPE_OF_YOU = [
+        {"_type": "video", "id": "video", "duration": 264, "url": "https://v"},
+        {"_type": "video", "id": "lyrics-a", "duration": 232},
+        {"_type": "video", "id": "lyrics-b", "duration": 234, "url": "https://b"},
+    ]
+
+    def test_a_known_length_beats_youtubes_ranking(self) -> None:
+        """The music video leads the result and is 31 s long in dialogue. Both
+        re-uploads tie on |delta| = 1, so the tie-break is the existing rule — the
+        first entry carrying a URL."""
+        chosen = select_search_entry(
+            cast(Any, self._SHAPE_OF_YOU), expected_duration=233
+        )
+        assert chosen is not None and chosen.get("id") == "lyrics-b"
+
+    def test_without_a_length_the_ranking_stands(self) -> None:
+        chosen = select_search_entry(cast(Any, self._SHAPE_OF_YOU))
+        assert chosen is not None and chosen.get("id") == "video"
+
+    def test_an_entry_outside_the_tie_window_loses_to_a_closer_one(self) -> None:
+        entries = [
+            {"_type": "video", "id": "far", "duration": 264, "url": "https://far"},
+            {"_type": "video", "id": "near", "duration": 230, "url": "https://near"},
+        ]
+        chosen = select_search_entry(cast(Any, entries), expected_duration=233)
+        assert chosen is not None and chosen.get("id") == "near"
+
+    def test_entries_with_no_length_are_out_of_the_comparison(self) -> None:
+        entries = [
+            {"_type": "video", "id": "unknown", "url": "https://u"},
+            {"_type": "video", "id": "known", "duration": 233, "url": "https://k"},
+        ]
+        chosen = select_search_entry(cast(Any, entries), expected_duration=233)
+        assert chosen is not None and chosen.get("id") == "known"
+
+    def test_a_result_where_nothing_carries_a_length_still_plays(self) -> None:
+        """A live entry, or an extractor that reports none: the length cannot
+        choose, so the ranking does rather than the search failing."""
+        entries = [
+            {"_type": "video", "id": "a", "url": "https://a"},
+            {"_type": "video", "id": "b", "url": "https://b"},
+        ]
+        chosen = select_search_entry(cast(Any, entries), expected_duration=233)
+        assert chosen is not None and chosen.get("id") == "a"
+
+
+class TestSearchTerms:
+    """Which terms one ask resolves through, in order. The ISRC finds the album
+    recording where a title finds the music video; the widening that lets a length
+    choose is flat-only, because a processed search extracts every entry."""
+
+    def test_an_isrc_leads_and_the_title_follows(self) -> None:
+        assert _search_terms(
+            "ytsearch:Shape of You Ed Sheeran",
+            isrc="GBAHS1600463",
+            expected_duration=None,
+            flat=False,
+        ) == [
+            ("isrc", 'ytsearch:"GBAHS1600463"'),
+            ("title", "ytsearch:Shape of You Ed Sheeran"),
+        ]
+
+    def test_without_an_isrc_the_title_is_the_only_term(self) -> None:
+        assert _search_terms(
+            "ytsearch:a song", isrc=None, expected_duration=None, flat=False
+        ) == [("title", "ytsearch:a song")]
+
+    def test_a_known_length_widens_the_flat_search(self) -> None:
+        """One search POST answers with three results for what one costs; a
+        PROCESSED one would extract all three."""
+        assert _search_terms(
+            "ytsearch:a song", isrc=None, expected_duration=200, flat=True
+        ) == [("title_matched", "ytsearch3:a song")]
+
+    def test_the_processed_path_keeps_one_result(self) -> None:
+        assert _search_terms(
+            "ytsearch:a song", isrc=None, expected_duration=200, flat=False
+        ) == [("title", "ytsearch:a song")]
+
+    def test_a_link_is_never_widened(self) -> None:
+        """`ytsearch3:https://...` is a search for the text of a URL."""
+        link = "https://www.youtube.com/watch?v=abc"
+        assert _search_terms(link, isrc=None, expected_duration=200, flat=True) == [
+            ("title", link)
+        ]
+
+    def test_an_unprefixed_term_is_widened_too(self) -> None:
+        """A Spotify track link resolves through a bare term — `default_search`
+        makes it a search — so the prefix has to be added, not replaced."""
+        assert _search_terms(
+            "Shape of You Ed Sheeran", isrc=None, expected_duration=233, flat=True
+        ) == [("title_matched", "ytsearch3:Shape of You Ed Sheeran")]
+
 
 class TestFlatEntryMapper:
     """_queue_object_from_flat_entry turns one search entry into a queue card, or
@@ -3756,7 +4109,7 @@ class TestFlatEntryMapper:
             self._entry(**overrides),
             mock_ctx.author,
             query_source="search",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input="take on me",
             source_id="",
             collection_id="",
@@ -3771,7 +4124,7 @@ class TestFlatEntryMapper:
         assert qobj.thumbnail == "https://i.ytimg.com/vi/x/hq720.jpg"
         assert qobj.user_input == "take on me"
         assert qobj.query_source == "search"
-        assert qobj.analytics is _ANALYTICS
+        assert ask_of(qobj) == _ANALYTICS
 
     def test_webpage_url_is_derived_from_the_id_not_read_from_url(
         self, mock_ctx: MagicMock
@@ -3791,7 +4144,7 @@ class TestFlatEntryMapper:
             self._entry(),
             mock_ctx.author,
             query_source="search",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=None,
             ts=42,
             source_id="",
@@ -3859,7 +4212,7 @@ class TestFlatYtSource:
                 "ytsearch:flat song",
                 redis=fake_redis,
                 query_source="search",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 flat=True,
                 source_id="",
@@ -3911,7 +4264,7 @@ class TestFlatYtSource:
                 "ytsearch:warm",
                 redis=fake_redis,
                 query_source="search",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 flat=True,
                 source_id="",
@@ -3945,7 +4298,7 @@ class TestFlatYtSource:
                 "ytsearch:lofi radio",
                 redis=fake_redis,
                 query_source="search",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 flat=True,
                 source_id="",
@@ -3980,7 +4333,7 @@ class TestFlatYtSource:
             return _fake_ytdl_data(webpage_url="https://yt.com/v=shared")
 
         kwargs: dict[str, Any] = dict(
-            query_source="search", analytics=_ANALYTICS, user_input=None
+            query_source="search", **_ANALYTICS, user_input=None
         )
         with patch("src.youtube._run_extract", new=_slow):
             tasks = [
@@ -4025,7 +4378,7 @@ class TestFlatYtSource:
                     "https://nope.example/x",
                     redis=fake_redis,
                     query_source="nope.example",
-                    analytics=_ANALYTICS,
+                    **_ANALYTICS,
                     user_input=None,
                     flat=True,
                     source_id="",
@@ -4054,7 +4407,7 @@ class TestFlatYtSource:
                 "ytsearch:playable",
                 redis=fake_redis,
                 query_source="search",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 flat=True,
                 source_id="",
@@ -4099,7 +4452,7 @@ class TestTheStreamWarmIsSharedNotAwaited:
                 "slow probe search",
                 redis=fake_redis,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -4132,7 +4485,7 @@ class TestTheStreamWarmIsSharedNotAwaited:
                 "joined search",
                 redis=fake_redis,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -4146,7 +4499,7 @@ class TestTheStreamWarmIsSharedNotAwaited:
                 await asyncio.sleep(0)
             assert not prefetch.done()  # parked on the warm, not extracting
             release.set()
-            assert await prefetch is True
+            assert await prefetch is not None
         mock_extract.assert_not_called()
 
     async def test_the_warm_records_onto_a_span_that_is_still_open(
@@ -4202,7 +4555,7 @@ class TestTheStreamWarmIsSharedNotAwaited:
                 "cancelled search",
                 redis=fake_redis,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=None,
                 source_id="",
                 collection_id="",
@@ -4254,7 +4607,11 @@ class TestProbeReuse:
     async def test_a_recent_cache_hit_skips_the_play_time_probe(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=recent", "Recent", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=recent",
+            title="Recent",
+            requester=mock_ctx.author,
+        )
         cached = _fake_ytdl_data(
             webpage_url="https://yt.com/v=recent", probed_at=time.time()
         )
@@ -4272,9 +4629,9 @@ class TestProbeReuse:
         resolves. The stamp says the URL answered a probe; the play says the format
         produced no audio, and the play is what the retry is acting on."""
         qobj = QueueObject(
-            "https://yt.com/v=burned",
-            "Burned",
-            mock_ctx.author,
+            webpage_url="https://yt.com/v=burned",
+            title="Burned",
+            requester=mock_ctx.author,
             failed_format_ids=frozenset({"251"}),
         )
         cached = _fake_ytdl_data(
@@ -4291,7 +4648,9 @@ class TestProbeReuse:
     async def test_a_stale_stamp_is_probed_as_before(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
     ) -> None:
-        qobj = QueueObject("https://yt.com/v=old", "Old", mock_ctx.author)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=old", title="Old", requester=mock_ctx.author
+        )
         cached = _fake_ytdl_data(
             webpage_url="https://yt.com/v=old",
             probed_at=time.time() - youtube._PROBE_REUSE_SECS - 1,
@@ -4361,17 +4720,49 @@ class TestSourceCacheRevalidation:
         assert raw is not None
         return orjson.loads(raw)
 
-    async def _hit(self, ctx: MagicMock, redis: aioredis.Redis, query: str) -> Any:
+    async def _hit(
+        self,
+        ctx: MagicMock,
+        redis: aioredis.Redis,
+        query: str,
+        *,
+        flat: bool = False,
+        expected_duration: Optional[int] = None,
+    ) -> Any:
         return await YTDL.yt_source(
             ctx.author,
             query,
             redis=redis,
             query_source="search",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=None,
+            flat=flat,
+            expected_duration=expected_duration,
             source_id="",
             collection_id="",
         )
+
+    @staticmethod
+    def _ranked_video_first() -> dict[str, Any]:
+        """What YouTube answers for a hit single: the music video on top, the album
+        master below it."""
+        return {
+            "_type": "playlist",
+            "entries": [
+                {
+                    "id": "musicvideo",
+                    "title": "Shape of You [Official Video]",
+                    "duration": 264,
+                    "uploader": "Ed Sheeran",
+                },
+                {
+                    "id": "master",
+                    "title": "Shape of You",
+                    "duration": 234,
+                    "uploader": "Ed Sheeran",
+                },
+            ],
+        }
 
     def test_an_entry_with_no_stamp_reads_as_fresh(self) -> None:
         """Written by a build that stamped nothing — and carrying that build's one-hour
@@ -4418,6 +4809,61 @@ class TestSourceCacheRevalidation:
         assert rewritten["webpage_url"] == "https://www.youtube.com/watch?v=new1"
         assert rewritten["cached_at"] == pytest.approx(time.time(), abs=60)
         assert await fake_redis.ttl("ytdl:source:stale search") == _YT_SOURCE_TTL
+
+    async def test_a_refresh_re_picks_by_length(
+        self, fake_redis: aioredis.Redis
+    ) -> None:
+        """The refresh chooses under the rule its resolve used. YouTube ranks the
+        music video first, so a term that matched the album master's length has to
+        match it again or the refresh writes the wrong recording over it."""
+        key = "ytdl:source:ytsearch3:shape of you"
+        await fake_redis.set(
+            key,
+            orjson.dumps(
+                self._entry(
+                    webpage_url="https://www.youtube.com/watch?v=master",
+                    duration=234,
+                    cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1,
+                )
+            ),
+        )
+        with patch(
+            "src.youtube._ytdlp_extract", return_value=self._ranked_video_first()
+        ):
+            await youtube._revalidate_source(
+                fake_redis, key, "ytsearch3:shape of you", expected_duration=233
+            )
+
+        rewritten = await self._stored(fake_redis, key)
+        assert rewritten["webpage_url"] == "https://www.youtube.com/watch?v=master"
+        assert rewritten["duration"] == 234
+
+    async def test_a_stale_hit_hands_the_refresh_the_length_it_resolved_with(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
+    ) -> None:
+        """The seam: a length only narrows the refresh if the hit passes its own one
+        down. Without it the entry survives the hour and not the refresh behind it."""
+        key = "ytdl:source:ytsearch3:shape of you"
+        await fake_redis.set(
+            key,
+            orjson.dumps(
+                self._entry(
+                    webpage_url="https://www.youtube.com/watch?v=master",
+                    duration=234,
+                    cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1,
+                )
+            ),
+        )
+        with patch(
+            "src.youtube._ytdlp_extract", return_value=self._ranked_video_first()
+        ):
+            await self._hit(
+                mock_ctx, fake_redis, "shape of you", flat=True, expected_duration=233
+            )
+            await asyncio.gather(*tuple(youtube._SOURCE_REVALIDATIONS))
+
+        rewritten = await self._stored(fake_redis, key)
+        assert rewritten["webpage_url"] == "https://www.youtube.com/watch?v=master"
 
     async def test_a_fresh_hit_refreshes_nothing(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
@@ -4533,7 +4979,7 @@ class TestYtPlaylistEntries:
                 "https://www.youtube.com/playlist?list=PL1",
                 mock_ctx.author,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input="https://www.youtube.com/playlist?list=PL1",
                 collection_id="",
             )
@@ -4651,7 +5097,7 @@ class TestMixRepeats:
                 url,
                 ctx.author,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=url,
                 redis=redis,
                 collection_id="",
@@ -4666,7 +5112,7 @@ class TestMixRepeats:
         queued = await self._fetch(mock_ctx, list_id, ("a", "b", "c", "a", "b", "d"))
         assert self._urls(queued) == ["a", "b", "c", "d"]
         # Positions come from the kept tracks, so a dropped repeat leaves no gap.
-        assert [q.analytics.queue_position for q in queued] == [0, 1, 2, 3]
+        assert [q.queue_position for q in queued] == [0, 1, 2, 3]
 
     @pytest.mark.parametrize("list_id", ["PLmine", "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng"])
     async def test_a_playlist_keeps_a_video_its_owner_added_twice(
@@ -4689,7 +5135,7 @@ class TestMixRepeats:
                 url,
                 mock_ctx.author,
                 query_source="youtube.com",
-                analytics=_ANALYTICS,
+                **_ANALYTICS,
                 user_input=url,
                 redis=fake_redis,
                 collection_id="",
@@ -4840,13 +5286,13 @@ class TestPlaylistCache:
         redis: aioredis.Redis,
         url: str,
         *,
-        analytics: Analytics = _ANALYTICS,
+        ask: Ask = _ANALYTICS,
     ) -> YoutubePlaylist:
         return await YTDL.yt_playlist(
             url,
             ctx.author,
             query_source="youtube.com",
-            analytics=analytics,
+            **ask,
             user_input=url,
             redis=redis,
             collection_id="",
@@ -4858,9 +5304,9 @@ class TestPlaylistCache:
         redis: aioredis.Redis,
         url: str,
         *,
-        analytics: Analytics = _ANALYTICS,
+        ask: Ask = _ANALYTICS,
     ) -> list[QueueObject]:
-        return (await self._resolve(ctx, redis, url, analytics=analytics)).tracks
+        return (await self._resolve(ctx, redis, url, ask=ask)).tracks
 
     async def test_a_second_paste_inside_the_window_is_one_redis_get(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
@@ -4955,7 +5401,7 @@ class TestPlaylistCache:
         assert len(hit.tracks) == 2
         assert miss.unavailable == hit.unavailable == 3
         # Positions count kept tracks, so the drops leave no gaps.
-        assert [q.analytics.queue_position for q in hit.tracks] == [0, 1]
+        assert [q.queue_position for q in hit.tracks] == [0, 1]
 
     async def test_a_hit_returns_the_title_the_miss_extracted(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
@@ -5040,14 +5486,15 @@ class TestPlaylistCache:
                 url,
                 mock_author,
                 query_source="youtube.com",
-                analytics=replace(_ANALYTICS, queue_position=7),
+                queued_at=_ANALYTICS["queued_at"],
+                queue_position=7,
                 user_input="the second paste",
                 redis=fake_redis,
                 collection_id="",
             )
 
         assert [q.requester for q in second.tracks] == [mock_author, mock_author]
-        assert [q.analytics.queue_position for q in second.tracks] == [7, 8]
+        assert [q.queue_position for q in second.tracks] == [7, 8]
         assert {q.user_input for q in second.tracks} == {"the second paste"}
 
 
@@ -5763,7 +6210,7 @@ class TestTheFlatMapperDeclinesWhatItCannotDescribe:
             cast(Any, entry),
             author,
             query_source="search",
-            analytics=_ANALYTICS,
+            **_ANALYTICS,
             user_input=None,
             source_id="",
             collection_id="",
@@ -6088,7 +6535,8 @@ class TestYtPlaylistProgress:
                 "https://www.youtube.com/playlist?list=PLkeymatch",
                 mock_author,
                 query_source="youtube.com",
-                analytics=Analytics(queued_at=0.0, queue_position=0),
+                queued_at=0.0,
+                queue_position=0,
                 user_input="https://www.youtube.com/playlist?list=PLkeymatch",
                 on_progress=lambda done, total: seen.append((done, total)),
                 collection_id="",
@@ -6253,7 +6701,8 @@ class TestYtPlaylistProgress:
                 "https://www.youtube.com/playlist?list=PL1",
                 mock_author,
                 query_source="youtube.com",
-                analytics=Analytics(queued_at=0.0, queue_position=0),
+                queued_at=0.0,
+                queue_position=0,
                 user_input="https://www.youtube.com/playlist?list=PL1",
                 collection_id="",
             )
@@ -6277,7 +6726,8 @@ class TestYtPlaylistProgress:
                 "https://www.youtube.com/playlist?list=PL1",
                 mock_author,
                 query_source="youtube.com",
-                analytics=Analytics(queued_at=0.0, queue_position=0),
+                queued_at=0.0,
+                queue_position=0,
                 user_input="https://www.youtube.com/playlist?list=PL1",
                 on_progress=lambda d, t: seen.append((d, t)),
                 collection_id="",
