@@ -519,9 +519,12 @@ class MusicPlayer:
 
     def start(self) -> None:
         """Start the playback loop and, with Redis, the state restore task. The gate
-        opens here when the guild already has a voice client (restore_guild connects
-        before calling start()); otherwise -join / -play open it."""
-        if self._guild.voice_client is not None:
+        opens here when the guild already has a CONNECTED voice client
+        (restore_guild connects before calling start()); otherwise -join / -play
+        open it. A registered client whose handshake never landed does not count:
+        the loop's own check is an isinstance, and each song would fail on it."""
+        vc = self._guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_connected():
             self.open_playback_gate()
         if self.store is not None:
             self._restore_task = self.bot.loop.create_task(self._restore_state())
@@ -2130,6 +2133,15 @@ class MusicPlayer:
             isrc=None,
         )
 
+    def _channel_bitrate(self) -> Optional[int]:
+        """The connected voice channel's bitrate ceiling in bits/s, or None while
+        this guild is not connected. Only a lossless source spends it; every other
+        serve is capped by what it already threw away."""
+        vc = self._guild.voice_client
+        if not isinstance(vc, discord.VoiceClient):
+            return None
+        return vc.channel.bitrate
+
     async def _stream_source(
         self, source: QueueObject, *, allow_reextract: bool = True
     ) -> Optional[YTDL]:
@@ -2139,6 +2151,7 @@ class MusicPlayer:
                 source,
                 self._channel,
                 volume=self.volume,
+                channel_bitrate=self._channel_bitrate(),
                 redis=self.store.redis if self.store is not None else None,
                 allow_reextract=allow_reextract,
             )
