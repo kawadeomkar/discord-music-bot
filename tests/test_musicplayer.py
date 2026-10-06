@@ -2922,6 +2922,52 @@ class TestReparkCrashedHead:
         assert await mp.repark_crashed_head() is False
 
 
+# ── start() ───────────────────────────────────────────────────────────────────
+
+
+class TestStartOpensTheGateOnlyForAConnectedClient:
+    """start() runs in cog_before_invoke, before any command body: an opener there
+    that a stale voice client satisfies lets the loop consume the queue before
+    -join can replace the client, and every song fails on it in turn."""
+
+    @staticmethod
+    def _started(
+        mock_bot: MagicMock,
+        mock_guild: MagicMock,
+        mock_channel: MagicMock,
+        mock_ctx: MagicMock,
+        voice_client: object,
+    ) -> MusicPlayer:
+        mock_guild.voice_client = voice_client
+        mp = MusicPlayer(mock_bot, mock_guild, mock_channel, mock_ctx.cog, redis=None)
+        mp.start()
+        return mp
+
+    @pytest.mark.parametrize("connected", [True, False], ids=["connected", "parked"])
+    def test_the_gate_follows_the_handshake(
+        self,
+        mock_bot: MagicMock,
+        mock_guild: MagicMock,
+        mock_channel: MagicMock,
+        mock_ctx: MagicMock,
+        connected: bool,
+    ) -> None:
+        vc = MagicMock(spec=discord.VoiceClient)
+        vc.is_connected.return_value = connected
+        mp = self._started(mock_bot, mock_guild, mock_channel, mock_ctx, vc)
+        assert mp._playback_gate.is_set() is connected
+
+    def test_no_client_leaves_it_shut(
+        self,
+        mock_bot: MagicMock,
+        mock_guild: MagicMock,
+        mock_channel: MagicMock,
+        mock_ctx: MagicMock,
+    ) -> None:
+        mp = self._started(mock_bot, mock_guild, mock_channel, mock_ctx, None)
+        assert not mp._playback_gate.is_set()
+
+
 # ── EtaWalkTo ─────────────────────────────────────────────────────────────────
 
 
@@ -5570,6 +5616,31 @@ class TestStreamSource:
         ):
             result = await music_player._stream_source(queue_obj)
         assert result is mock_ytdl
+
+    @staticmethod
+    async def _kwargs_of_a_stream(
+        player: MusicPlayer, source: QueueObject
+    ) -> dict[str, Any]:
+        stream = AsyncMock(return_value=MagicMock())
+        with patch("src.musicplayer.YTDL.yt_stream", new=stream):
+            await player._stream_source(source)
+        assert stream.await_args is not None
+        return dict(stream.await_args.kwargs)
+
+    async def test_the_channels_own_bitrate_reaches_the_stream(
+        self, music_player: MusicPlayer, queue_obj: QueueObject
+    ) -> None:
+        mocked(music_player._guild).voice_client.channel.bitrate = 256000
+        kwargs = await self._kwargs_of_a_stream(music_player, queue_obj)
+        assert kwargs["channel_bitrate"] == 256000
+
+    async def test_a_disconnected_guild_spends_no_bitrate(
+        self, music_player: MusicPlayer, queue_obj: QueueObject
+    ) -> None:
+        """A resolve can outlive the connection it was started for."""
+        mocked(music_player._guild).voice_client = None
+        kwargs = await self._kwargs_of_a_stream(music_player, queue_obj)
+        assert kwargs["channel_bitrate"] is None
 
 
 # ── FromContext ───────────────────────────────────────────────────────────────
