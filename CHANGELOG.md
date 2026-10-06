@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.56.0 — 2026-10-03
+## 2.57.0 — 2026-10-06
 
 **`-replay` now plays the song before the one playing, and the old `-replay` is
 `-restart`.** Until this release `-replay` (and `-rp`) started the current song over;
@@ -43,6 +43,101 @@ changes meaning at the deploy.
 
 Nothing to migrate, and rolling back is safe — nothing written to Redis or Postgres
 changes shape.
+## 2.56.0 — 2026-10-02
+
+**Searches that YouTube refused to answer now play.** Some searches came back as
+"Couldn't find anything playable for that." for songs that exist and play fine. The cause
+was not the bot and not yt-dlp: when the top of a result set holds age-restricted content,
+YouTube serves a signed-out client an empty page — a "Confirm your age" card where the
+videos would be — and reports zero results. `xvi akiaura` is one; `akiaura xvi`, the same
+two words reordered, returns tens of thousands. Nothing in what yt-dlp hands back
+distinguishes that from a query with no matches, which is why the bot believed it.
+
+Such a search now gets one more try through YouTube Music, which answers it normally, and
+plays the first track it names.
+
+- **Nothing to do.** No setting, no key, no account, no new service. It uses the
+  music.youtube.com search yt-dlp already supports.
+- **Only a search that found NOTHING reaches it**, so no search that works today changes
+  its answer. A link never reaches it at all.
+- **It costs about 1.5 seconds** on top of the failed search, about 2 seconds in all,
+  and only on a request that previously failed outright. The answer is remembered
+  against the words you typed for a day, so a repeat of the same wording starts as fast
+  as any other cached search.
+- **A search that genuinely has no matches still says so**, with the same wording as
+  before, about half a second later than it used to — except a search queued while the
+  bot is already in voice, which skips a search it used to send twice and answers about
+  as fast as it always did. YouTube Music always offers *something*, so a track is only accepted when
+  its title carries at least half of the meaningful words you asked for, is not a
+  karaoke, nightcore, live or similar version you did not ask for, and — for a Spotify
+  link — runs within ten seconds of the length Spotify gives. A typo gets the same
+  "couldn't find anything" it always got, not a stranger's song.
+- **Roll back freely**, to any 2.55.x. The one thing written to Redis is an ordinary
+  day-long search cache entry, which any 2.55.x reads as it reads its own.
+
+## 2.55.3 — 2026-10-02
+
+**Two ways a half-connected bot used to go unnoticed, both closed.** discord.py registers
+a voice client before the handshake lands, so an abandoned one stays registered and
+answers as if the bot had joined. Nothing checked.
+
+- **The bot no longer rejoins a channel after you stopped it.** `-stop`, the alone timer,
+  an eject and `-resume` all tore the session down without cancelling a join that was
+  still running, so that join could land afterwards and put the bot back in the channel
+  — silent, with no queue and nothing playing, after the saved connection had already
+  been cleared. Worse, when that stale join finally timed out it dropped whatever voice
+  client the guild held by then, which could be a healthy one a later `-play` had just
+  made. That one presented as the bot being in the channel while every command insisted
+  it was not. A stop that lands in the instant the bot is asking Discord to join now
+  tells Discord it left as well, and a stop never waits more than 3 seconds on Discord
+  confirming it.
+- **`-join` repairs a half-connected bot instead of half-working.** Handed an abandoned
+  client it skipped its own connect, reported nothing, saved the channel and started
+  playback — and every song then failed one at a time, emptying the queue in memory while
+  Redis still held it. It now drops the abandoned client and connects properly. If that
+  connection does not complete either, it says "Couldn't finish connecting to your voice
+  channel" and asks for another `-join`, saves nothing, and leaves the queue alone. A
+  `-play` that joins for you reports the same way it always did.
+- **`-join` brings the bot to you when nobody is listening where it is.** It used to
+  answer "Bot is already being used in channel X" even from an empty channel — the
+  bot sat alone until the alone timer disconnected it. It now moves, and the song
+  playing carries on in your channel. A channel with someone still in it keeps the bot,
+  as before.
+- **Muting the bot no longer keeps it in an empty channel for good.** Server-muting or
+  deafening the bot while it counted down to leaving an empty channel stopped the
+  countdown, so it never left. The countdown now runs on.
+- **Nothing to do**, and no state to clean up: both windows were in memory only. If you
+  have a server where the bot shows as connected but answers "I'm not in a voice
+  channel", `-join` once after deploying this.
+- **Roll back freely**, to any earlier 2.55.x.
+
+## 2.55.2 — 2026-10-02
+
+**A `-play` whose song lookup fails no longer breaks the next one.** When the lookup
+raised on a bot that was not yet in a voice channel — nothing found for the search, a
+link it could not read, a lookup that ran out of time — the bot abandoned the
+half-finished voice handshake without telling Discord it was leaving. Discord went on
+listing it in the channel, so the NEXT `-play` in that server could not join at all: it
+asked for the channel it was already in, got no answer, and sat out a 10-second
+handshake timeout plus another 10 waiting for a confirmation that could no longer
+arrive. Twenty seconds, then a red **Command failed** embed naming a bare
+`TimeoutError` — for a request that was perfectly fine.
+
+- **Nothing to do.** No setting, no migration, no state to clear.
+- **The old symptom read as contagion**: one bad song appeared to poison the song after
+  it, and only that one. The failed join's own teardown forced the clear on its way
+  out, so a third `-play` connected normally.
+- **Roll back freely**, to 2.55.1 or earlier. Nothing here changes what is written to Redis
+  or Postgres.
+
+## 2.55.1 — 2026-10-06
+
+**A security update to one of the bot's libraries.** `multidict`, which the bot's HTTP
+client (aiohttp) uses for headers, moves from 6.7.1 to 6.9.1 for CVE-2026-104874. No
+behaviour changes.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only the library version changes.
 
 ## 2.55.0 — 2026-10-02
 

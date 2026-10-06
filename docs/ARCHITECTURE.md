@@ -20,6 +20,7 @@ _Durable-tier update: 2026-08-02 — history, Redis eviction, deployment topolog
    - [-replay](#-replay)
    - [-restart](#-restart)
    - [Source Resolution](#source-resolution)
+   - [The music search fallback](#the-music-search-fallback)
    - [yt-dlp Pipeline](#yt-dlp-pipeline)
    - [Playback Loop](#playback-loop)
    - [Queue Operations](#queue-operations)
@@ -50,6 +51,7 @@ _Durable-tier update: 2026-08-02 — history, Redis eviction, deployment topolog
     - [Stream-retry ladder](#stream-retry-ladder)
     - [yt-dlp process boundary](#yt-dlp-process-boundary)
     - [Stream probe session](#stream-probe-session)
+    - [Voice teardown](#voice-teardown)
     - [Queue invariant](#queue-invariant)
     - [One queue item](#one-queue-item)
     - [The ask a playing song holds](#the-ask-a-playing-song-holds)
@@ -340,7 +342,7 @@ Every command that touches playback is gated by `@commands.before_invoke(validat
 2. The author is in a voice channel
 3. For non-`play` commands: the bot is in the same voice channel as the author
 
-`-help` (and the `--help` flag on any command) is exempt from the voice-channel gate: the help command carries no `before_invoke(validate_commands)`, and `--help` short-circuits in `invoke()` ahead of it — so help is always reachable, even from outside a voice channel. `-play --now` and `-play --next` are gated MORE strictly than a plain `-play`: the same-channel exemption is lifted for both, since one stops what another channel is hearing and the other decides what it hears next. Appending is what the exemption was for, and neither appends.
+`-help` (and the `--help` flag on any command) is exempt from the voice-channel gate: the help command carries no `before_invoke(validate_commands)`, and `--help` short-circuits in `invoke()` ahead of it — so help is always reachable, even from outside a voice channel. `-play --now` and `-play --next` are gated MORE strictly than a plain `-play`: the same-channel exemption is lifted for both, since one stops what another channel is hearing and the other decides what it hears next. Appending is what the exemption was for, and neither appends. `-join` is exempt only while no human is in the bot's channel: the rule protects listeners, so an empty channel gives the bot up and `-join` moves it, queue and song included.
 
 **Who counts as the bot's operator** is discord.py's `Bot.is_owner`, asked through `util.is_operator`. discord.py calls `application_info()` once: the application's owner, or, for a team-owned application, every member whose role is Admin or Developer. A successful lookup is cached until restart, so a developer removed from the team keeps the operator's reach until then. A lookup that raises caches nothing, and discord.py retries its 5xx for up to ~25 s, so `is_operator` remembers the failure for 60 s (`OWNER_LOOKUP_RETRY_SECS`) and answers False without asking. It fails closed and never raises: an unreachable owner is not an owner.
 
@@ -466,17 +468,35 @@ sequenceDiagram
     participant VC as Discord VoiceClient
 
     User->>Bot: -join
+    Bot->>MP: cog_before_invoke: get_mp(ctx) → MusicPlayer.from_context()
+    MP->>MP: start() → create_task(_restore_state()), create_task(loop());<br/>gate opens only for a CONNECTED client
     Bot->>Bot: validate_commands()
-    Bot->>VC: channel.connect(timeout=10.0)
+    Bot->>VC: leave_voice(parked client) — only when one is registered but unconnected
+    Bot->>VC: channel.connect(timeout=10.0) — skipped if a client is registered
     VC-->>Bot: VoiceClient connected
+    Bot->>Bot: join_succeeded(ctx) — else report and return
+    Bot->>VC: move_to(channel) — only when connected elsewhere
     Bot->>VC: guild.change_voice_state(self_deaf=True)
-    Bot->>MP: get_mp(ctx) → MusicPlayer.from_context()
-    MP->>MP: start() → create_task(_restore_state()), create_task(loop())
     Bot->>Redis: store.set_connection(voice_channel_id, text_channel_id)
+    Bot->>MP: open_playback_gate()
     Bot->>User: 👋 reaction + ping embed
 ```
 
-`self_deaf=True` is always set — the bot does not listen to voice, only transmit. `MusicPlayer.start()` sets `_restore_complete` immediately when there is no Redis store; otherwise `_restore_state()` sets it when done, and `loop()` blocks on it before its first dequeue.
+`self_deaf=True` is always set — the bot does not listen to voice, only transmit. A
+PARKED client — registered, its handshake never landed — answers `ctx.voice_client` as
+truthy, so `-join` unregisters it first (`disconnect`, forced only while Discord still has
+the bot in a channel, see [Voice teardown](#voice-teardown)) and connects a fresh one: one
+`-join` is the remedy for a bot that looks connected and is not. `MusicPlayer.start()`
+runs in `cog_before_invoke`, before the command body, and opens the gate only for a
+CONNECTED client, so the loop cannot consume the queue onto the parked one in between —
+its own check is only an `isinstance`, and an open gate there costs a song per iteration.
+If the fresh handshake still does not land, `join_succeeded(ctx)` refuses and the reply
+says to `-join` again, which replaces the client once more. The move, the deafen,
+`set_connection` and the playback gate are held behind it: `move_to` on an unconnected
+client sends op 4 and then waits 30s for a state nothing drives, and persisting a
+channel the bot is not in makes `on_ready` recover a guild that never connected. A
+teardown that cancels the join mid-connect is answered by the join itself, which forces
+the clear on its way out — see [Voice teardown](#voice-teardown). `MusicPlayer.start()` sets `_restore_complete` immediately when there is no Redis store; otherwise `_restore_state()` sets it when done, and `loop()` blocks on it before its first dequeue.
 
 ---
 
@@ -834,6 +854,135 @@ a processed search extracts every entry it answers with — 3.69 s for three aga
 for one, and three times the player requests, which is not a cost worth paying at the
 dequeue resolve for a re-upload instead of a music video.
 
+### The music search fallback
+
+A signed-out `ytsearch` can come back EMPTY for a query that has results. When the top
+of the result set holds age-restricted content, YouTube withholds the whole page from an
+anonymous client: `estimatedResults: "0"`, no `videoRenderer`, and a
+`backgroundPromoRenderer` reading **"Confirm your age" / "These results may be
+inappropriate for some users."** with a `Sign in` call to action. Measured, `xvi akiaura`
+is walled while `akiaura xvi` answers with results in the tens of thousands — the two orderings rank
+differently and only one surfaces a restricted item. It is not a rule about word order or
+leading tokens: `xvi drake`, `xiv drake`, `xv drake` and `xvii drake` are all walled
+while `xvi sace`, `xvi song`, `xvi lonown` and `xvi taylor swift` answer normally, and
+`xvi drake` returning zero against `drake`'s 64.6 million is what proves the zero is not
+semantic.
+
+**Nothing in what yt-dlp returns says so.** The result is `entries: []`,
+`playlist_count: 0`, no warning and no error — identical, but for the query string, to a
+query with no matches (compared field by field on 2026-10-05, walled and genuine). The
+raw page does differ — a genuine miss carries a "No results found" promo where the wall
+carries "Confirm your age" — but yt-dlp's search extractor drops both, and reading it
+would mean patching a private yt-dlp method inside the pool worker, against a localized
+string. So the bot cannot tell the two apart, and `-play` answered both with "Couldn't
+find anything playable for that." for a song that exists and plays.
+
+`music.youtube.com` is not subject to it, and yt-dlp reaches it natively through
+`youtube:music:search_url`. So once every term `_search_terms` returned has missed,
+`yt_source` makes one more ask, outside the ladder and only for a search:
+`_ytmusic_candidate_url` asks music search for the same query and hands back the watch
+URL of the first track that passes the gates below, which then resolves through the
+ordinary LINK path — one round that fills both the source and stream caches. Measured:
+0.41–0.49 s for the flat music ask plus 1.06–1.13 s for the resolve, on a path that
+previously just failed.
+
+Four properties are load-bearing:
+
+- **FLAT, always.** A processed extraction walks the whole result set, and the set
+  legitimately contains age-restricted tracks — with `ignoreerrors=False` one of them
+  raises for the entire search. Measured: the processed form dies on `rQvsCP38DJk` for
+  both orderings, including the one plain search answers fine.
+- **The entries are filtered by KIND and id length.** Music search interleaves album
+  (`MPREb_…`) and channel (`UC…`) pages with the tracks as `YoutubeTab` entries carrying
+  no title. They are not `_type` `"playlist"`, so `select_search_entry` would take one,
+  and queueing it plays nothing.
+- **A LINK never reaches it.** It named one video; a second opinion from another
+  corpus would play something the user did not ask for.
+- **The candidate has to be the ask.** Music search NEVER answers with nothing — asked
+  for something with no matches it returns its loosest associations, so a candidate
+  existing is no evidence the ask was found. Measured, before any gate existed:
+  `zzzzqqqq no such song anywhere 98765` resolved to an unrelated devotional track and the
+  bot played it, which is worse than the failure being fixed. A first gate, one shared
+  word of three characters, still let that query through on a live title that contains
+  the word *song*. `_music_candidate_matches` now asks three things of a title:
+  - It shares **at least half** of the ask's identifying words — words of
+    `_MIN_MATCH_WORD` (3) characters or more that are not in `_MATCH_STOPWORDS` (`the`,
+    `you`, `song`, `official`…). Half rather than all because a music title carries no
+    artist: "XVI" answers `xvi akiaura`, "Just Your Doll" answers
+    `just your doll snow strippers`. Three characters because "xvi" is a real ask and a
+    two-letter word (`u2`) is shared by too much to mean anything.
+  - It is not a rendition the ask did not name: `_MATCH_VARIANT_WORDS` (`karaoke`,
+    `nightcore`, `live`, `remix`, `cover`…). Measured on 2026-10-06, music search ranked
+    "Snow Strippers - Just Your Doll (karaoke)" ahead of the original for that ask, and
+    the ranking moves between calls, so the gate cannot lean on order.
+  - A Spotify ask carries its own length, and music search's flat entries carry none, so
+    the candidate's duration is read once it has resolved (`_music_duration_fits`):
+    more than `_MUSIC_DURATION_TOLERANCE_SECS` (10 s) away and it is declined, setting
+    `ytdl.music_duration_mismatch`. The tolerance is a judgment rather than a
+    measurement: a re-upload lands within seconds, an edit or an extended cut well
+    outside it.
+
+  Live, against the queries that broke the first gate: `zzzzqqqq no such song anywhere
+  98765` and `the zzzqqq nonexistent track 999` are declined, and `just your doll snow
+  strippers` resolves to the official upload rather than the karaoke one. A declined
+  candidate leaves the ask with the answer it already had, and sets `ytdl.music_no_match`
+  on the span. Every attempt sets `ytdl.music_fallback`; `ytdl.search_kind` becomes
+  `music` only when the candidate is the answer, so a declined or failed attempt keeps
+  the ladder's kind.
+
+The queued song keeps the ask's `user_input`, never the candidate's watch URL — that is
+the needle `-remove` matches, and nobody typed the watch URL.
+
+**Both legs are best-effort**, under one guard: a failure of either is logged and the ask
+keeps the answer it earned. Each has its own way of taking it — an age-restricted candidate
+raises yt-dlp's `--cookies-from-browser` boilerplate, which `user_message` shows verbatim
+for an `expected` error, and the music ask's own `unsupported` branch names the internal
+`music.youtube.com/search?q=…` URL in text a user reads.
+
+Cookies would fix the wall at its source and are what yt-dlp's own wiki recommends for
+age-restricted content, but the same wiki warns that using an account "run[s] the risk of
+it being banned (temporarily or permanently)" — and the account is the one the bot's
+playback then depends on, a worse outcome than the bug. PO tokens do not help: they buy
+format access, not age verification. The official Data API's `safeSearch=none` does not
+filter results, but `search.list` draws on a bucket of its own, 100 calls a day, so
+~100 searches a day.
+
+The song music search found is cached twice: under the candidate's watch URL, by the
+link path that resolves it, and under the ask's first term, by `yt_source`. The second is
+what a repeat reads first, so a repeat of a walled query is one Redis GET (~2 ms) rather
+than the walled search, the music ask and the candidate's hit (~0.85 s and two pool slots,
+measured, before this was cached). It is an ordinary `ytdl:source` entry: 24 h TTL, and
+past the freshness window it is revalidated behind the reply like any search — a
+revalidation that finds the search still walled writes nothing, so the entry stands until
+its TTL. A search that genuinely has no matches pays the flat music ask and then
+declines, on a path that was already failing; nothing is cached for it.
+
+#### What the fallback costs
+
+Measured live on 2026-10-05, per leg: a failing `ytsearch` 0.25–0.49 s, the flat music
+ask 0.41–0.49 s (one outlier at 0.83 s), the candidate's resolve 1.06–1.13 s.
+
+- **A genuine miss** pays the music ask on top of what it always paid, because no
+  evidence of the wall reaches the bot (above): a full-path miss goes from ~0.25–0.5 s to
+  ~0.65–1.0 s before its error embed. A FLAT (`TAIL`/`NEXT`) miss does not: an empty flat
+  page is final for its term, because the processed re-search behind it re-sent the same
+  search POST and got the same empty page (measured on two walled and two genuine
+  queries). So a flat miss is one search POST plus the music ask, where it was two
+  search POSTs — about the same. The guild's resolve permits are held per extraction, so
+  a burst of failing searches holds them for the music asks too; on the flat path that
+  is what the dropped re-search already cost.
+- **A walled `TAIL` enqueue** answers in ~1.8–2.1 s, not the ~0.6 s flat budget: the
+  candidate resolves processed, because music search's flat entries carry only `id`,
+  `title` and `url` — no duration, uploader or thumbnail — and the flat path refuses an
+  entry without a duration. A walled song is one that previously did not queue at all,
+  and its repeats are a source-cache hit.
+- **At dequeue**, an unresolved collection item whose ISRC and title terms both miss
+  pays up to four extractions — both terms, the music ask, and a candidate declined on
+  length — ~2.0–2.6 s at worst, inside `_IN_BAND_RESOLVE_TIMEOUT_SECS` (300 s) with two
+  orders of magnitude to spare. The loop's one-ahead prefetch resolves the item while the
+  song before it plays, so this is dead air only when the item reaches the loop
+  unprefetched.
+
 ---
 
 ### yt-dlp Pipeline
@@ -861,7 +1010,7 @@ flowchart LR
 
 **Phase 1** (`YTDL.yt_source`): Checks the `ytdl:source:{normalized query}` Redis cache (TTL 24 h, see [Source-cache freshness](#source-cache-freshness)) before running yt-dlp — repeat plays of the same input skip the 3–4 s lookup. On a miss it takes one of two paths, chosen by the caller through `ResolveMode` (see [Resolve mode](#resolve-mode)):
 
-- **Flat** (`flat=True`, `_YTDL_FLAT_SEARCH_OPTS`) for a search or a Spotify track under an ordinary placement: one search POST yields id, title, duration, uploader and thumbnail — enough for the card and the queue entry — and **no stream URL**, so only `ytdl:source` is written. Measured at 0.65 s against the full path's 2.46 s. An entry the mapper cannot describe as a plain song (live, upcoming, or duration-less) returns `None` and the query falls through to the full path, which produces exactly what it produced before the flat path existed — at the cost of both rounds. `ytsearch:` returns a single entry, so the full path re-fetches the same declined video: `-play lofi hip hop radio`, whose top hit is a live stream, pays ~0.65 s + ~2.46 s and two pool jobs where it used to pay one.
+- **Flat** (`flat=True`, `_YTDL_FLAT_SEARCH_OPTS`) for a search or a Spotify track under an ordinary placement: one search POST yields id, title, duration, uploader and thumbnail — enough for the card and the queue entry — and **no stream URL**, so only `ytdl:source` is written. Measured at 0.65 s against the full path's 2.46 s. An entry the mapper cannot describe as a plain song (live, upcoming, or duration-less) returns `None` and the query falls through to the full path, which produces exactly what it produced before the flat path existed — at the cost of both rounds. `ytsearch:` returns a single entry, so the full path re-fetches the same declined video: `-play lofi hip hop radio`, whose top hit is a live stream, pays ~0.65 s + ~2.46 s and two pool jobs where it used to pay one. A search that answers with no entries at all is the exception: the full path would re-send the same search POST and get the same empty page, so the flat miss is final for that term (see [What the fallback costs](#what-the-fallback-costs)).
 - **Full** (`_YTDL_STREAM_SEARCH_OPTS`, hardcoded `process=True` — unprocessed extraction would do no format selection and leave nothing to cache) for every link, every interjection head, every **cold start** (its song plays immediately, so the stream extraction is on the path to audio either way and a flat resolve would only move the failure past the join), and every unresolved item resolving at dequeue: identity plus a selected stream URL, with `_probe_and_cache` writing the `ytdl:stream` entry alongside the `ytdl:source` one. A failed probe skips only the stream write — the song still enqueues on identity.
 
 Returns a `QueueObject`.
@@ -1335,10 +1484,14 @@ sequenceDiagram
     Trigger->>MusicBot: cleanup(guild)
     MusicBot->>MusicBot: cancel alone-timer; atomic mps.pop(guild.id)
     Note over MusicBot: pop-first gate — a concurrent cleanup call gets None and returns
-    MusicBot->>MP: gather-cancel: _prefetch_task, _progress_task,<br/>_heartbeat_task, _pause_debounce_task, _player, _restore_task
+    MusicBot->>MusicBot: cancel_join(guild.id) — awaited alone, on cleanup's own task
+    Note over MusicBot: it is the one task that can put the bot back<br/>in the channel after the disconnect below
+    MusicBot->>MP: gather-cancel: _prefetch_task, _progress_task, _heartbeat_task,<br/>_pause_debounce_task, _player, _restore_task
+    Note over MusicBot: all settle before the disconnect; one that raises<br/>is logged and the teardown carries on
     MusicBot->>MP: retire_np_host_on_stop()
     Note over MP: no task can race this; dedicated NP msg deleted,<br/>command-response host strip-edited
-    MusicBot->>VC: voice_client.disconnect(force=False)
+    MusicBot->>VC: leave_voice(voice_client, force=bot still in a channel?)
+    Note over VC: forced only when there is a voice state to clear,<br/>its confirmation wait capped — see Voice teardown below
     MusicBot->>Redis: store.clear_connection() + refresh_ttl()
 ```
 
@@ -2468,6 +2621,110 @@ cache entry and burns the one re-extraction, for every guild, until restart. Not
 recovers from it: `probe_path_looks_broken()` watches `UNCONFIRMED` streaks, and a
 `DEAD` verdict resets that counter. A per-call session was immune only because its
 jar died with it.
+
+### Voice teardown
+
+`cleanup()` is an unconditional teardown, so its disconnect is forced whenever Discord
+still has the bot in a channel. `VoiceClient.disconnect` defaults to `force=False` and
+hands the flag to the state machine below, where an unforced disconnect short of
+`ConnectionFlowState.connected` is silently a no-op:
+
+```python
+# discord/voice_state.py — VoiceConnectionState
+async def disconnect(
+    self, *, force: bool = True, cleanup: bool = True, wait: bool = False
+):
+    if not force and not self.is_connected():  # is_connected() is `state is connected`
+        return
+```
+
+`_voice_disconnect()` sits past that return, and it is the only caller of
+`change_voice_state(channel=None)` — the only thing that tells Discord the bot left.
+Its own caller, `VoiceClient.disconnect`, does **not** sit past it: it runs
+`self.cleanup()` either way, unregistering the client from
+`ConnectionState._voice_clients`. So a `force=False` disconnect on a handshake that
+never reached `connected` splits the two views — no voice client locally, still in the
+channel Discord-side — and nothing afterwards can close the gap, because the object
+that would have sent the clear is gone.
+
+**A cancelled cold-start join is how a handshake gets there.** `-play` runs the join
+concurrently with the resolve and cancels it when the resolve raises
+(`_resolve_and_place`'s `except BaseException`). discord.py's `_wrap_connect` catches
+that `CancelledError` and calls `soft_disconnect()`, which closes the websocket and
+parks the state at `got_both_voice_updates` without sending the clear — it leaves that
+to the abandon path.
+
+The next `-play` then cannot join at all: it sends an op 4 naming the channel the bot
+is already in, Discord has no state change to report, no `VOICE_SERVER_UPDATE` arrives,
+and `_inner_connect` waits out the whole `channel.connect(timeout=10.0)`. The stall a
+user sees is twice that. `_wrap_connect` force-disconnects and unregisters the client,
+then `abc.connect` force-disconnects again with `wait=True`, and the `channel=None`
+confirmation that second wait blocks on can no longer be routed to a client that is no
+longer registered — so it also runs to its timeout. The play lands as
+`play.dropped_by = join_failed`.
+
+**The force is conditional, on `discord_holds_voice_state(guild)`.** Forcing costs a
+wait: `VoiceClient.disconnect` pins `wait=True`, and the state machine blocks on the
+`channel=None` VOICE_STATE_UPDATE for the whole of `VoiceConnectionState.timeout` —
+10s once a connect has run, 30s before one — then unregisters the client. With a voice
+state to clear that confirmation arrives in a gateway round trip. With none it never
+comes, because Discord has nothing to report, and `soft_disconnect` cannot tell the two
+apart: its `with_state` defaults to `got_both_voice_updates` whatever the handshake
+actually reached, so the state is no evidence. The bot member's own voice state is,
+which is what the predicate reads.
+
+That wait is not free to get wrong. `cleanup()` pops the guild out of `mps` before any
+of this, so for its whole duration the guild has a registered-but-dead voice client and
+no player — and a `-play` landing there reads
+`cold_start = not ctx.voice_client or in_flight_join` as False (the teardown has
+already cancelled the join), takes the warm path, never joins, and hands its song to a
+loop whose `vc.play()` raises. With the force off the disconnect returns at once; the
+forced case costs one gateway round trip.
+
+**`leave_voice` caps the wait at `VOICE_CLEAR_WAIT_SECS` (3s)**, so a voice state that
+is stale — the member mirror says the bot is in a channel Discord no longer has it in —
+cannot hold that window open for the 10s or 30s above. Every disconnect `-join` and
+`cleanup()` make goes through it. The cap lands inside discord.py's wait, which
+swallows the cancellation and still runs `voice_client.cleanup()`, so the client is
+unregistered either way. The price is the race that wait exists for: a confirmation
+arriving after the cap reaches whichever client the guild registers next, and
+discord.py reads an unexpected `channel=None` update as an external disconnect.
+
+**The predicate has one blind window, and the join closes it.** Between the join's op 4
+and Discord's `VOICE_STATE_UPDATE` (about one round trip) the bot member has no voice
+state yet, so a teardown cancelling the join there would disconnect unforced, send no
+clear, and unregister the client — the leak, with nothing left to reconcile it. The
+join's own cancellation path is the one place that knows the connect started: when
+`channel.connect` raises `CancelledError`, `-join` forces the clear through
+`leave_voice` before re-raising. A cancel that lands before the connector's first step
+has sent nothing, and its forced clear goes unanswered until the cap.
+
+**The teardown also cancels the guild's cold join**, through
+`PlayRegistry.cancel_join`. A join left running outlives the teardown that was supposed
+to end it: `_voice_connect()` sends op 4 naming the channel `cleanup()` has just
+cleared, so the bot rejoins a session already declared over and after
+`clear_connection()` fired. Worse, that connector's own timeout ends in
+`voice_client.cleanup()` → `ConnectionState._remove_voice_client(guild_id)`, which is
+`self._voice_clients.pop(guild_id, None)` — no identity check. A `-play` that registered
+a fresh, connected client in the meantime loses it to that pop, which is the same
+bot-gone-locally/still-in-channel split described above. The cancel runs first, awaited
+on `cleanup()`'s own task rather than inside the gather of the other cancels, and never
+cancels the task that called it — a check that reads `current_task()`, which inside
+`asyncio.gather` is the gather's child. The join task runs a whole command, so an
+exception other than `CancelledError` on its way out is logged and the teardown carries
+on, as it does for any of the gathered cancels (`return_exceptions=True`): the
+disconnect and `clear_connection()` are what end the session. The await itself is
+bounded by what the join's cancellation path awaits — discord.py's `soft_disconnect`,
+whose websocket close aiohttp times out, and the capped `leave_voice` above. A `-play` waiting on the cancelled join gets
+the cancellation out of its `asyncio.shield`; it tells that apart from its own by
+`cancelling()`, and reports the drop (``-stop` ran while it was resolving``) instead of
+letting the error reach discord.py's dispatcher, which would discard it silently.
+
+**Reading it from the logs:** `_voice_disconnect()` logs `The voice handshake is being
+terminated for Channel ID …` at INFO every time it sends the clear, so that line's
+ABSENCE around an abandoned join is the leak itself. `soft_disconnect` logs at DEBUG
+and says nothing at the deployed level. A timed-out bot member looks similar from
+chat and is not this: that one carries 50013 on every send.
 
 ### Queue invariant
 
