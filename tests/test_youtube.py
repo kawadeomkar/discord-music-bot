@@ -918,6 +918,66 @@ class TestYTSource:
         )
         assert result.thumbnail == "https://img.yt.com/cached.jpg"
 
+    async def test_a_resolved_song_carries_the_ids_of_the_ask(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """Stamped from the caller's own parse. Nothing downstream can rebuild
+        them: the resolved URL does not name what was asked for whenever the ask
+        was a search, a Spotify link or a short link."""
+        fake_data = {
+            "webpage_url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+            "title": "Extracted Title",
+        }
+        with patch("src.youtube.youtube_dl.YoutubeDL") as mock_cls:
+            mock_cls.return_value.extract_info.return_value = fake_data
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:test song",
+                query_source="spotify.com",
+                **_ANALYTICS,
+                user_input=None,
+                source_id="4cOdK2wGLETKBW3PvgPWqT",
+                collection_id="37i9dQZF1DXcBWIGoYBM5M",
+            )
+        assert (result.source_id, result.collection_id) == (
+            "4cOdK2wGLETKBW3PvgPWqT",
+            "37i9dQZF1DXcBWIGoYBM5M",
+        )
+
+    async def test_a_cache_hit_takes_the_ids_from_this_caller(
+        self, mock_ctx: MagicMock, fake_redis: Redis
+    ) -> None:
+        """One ytdl:source entry answers every ask for that term, so the ids are
+        not stored beside it — a second ask reaching the same song through its own
+        link has to stay removable by that link."""
+        cached = {
+            "webpage_url": "https://yt.com/v=cached",
+            "title": "Cached Song",
+            "duration": 120,
+            "uploader": "Chan",
+        }
+        await fake_redis.set("ytdl:source:shared term", orjson.dumps(cached), ex=3600)
+
+        result = await YTDL.yt_source(
+            mock_ctx.author,
+            "shared term",
+            redis=fake_redis,
+            query_source="spotify.com",
+            **_ANALYTICS,
+            user_input=None,
+            source_id="secondAskTrack",
+            collection_id="secondAskList",
+        )
+
+        assert (result.source_id, result.collection_id) == (
+            "secondAskTrack",
+            "secondAskList",
+        )
+        entry = orjson.loads(
+            cast(bytes, await fake_redis.get("ytdl:source:shared term"))
+        )
+        assert "source_id" not in entry and "collection_id" not in entry
+
     async def test_yt_source_caches_thumbnail_for_next_lookup(
         self, mock_ctx: MagicMock, fake_redis: Redis
     ) -> None:
@@ -1056,6 +1116,34 @@ class TestYTPlaylistAnalytics:
         assert [t.title for t in tracks] == ["Ta", "Tb", "Tc"]
         assert playlist.unavailable == 2
         assert [t.queue_position for t in tracks] == [0, 1, 2]
+
+
+class TestYtPlaylistStampsIdentity:
+    """Every track of one collection carries the collection's id and its own. A
+    track's id is READ off the canonical URL the walk returned, so a cached walk
+    stamps exactly what a fresh one does."""
+
+    async def test_each_track_carries_its_own_video_id(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """Off each row's own URL, never the head's: tracks that all claimed the
+        first one's id would hand the whole playlist to one song's link."""
+        ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
+        with patch(
+            "src.youtube._ytdlp_extract",
+            return_value={"entries": [{"id": i, "title": f"T{i}"} for i in ids]},
+        ):
+            playlist = await YTDL.yt_playlist(
+                "https://yt.com/playlist?list=X",
+                mock_ctx.author,
+                query_source="youtube.com",
+                **_ANALYTICS,
+                user_input="https://yt.com/playlist?list=PLtest123",
+                collection_id="PLtest123",
+            )
+
+        assert [t.source_id for t in playlist.tracks] == ids
+        assert all(t.collection_id == "PLtest123" for t in playlist.tracks)
 
 
 class TestExtractSingleflight:
