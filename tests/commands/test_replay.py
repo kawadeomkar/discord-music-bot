@@ -1,7 +1,9 @@
 """Tests for `-replay` (src/commands/replay.py)."""
 
+import asyncio
+import contextlib
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,7 +29,7 @@ from src.guild_history import GuildHistory
 from src.guild_queue import matches_origin
 from src.guild_state import HistoryEntry
 from src.musicbot import MusicBot
-from src.musicplayer import InterjectOutcome, MusicPlayer
+from src.musicplayer import InterjectOutcome
 from src.play_placement import PlaceStalled, play_key
 from src.queue_item import QueueObject
 from src.youtube import YTDL, StreamProbe
@@ -147,37 +149,6 @@ class TestPendingEntry:
         entry = pending_entry(mp)
         assert entry is not None
         assert (entry.webpage_url, entry.title, entry.guild_id) == (_B, "Skipped", 77)
-
-
-class TestEndedUnrecorded:
-    """The window H1 names: current_song is cleared, the history row is not written
-    until after the prefetch await, and _ended_song is the only record of the play."""
-
-    def test_an_ended_song_that_will_be_recorded(
-        self, music_player: MusicPlayer
-    ) -> None:
-        song = loop_song(_B, "B", position=30.0)
-        music_player._ended_song = song
-        assert music_player.ended_unrecorded is song
-
-    def test_a_parked_song_is_not_unrecorded(self, music_player: MusicPlayer) -> None:
-        """Its resume tail records it; replaying it would play it twice."""
-        song = loop_song(_B, "B", position=30.0)
-        music_player._ended_song = song
-        music_player._skip_history_for = song
-        assert music_player.ended_unrecorded is None
-
-    def test_a_song_nobody_heard_is_not_unrecorded(
-        self, music_player: MusicPlayer
-    ) -> None:
-        """No audio means no row (or a retry): there is nothing to replay."""
-        song = loop_song(_B, "B", position=0.0)
-        song.produced_audio = False
-        music_player._ended_song = song
-        assert music_player.ended_unrecorded is None
-
-    def test_nothing_ended(self, music_player: MusicPlayer) -> None:
-        assert music_player.ended_unrecorded is None
 
 
 class TestReplayItem:
@@ -384,29 +355,110 @@ class TestReplayCommand:
         assert (embed.title or "").startswith("▶️ Playing next: B")
         assert "already ended" in (embed.description or "")
 
-    @pytest.mark.parametrize("join_running", [False, True], ids=["no-voice", "joining"])
-    async def test_out_of_voice_it_goes_through_playnext(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        mp: MagicMock,
-        join_running: bool,
-    ) -> None:
-        """-playnext's cold path owns the join, the gate hold and the teardown when
-        either fails, and it never lands the song at the tail or interjects, however
-        the join race resolves. Invoked through discord.py, so -playnext's own
-        wrapper renders its failures."""
-        if join_running:
+    @staticmethod
+    def _join_connects(mock_ctx: MagicMock, calls: list[str]) -> AsyncMock:
+        """-join's effect: a connected client in the author's channel."""
+
+        async def join(_command: Any) -> None:
+            calls.append("join")
             mock_ctx.voice_client = connected_vc(mock_ctx)
-            music_bot._plays.join_in_flight = MagicMock(return_value=True)
-        else:
-            mock_ctx.voice_client = None
+
+        return AsyncMock(side_effect=join)
+
+    @staticmethod
+    def _sibling_join(music_bot: MusicBot, mock_ctx: MagicMock) -> None:
+        """A -play's cold join already in flight: the client is registered but the
+        handshake is pending, and the registry hands out that task, not a new one."""
+        mock_ctx.voice_client = connected_vc(mock_ctx)
+        sibling: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        sibling.set_result(None)
+        music_bot._plays.join_in_flight = MagicMock(return_value=True)
+        music_bot._plays.cold_join = MagicMock(return_value=(sibling, False))
+
+    async def test_out_of_voice_it_joins_then_front_inserts_without_resolving(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, mp: MagicMock
+    ) -> None:
+        """-replay owns its cold start the way -play does: the guild's one cold
+        join, then the front insert, with nothing resolved between the two — the
+        fixture fails the test if anything is — so the row's fields, query_source
+        included, are what gets queued."""
+        mp.history = _history(_entry(_B, "B", query_source="search"))
+        mock_ctx.voice_client = None
+        mock_ctx.invoke = self._join_connects(mock_ctx, [])
 
         await self._replay(music_bot, mock_ctx)
 
-        mock_ctx.invoke.assert_awaited_once_with(music_bot.playnext, url=_B)
+        mock_ctx.invoke.assert_awaited_once_with(music_bot.join)
+        assert (call := mp.queue_put_front.await_args) is not None
+        assert (call.args[0].webpage_url, call.args[0].query_source) == (_B, "search")
         mp.interject.assert_not_awaited()
         mp.queue_put_next.assert_not_awaited()
+
+    async def test_the_join_and_the_insert_run_under_the_playback_hold(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, mp: MagicMock
+    ) -> None:
+        """The hold is what keeps a restored head from starting ahead of the
+        replay; it is released at the insert, before the confirmation goes out."""
+        calls: list[str] = []
+
+        @contextlib.asynccontextmanager
+        async def hold() -> AsyncIterator[None]:
+            calls.append("hold-enter")
+            yield
+            calls.append("hold-exit")
+
+        mp.defer_playback = hold
+        # A restored queue behind the replay, so the cold front has a notice to send.
+        mp.build_resume_notice_embed = MagicMock(return_value=discord.Embed(title="⏯"))
+        mock_ctx.voice_client = None
+        mock_ctx.invoke = self._join_connects(mock_ctx, calls)
+        mp.queue_put_front = AsyncMock(side_effect=lambda *_a: calls.append("insert"))
+        mock_ctx.send = AsyncMock(side_effect=lambda **_k: calls.append("send"))
+
+        await self._replay(music_bot, mock_ctx)
+
+        assert calls == ["hold-enter", "join", "insert", "hold-exit", "send"]
+
+    async def test_a_join_already_in_flight_is_waited_on_not_started(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, mp: MagicMock
+    ) -> None:
+        """A sibling -play is still connecting: this request waits on that join
+        rather than sending a second one, and inserts once it lands."""
+        self._sibling_join(music_bot, mock_ctx)
+
+        await self._replay(music_bot, mock_ctx)
+
+        mock_ctx.invoke.assert_not_awaited()
+        mp.queue_put_front.assert_awaited_once()
+        mp.interject.assert_not_awaited()
+
+    async def test_a_failed_join_tears_the_cold_start_down_and_inserts_nothing(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, mp: MagicMock
+    ) -> None:
+        """join() reports its own failure, so the creator says nothing more; the
+        player comes down the way -play's would and the song is not inserted."""
+        mock_ctx.voice_client = None  # the stub join leaves it that way
+
+        with patch.object(replay_cmd, "abandon_cold_start", new=AsyncMock()) as abandon:
+            await self._replay(music_bot, mock_ctx)
+
+        abandon.assert_awaited_once_with(music_bot, mock_ctx, mp)
+        mp.queue_put_front.assert_not_awaited()
+        mock_ctx.send.assert_not_awaited()
+
+    async def test_a_waiter_on_a_failed_join_reports_it_itself(
+        self, music_bot: MusicBot, mock_ctx: MagicMock, mp: MagicMock
+    ) -> None:
+        """The failure was reported on the sibling's context, not this one."""
+        self._sibling_join(music_bot, mock_ctx)
+        mock_ctx.voice_client.is_connected.return_value = False
+
+        with patch.object(replay_cmd, "abandon_cold_start", new=AsyncMock()) as abandon:
+            await self._replay(music_bot, mock_ctx)
+
+        abandon.assert_awaited_once()
+        mp.queue_put_front.assert_not_awaited()
+        assert "Couldn't join" in (self._embed(mock_ctx).description or "")
 
     async def test_nothing_to_replay_says_so_and_hands_back_the_cooldown(
         self, music_bot: MusicBot, mock_ctx: MagicMock, mp: MagicMock
@@ -466,7 +518,9 @@ class TestReplayCommand:
         """The request is a registered -play, so the place lock's checks apply: a
         -clear that bumps the generation while the stream warms drops it."""
 
-        async def warm_then_clear(qo: QueueObject, *, redis: Any = None) -> QueueObject:
+        async def warm_then_clear(
+            qo: QueueObject, *, redis: Any = None, confirm: bool = False
+        ) -> QueueObject:
             mp.queue.generation += 1
             return qo
 
@@ -488,7 +542,7 @@ class TestReplayCommand:
         the replayed song's link."""
 
         async def warm_then_remove(
-            qo: QueueObject, *, redis: Any = None
+            qo: QueueObject, *, redis: Any = None, confirm: bool = False
         ) -> QueueObject:
             music_bot._plays.inflight(
                 play_key(mock_ctx), "remove", lambda r: matches_origin(_B, r.query)
@@ -697,23 +751,6 @@ class TestReplayWarmPath:
 
         mp.interject.assert_not_awaited()
         music_bot._command_error.assert_awaited_once()
-
-
-class TestConfirmStream:
-    async def test_without_redis_there_is_nothing_to_prove(
-        self, mock_author: MagicMock
-    ) -> None:
-        item = QueueObject(webpage_url=_B, title="B", requester=mock_author)
-        assert await YTDL.confirm_stream(item, redis=None) is True
-
-    async def test_without_an_entry_there_is_nothing_to_prove(
-        self, mock_author: MagicMock, fake_redis: Redis
-    ) -> None:
-        """prefetch_stream already extracted and probed a miss."""
-        item = QueueObject(webpage_url=_B, title="B", requester=mock_author)
-        with patch("src.youtube._probe_stream_url", new=AsyncMock()) as probe:
-            assert await YTDL.confirm_stream(item, redis=fake_redis) is True
-        probe.assert_not_awaited()
 
 
 class TestReplayDecorators:

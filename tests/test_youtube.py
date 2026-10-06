@@ -3297,6 +3297,84 @@ class TestRevokedStreamUrl:
         assert await _probe_stream_url("") is StreamProbe.DEAD
 
 
+class TestPrefetchStreamConfirm:
+    """`confirm=True`: the gate an interrupt runs while the live song still plays."""
+
+    _URL = "https://www.youtube.com/watch?v=confirmmmmm"
+
+    async def _cache(self, redis: aioredis.Redis, **fields: Any) -> None:
+        data = _fake_ytdl_data(webpage_url=self._URL, **fields)
+        await redis.set(f"ytdl:stream:{self._URL}", orjson.dumps(data), ex=1800)
+
+    def _item(self, mock_ctx: MagicMock) -> QueueObject:
+        return QueueObject(webpage_url=self._URL, title="C", requester=mock_ctx.author)
+
+    async def test_a_recent_verdict_is_handed_back_unprobed(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
+    ) -> None:
+        await self._cache(fake_redis, probed_at=time.time())
+        with (
+            patch("src.youtube._probe_stream_url", new=AsyncMock()) as probe,
+            patch("src.youtube._ytdlp_extract") as extract,
+        ):
+            warmed = await YTDL.prefetch_stream(
+                self._item(mock_ctx), redis=fake_redis, confirm=True
+            )
+        assert warmed is not None
+        probe.assert_not_awaited()
+        extract.assert_not_called()
+
+    async def test_a_stale_verdict_is_probed_and_restamped(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
+    ) -> None:
+        """The play inside _PROBE_REUSE_SECS reuses this verdict instead of
+        probing again after the stop."""
+        await self._cache(fake_redis, probed_at=time.time() - 300)
+        with (
+            patch(
+                "src.youtube._probe_stream_url",
+                new=AsyncMock(return_value=StreamProbe.PLAYABLE),
+            ) as probe,
+            patch("src.youtube._ytdlp_extract") as extract,
+        ):
+            warmed = await YTDL.prefetch_stream(
+                self._item(mock_ctx), redis=fake_redis, confirm=True
+            )
+        assert warmed is not None
+        probe.assert_awaited_once()
+        extract.assert_not_called()
+        raw = await fake_redis.get(f"ytdl:stream:{self._URL}")
+        assert raw is not None
+        assert time.time() - orjson.loads(raw)["probed_at"] < 5
+
+    async def test_without_confirm_a_stale_verdict_is_not_probed(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
+    ) -> None:
+        """The fire-and-forget warm leaves the probe to the play."""
+        await self._cache(fake_redis, probed_at=time.time() - 300)
+        with patch("src.youtube._probe_stream_url", new=AsyncMock()) as probe:
+            warmed = await YTDL.prefetch_stream(self._item(mock_ctx), redis=fake_redis)
+        assert warmed is not None
+        probe.assert_not_awaited()
+
+    async def test_nothing_playable_answers_none(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
+    ) -> None:
+        """A revoked URL that cannot be replaced: the caller stops nothing."""
+        await self._cache(fake_redis, probed_at=time.time() - 300)
+        with (
+            patch(
+                "src.youtube._probe_stream_url",
+                new=AsyncMock(return_value=StreamProbe.DEAD),
+            ),
+            patch("src.youtube._ytdlp_extract", return_value=None),
+        ):
+            warmed = await YTDL.prefetch_stream(
+                self._item(mock_ctx), redis=fake_redis, confirm=True
+            )
+        assert warmed is None
+
+
 class TestCandidateLadderWalk:
     """A revoked URL used to cost a 3-5s re-extraction that re-selected the same
     format — curing a stale URL but not a format YouTube stopped serving. The ladder

@@ -1,5 +1,7 @@
 """`-replay` — play the last song that finished again, from its beginning."""
 
+import asyncio
+import contextlib
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -8,11 +10,22 @@ from discord.ext import commands
 from opentelemetry import trace
 
 from src import play_pipeline
-from src.commands._common import await_restore
+from src.commands._common import await_restore, join_failed_notice
 from src.guild_state import HistoryEntry
 from src.musicplayer import MusicPlayer
-from src.play_placement import Placement, PlaceStalled, PlayMode, place_stalled_notice
+from src.play_placement import (
+    Placement,
+    PlaceStalled,
+    PlayMode,
+    PlayRequest,
+    place_stalled_notice,
+)
 from src.queue_item import QueueObject
+from src.recovery import (
+    abandon_cold_start,
+    cold_start_left_something_playable,
+    join_succeeded,
+)
 from src.util import background_typing, notice_embed, refund_cooldown
 
 if TYPE_CHECKING:
@@ -92,9 +105,8 @@ def replay_item(
 
 async def run(ctx: commands.Context, *, cog: MusicBot) -> None:
     """`-replay` — play the last song that finished again: now, parking a live song
-    to resume after it; next, when nothing is live; through `-playnext` when the bot
-    is out of voice. Refusals hand back the cooldown. See docs/ARCHITECTURE.md#-replay.
-    """
+    to resume after it; next, when nothing is live; after a join when the bot is out
+    of voice. Refusals hand back the cooldown. See docs/ARCHITECTURE.md#-replay."""
     span = trace.get_current_span()
     mp = cog.get_mp(ctx)
     async with background_typing(ctx):
@@ -126,19 +138,14 @@ async def run(ctx: commands.Context, *, cog: MusicBot) -> None:
             return
         span.set_attribute("replay.url", entry.webpage_url)
 
-        # Out of voice, or a join still in flight: -playnext's cold path owns the
-        # join, the gate hold and the teardown on failure, and its placement is the
-        # front whichever way the join race lands.
-        if not ctx.voice_client or cog._plays.join_in_flight(mp.guild_id):
-            span.set_attribute("replay.route", "cold_start")
-            await ctx.invoke(cog.playnext, url=entry.webpage_url)
-            return
-
         qobj = replay_item(
             entry,
             requester=ctx.author,
             queued_at=ctx.message.created_at.timestamp(),
         )
+        # A running join counts as cold: discord.py registers the client before
+        # the handshake completes.
+        cold_start = not ctx.voice_client or cog._plays.join_in_flight(mp.guild_id)
         # Registered like a -play, so it takes the place lock its siblings take,
         # and -clear, -stop or -remove can still drop it until it lands.
         req = cog._plays.register(
@@ -148,7 +155,10 @@ async def run(ctx: commands.Context, *, cog: MusicBot) -> None:
             mode=PlayMode.NOW if live_vc is not None else PlayMode.NEXT,
         )
         try:
-            if live_vc is not None:
+            if cold_start:
+                span.set_attribute("replay.route", "cold_start")
+                await _join_then_front_insert(ctx, qobj, mp, req, cog=cog)
+            elif live_vc is not None:
                 span.set_attribute("replay.route", "now")
                 # resume_paused=False: a paused song comes back playing, on -play's
                 # precedent — the command asked for music.
@@ -174,3 +184,64 @@ async def run(ctx: commands.Context, *, cog: MusicBot) -> None:
             )
         finally:
             cog._plays.retire(req)
+
+
+async def _join_then_front_insert(
+    ctx: commands.Context,
+    qobj: QueueObject,
+    mp: MusicPlayer,
+    req: PlayRequest,
+    *,
+    cog: MusicBot,
+) -> None:
+    """Out of voice, or a join still in flight: join under the gate hold, then
+    front-insert, with nothing to resolve between the two. The join is the guild's
+    one cold join, which a -play resolving beside this may own; join() reports a
+    failure on its creator's context only, so a waiter reports its own. The hold is
+    released at the insert, as -play's is, or with the stack on every other exit."""
+    span = trace.get_current_span()
+    async with contextlib.AsyncExitStack() as hold:
+        await hold.enter_async_context(mp.defer_playback())
+        join, owns_join = cog._plays.cold_join(
+            req, joiner=lambda: ctx.invoke(cog.join), tracked=cog._restore_tasks
+        )
+        try:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(join)
+        except BaseException:
+            # Alone on this cold start (the hold count is this command's), so the
+            # join is cancelled first, before the teardown removes the player it
+            # would rebuild. Another holder owns its own join.
+            if mp.playback_holds == 1 and not join.done():
+                join.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await join
+            await abandon_cold_start(cog, ctx, mp)
+            raise
+        if not join_succeeded(ctx):
+            span.set_attribute("replay.dropped_by", "join_failed")
+            await abandon_cold_start(cog, ctx, mp)
+            if not owns_join:
+                await ctx.send(embed=join_failed_notice(qobj.webpage_url))
+            return
+        try:
+            await play_pipeline.enqueue_single(
+                ctx,
+                qobj,
+                mp,
+                req,
+                placement=Placement.COLD_FRONT,
+                release_hold=hold.aclose,
+                cog=cog,
+            )
+        except PlaceStalled as stall:
+            if not cold_start_left_something_playable(ctx, mp):
+                await abandon_cold_start(cog, ctx, mp)
+            await ctx.send(
+                embed=place_stalled_notice(before_the_put=stall.before_the_put)
+            )
+            return
+        # Refused at the lock with the join already in the channel: tear down
+        # unless a sibling or a restore left something playable there.
+        if not req.placed and not cold_start_left_something_playable(ctx, mp):
+            await abandon_cold_start(cog, ctx, mp)

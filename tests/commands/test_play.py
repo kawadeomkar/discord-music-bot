@@ -2022,7 +2022,7 @@ class TestNowFlag:
         )
         play_pipeline.queue_source = AsyncMock(return_value=qobj)
         prefetch = AsyncMock(
-            side_effect=lambda qo, *, redis=None: dataclasses.replace(
+            side_effect=lambda qo, *, redis=None, confirm=False: dataclasses.replace(
                 qo, duration=180, uploader="Chan"
             )
         )
@@ -2075,7 +2075,8 @@ class TestNowFlag:
         assert prefetch.await_args is not None
         (warmed,) = prefetch.await_args.args
         assert (warmed.webpage_url, warmed.interjected) == (qobj.webpage_url, True)
-        assert prefetch.await_args.kwargs == {"redis": music_bot.redis}
+        # confirm=True: a stale cached verdict is probed here, not after the stop.
+        assert prefetch.await_args.kwargs == {"redis": music_bot.redis, "confirm": True}
         assert order == ["prefetch", "interject"]
 
     async def test_the_prefetch_settles_before_the_place_lock(

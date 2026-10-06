@@ -9227,6 +9227,57 @@ class TestLoop:
         assert len(music_player.history) == 1
         assert music_player.history[0].title == mock_song.title
 
+    async def test_the_ended_song_is_unrecorded_until_its_row_is_written(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """-replay reads ended_unrecorded for the play the loop has stopped
+        advertising but not yet recorded. The window opens at the prefetch await,
+        is still open while history.add runs (the cache append lands before the
+        Redis await), and closes with the iteration."""
+        music_player._restore_complete.set()
+        music_player.bot.wait_until_ready = AsyncMock()
+        mocked(music_player.bot.is_closed).side_effect = [False, True]
+        music_player.bot.loop = asyncio.get_running_loop()
+
+        observed: list[object] = []
+
+        async def observe_at_prefetch_await(_self: object) -> None:
+            observed.append(music_player.ended_unrecorded)
+
+        real_add = type(music_player.history).add
+
+        async def observe_at_add(self_: GuildHistory, entry: HistoryEntry) -> None:
+            observed.append(music_player.ended_unrecorded)
+            await real_add(self_, entry)
+
+        seed_queue(music_player.queue, queue_obj)
+
+        vc = object.__new__(discord.VoiceClient)
+        vc.play = MagicMock()
+        mocked(music_player._guild).voice_client = vc
+
+        music_player.play_next.wait = AsyncMock()
+
+        with (
+            patch.object(
+                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            ),
+            patch.object(
+                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
+            ),
+            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            patch.object(
+                MusicPlayer, "_prefetch_next_song", new=observe_at_prefetch_await
+            ),
+            patch.object(type(music_player.history), "add", new=observe_at_add),
+            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+        ):
+            await music_player.loop()
+
+        assert observed == [mock_song, mock_song]
+        assert music_player.ended_unrecorded is None
+        assert len(music_player.history) == 1
+
     async def test_song_that_produced_no_audio_is_not_treated_as_played(
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
     ) -> None:
@@ -15746,3 +15797,34 @@ class TestQueuePutNextClearsAClaimThatArrivedLate:
             )
 
         assert len(calls) == 1
+
+
+class TestEndedUnrecorded:
+    """What the property offers -replay from the window the loop test above opens:
+    only a play the loop will record."""
+
+    def test_an_ended_song_that_will_be_recorded(
+        self, music_player: MusicPlayer
+    ) -> None:
+        song = loop_song("https://yt.com/v=ended", "Ended", position=30.0)
+        music_player._ended_song = song
+        assert music_player.ended_unrecorded is song
+
+    def test_a_parked_song_is_not_unrecorded(self, music_player: MusicPlayer) -> None:
+        """Its resume tail records it; replaying it would play it twice."""
+        song = loop_song("https://yt.com/v=parked", "Parked", position=30.0)
+        music_player._ended_song = song
+        music_player._skip_history_for = song
+        assert music_player.ended_unrecorded is None
+
+    def test_a_song_nobody_heard_is_not_unrecorded(
+        self, music_player: MusicPlayer
+    ) -> None:
+        """No audio means no row (or a retry): there is nothing to replay."""
+        song = loop_song("https://yt.com/v=silent", "Silent", position=0.0)
+        song.produced_audio = False
+        music_player._ended_song = song
+        assert music_player.ended_unrecorded is None
+
+    def test_nothing_ended(self, music_player: MusicPlayer) -> None:
+        assert music_player.ended_unrecorded is None

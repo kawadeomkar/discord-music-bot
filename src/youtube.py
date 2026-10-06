@@ -1939,6 +1939,8 @@ class YTDL(discord.FFmpegOpusAudio):
         cls,
         qo: QueueObject,
         redis: Optional[aioredis.Redis] = None,
+        *,
+        confirm: bool = False,
     ) -> Optional[QueueObject]:
         """Populate the stream URL cache for a queued song so yt_stream() is a
         cache hit by the time it plays. No-op with no redis or an already-cached
@@ -1948,7 +1950,13 @@ class YTDL(discord.FFmpegOpusAudio):
         the cache or the extraction knew, when it lacked them — and None ONLY when
         an extraction was attempted and produced nothing, so an interjection can
         decline a head it cannot prove playable. Anything unprovable — no Redis —
-        answers with the item as it came."""
+        answers with the item as it came.
+
+        `confirm` is for a caller about to stop what is playing for `qo`: a cached
+        URL whose verdict is older than _PROBE_REUSE_SECS is probed now, walking the
+        ladder and re-extracting a revoked one, and a PLAYABLE verdict is restamped
+        so the play reuses it. None when nothing playable came of that. A miss is
+        probed by its extraction either way."""
         trace.get_current_span().set_attribute("ytdl.url", qo.webpage_url)
         if redis is None:
             trace.get_current_span().set_attribute("ytdl.skipped", True)
@@ -1958,6 +1966,18 @@ class YTDL(discord.FFmpegOpusAudio):
         already_cached = cached is not None
         trace.get_current_span().set_attribute("ytdl.already_cached", already_cached)
         if already_cached:
+            if confirm and not _probe_is_recent(cached):
+                try:
+                    cached = await cls._resolve_playable_stream(qo, redis, stamp=True)
+                except Exception as e:
+                    trace.get_current_span().record_exception(e)
+                    trace.get_current_span().set_status(
+                        StatusCode.ERROR, f"confirm failed: {e}"
+                    )
+                    log.warning(
+                        f"could not confirm the stream for {qo.webpage_url}: {e}"
+                    )
+                    return None
             return _enrich_queueobject(qo, cached)
         try:
             # Single-video cast: stream opts on a watch URL never yield a
@@ -1988,29 +2008,6 @@ class YTDL(discord.FFmpegOpusAudio):
             await asyncio.shield(_start_stream_warm(redis, cache_key, data))
             return _enrich_queueobject(qo, data)
         return None
-
-    @classmethod
-    @_tracer.start_as_current_span("ytdl.confirm_stream")
-    async def confirm_stream(
-        cls, qo: QueueObject, redis: Optional[aioredis.Redis] = None
-    ) -> bool:
-        """Whether `qo`'s cached stream URL plays, proven before a caller stops what
-        is playing for it. prefetch_stream answers a cache hit unprobed, and a hit
-        probed past _PROBE_REUSE_SECS would be probed by the play instead — after
-        the stop, in silence. Here the probe, any ladder walk and any re-extraction
-        run first, and a PLAYABLE verdict is restamped for the play to reuse. True
-        when there is nothing to prove: no Redis, no entry, or a verdict still fresh."""
-        if redis is None:
-            return True
-        cached = await _stream_cache_get(redis, _stream_cache_key(qo.webpage_url))
-        if cached is None or _probe_is_recent(cached):
-            return True
-        try:
-            await cls._resolve_playable_stream(qo, redis, stamp=True)
-        except Exception as e:
-            log.warning(f"confirm_stream failed for {qo.webpage_url}: {e}")
-            return False
-        return True
 
     @staticmethod
     def _candidate_ladder(data: YTDLVideoInfo) -> list[AudioCandidate]:

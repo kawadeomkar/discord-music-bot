@@ -31,6 +31,12 @@ again and it goes one song further back. It has a 5-second per-server cooldown, 
 old command did. Tell your users: anyone used to `-rp` or `-replay` restarting the
 current song now needs `-restart`.
 
+**`-play --now` and `-replay` check the song's stream link before they interrupt.**
+A cached link that YouTube had since revoked used to be noticed only after the current
+song stopped, so its replacement was fetched in silence; the check now runs while the
+current song keeps playing, and a link that cannot be replaced leaves the current song
+alone. A song whose link was checked in the last few seconds is not checked again.
+
 **If you watch the bot's traces, queries on the old names change meaning.** The
 restart command's spans and attributes moved: `bot.replay` → `bot.restart`,
 `player.replay` → `player.restart`, `replay.outcome`/`replay.position`/`replay.stopped`

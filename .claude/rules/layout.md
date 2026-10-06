@@ -37,11 +37,11 @@ src/
 │                     # -queue and the queued-collection cards list through it
 ├── guild_history.py  # GuildHistory — played-song history (capped Redis list + in-memory cache; writes feed the outbox while the archive is enabled, reads never touch Postgres) and its embeds; the command body is commands/history.py
 ├── history_archive.py# Postgres archive (asyncpg) + HistoryOutboxDrainer (outbox → play_history)
-├── recovery.py       # Voice-session lifecycle: rejoin after restart (crash recovery), the alone-in-channel leave watchdog (a countdown card ticked down to a final frame saying which way it went), and the voice helpers: the cold-start checks -play and -resume share, and how -join and cleanup() take a client down
+├── recovery.py       # Voice-session lifecycle: rejoin after restart (crash recovery), the alone-in-channel leave watchdog (a countdown card ticked down to a final frame saying which way it went), and the voice helpers: the cold-start checks -play, -replay and -resume share, and how -join and cleanup() take a client down
 ├── commands/         # ONE MODULE PER COMMAND — commands/<command>.py, each exposing
 │                     # run(). The cog holds registration and one try/except; every
 │                     # body is here. _common.py holds the restore guard three of the
-│                     # queue commands share. A command with a domain module (history,
+│                     # queue commands share, and the notices two bodies render. A command with a domain module (history,
 │                     # leaderboard, debug, ping, analytics) keeps only its entry point
 │                     # here and imports the machinery
 ├── play_pipeline.py  # the machinery behind -play/-playnow: resolve, place, interject

@@ -317,7 +317,7 @@ Every command also accepts a `--help` flag anywhere in its message: `MusicBotApp
 | `-stop` | `st` | — | Stop playback, disconnect from voice, and clean up the player. |
 | `-pause` | `po` | — | Pause playback. Adds ⏸️ and sends a confirmation embed showing the frozen position. |
 | `-resume` | `r` | — | Resume paused playback; the paused card leaves the block, and a response hosting it is re-hosted so the bar sits at the channel bottom. |
-| `-replay` | `rp`, `previous` | — | Play the last song that finished again from `0:00`, passing over the live song and songs parked to resume: built straight from the `HistoryEntry` (`commands/replay.py`'s `replay_item()`), so nothing is resolved. Interrupts a live song, which resumes after it; plays next with nothing live; joins first through `-playnext` when out of voice. 5 s guild cooldown. See [-replay](#-replay). |
+| `-replay` | `rp`, `previous` | — | Play the last song that finished again from `0:00`, passing over the live song and songs parked to resume: built straight from the `HistoryEntry` (`commands/replay.py`'s `replay_item()`), so nothing is resolved. Interrupts a live song, which resumes after it; plays next with nothing live; joins first, then front-inserts, when out of voice. 5 s guild cooldown. See [-replay](#-replay). |
 | `-restart` | `rs` | — | Restart the live song from its beginning: a copy carrying no `ts` is front-inserted (`commands/restart.py`'s `restart_current()` → `RestartOutcome`), resolved, and the song is stopped. Nothing is dropped from the queue. Refused below `MIN_RESTART_POSITION_SECS`. See [-restart](#-restart). |
 | `-join` | `summon` | — | Join the user's voice channel (`connect(timeout=10.0)`). Saves channel IDs to Redis. |
 | `-shuffle` | — | — | Shuffle all songs currently in the queue (requires 4+ songs). |
@@ -573,7 +573,7 @@ flowchart TD
 Key properties:
 
 - **Resume fidelity**: the parked song's position comes from `position_secs` (the frame counter), stored as `ts` on an `is_resume` `SongQueueEntry`. When the loop dequeues that entry it seeks via FFmpeg `-ss ts` and, if `start_paused`, comes back paused — the interruption is invisible to playback position.
-- **Warm before interrupt**: `prefetch_stream` is **awaited** (not fire-and-forget like `queue_put`'s warm-up) so the current song keeps playing through a possible yt-dlp miss rather than cutting to silence before the interjected song is ready. A cache hit is not probed by the warm, so `YTDL.confirm_stream` follows it: a verdict older than `_PROBE_REUSE_SECS` is probed now, a revoked URL re-extracted, and a PLAYABLE one restamped for the play to reuse — the probe lands before the stop rather than in the silence after it.
+- **Warm before interrupt**: `prefetch_stream` is **awaited** (not fire-and-forget like `queue_put`'s warm-up) so the current song keeps playing through a possible yt-dlp miss rather than cutting to silence before the interjected song is ready. `confirm=True`: a cache hit whose verdict is older than `_PROBE_REUSE_SECS` is probed now, a revoked URL re-extracted, and a PLAYABLE one restamped for the play to reuse — the probe lands before the stop rather than in the silence after it.
 - **Nearly-finished guard**: a song with almost no time left gets no resume entry (`resume_position is None`) — it just ends.
 - **Stacking**: interjecting on top of an already-interjected song parks it like any other, in front of the tails already waiting, so the queue unwinds LIFO and every parked song returns. Depth is unbounded and recorded on the span as `interject.depth` (the run of consecutive `is_resume` entries starting after the claimed prefix — `_cursor + 1`, not display index 1, because `put_front` inserts behind a dequeued-but-uncommitted item — i.e. parked *plays*, via `GuildQueue.resume_tail_depth`). `ts` is absolute at every level, so a tail of a tail resumes at the position actually reached rather than at its own fragment's start.
 - **History once**: `_skip_history_for` holds the parked song's identity so the stop-transition's history step skips it — it is recorded exactly once, when its resume tail finishes. It holds the song object (not a bare flag) because the song can end naturally during `interject()`'s awaits. The same marker is what lets a *teardown* record safely: `cog.cleanup` claims the mid-play song through `MusicPlayer.claim_current_song_for_history()`, which declines when the marker already names it (a parked tail will record the play on `-resume`) and otherwise takes the marker so the loop cannot record it twice.
@@ -607,13 +607,13 @@ repeat goes one song further back until nothing is left.
 
 **Nothing is resolved.** `replay_item()` builds a resolved `QueueObject` from the
 `HistoryEntry`: the row carries `webpage_url`, title, duration, uploader and thumbnail,
-and `ytdl:stream` is keyed by that same `webpage_url`. The interrupt waits on two
-checks while the live song plays: `prefetch_stream` (a cache GET, or the extraction on a
-miss) and `YTDL.confirm_stream`. A replayed song's cached verdict is at least one song
-old, far outside `_PROBE_REUSE_SECS`, so the play-time resolve would probe it after
-`vc.stop()`, in silence; `confirm_stream` runs that probe first — walking the ladder and
-re-extracting if the URL was revoked — and restamps `probed_at`, so the play reuses the
-verdict. A song replayed inside the stream cache's window (at most 30 minutes from its
+and `ytdl:stream` is keyed by that same `webpage_url`. The interrupt waits on one
+check while the live song plays: `prefetch_stream(confirm=True)` — a cache GET, or the
+extraction on a miss. A replayed song's cached verdict is at least one song old, far
+outside `_PROBE_REUSE_SECS`, so the play-time resolve would probe it after `vc.stop()`,
+in silence; `confirm` runs that probe first — walking the ladder and re-extracting if
+the URL was revoked — and restamps `probed_at`, so the play reuses the verdict. A
+song replayed inside the stream cache's window (at most 30 minutes from its
 last extraction) costs Redis reads and one probe, and no yt-dlp call unless YouTube
 revoked the URL. Re-entering `-play` with the link instead would look `ytdl:source` up
 under the canonical watch URL, a key that a search, a Spotify link or a `youtu.be` link
@@ -629,9 +629,9 @@ cannot rebuild it; `requester` and the ask-time fields name the caller, as for
 |---|---|
 | a song live, playing or paused | `play_pipeline.interject_resolved()`, the post-resolve half `interject_flow` shares: the two checks above as a gate, `settle_prefetch()`, then `interject()` under the place lock. The live song is parked and resumes after; a paused one comes back playing (`resume_paused=False`, on `-play`'s precedent) |
 | connected, nothing live | `enqueue_single(placement=NEXT)`: front-inserted, which with an empty queue is now |
-| out of voice, or a join in flight | `ctx.invoke(cog.playnext, url=…)`, through discord.py as the commands rules require. `-playnext`'s cold path owns the join, the gate hold and the teardown on failure, and its forced `NEXT` mode lands the song at the front whichever way a join race resolves — never at the tail, and never as an interjection. Its own wrapper renders its failures. It resolves the link alongside the voice handshake, and records the link's host as `query_source` |
+| out of voice, or a join in flight | `_join_then_front_insert()`: `-play`'s cold start without the resolve. Under `defer_playback()`, the guild's one cold join (`PlayRegistry.cold_join`, shared with a `-play` resolving beside it; `-join` runs through discord.py), `join_succeeded` checked, then `enqueue_single(placement=COLD_FRONT)` with the hold released at the insert. A failed join tears the player down through `abandon_cold_start`, and a waiter on a sibling's failed join reports it itself (`join_failed_notice`), since `join()` reports only to its creator. Nothing is resolved on this route either, so the row's `query_source` is kept |
 
-**It is a registered `-play`.** Both connected routes register a `PlayRequest` and place
+**It is a registered `-play`.** Every route registers a `PlayRequest` and places
 through `PlayRegistry.place()`. The same-channel gate applies at dispatch and again at
 the insert, as for every command but plain `-play`. A `-clear`, `-stop` or
 `-remove <link>` that lands while the stream warms drops it, and it serializes with a

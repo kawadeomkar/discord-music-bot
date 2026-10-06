@@ -27,8 +27,13 @@ from src.play_placement import (
     PlayRequest,
     split_play_args,
 )
+from src.commands._common import join_failed_notice
 from src.musicplayer import RESTORE_WAIT_SECS
-from src.recovery import abandon_cold_start, join_succeeded
+from src.recovery import (
+    abandon_cold_start,
+    cold_start_left_something_playable,
+    join_succeeded,
+)
 from src.sources import (
     SoundcloudSource,
     SpotifySource,
@@ -42,7 +47,6 @@ from src.util import (
     get_logger,
     notice_embed,
 )
-from src.commands._common import echo
 from src.queue_progress import EnqueueProgress, enqueue_progress, is_collection
 
 # Stage functions resolve through the module per call: the test seam is the name
@@ -382,7 +386,7 @@ async def _resolve_and_place(
                 await abandon_cold_start(cog, ctx, mp)
                 # The creator was told by join() itself. Returned, not sent: no
                 # await may land between the teardown decision and the release.
-                return None if owns_join else _join_failed_notice(url)
+                return None if owns_join else join_failed_notice(url)
         else:
             qobj = await play_pipeline.queue_source(
                 ctx,
@@ -460,14 +464,14 @@ async def _resolve_and_place(
                     cog=cog,
                 )
         except PlaceStalled as stall:
-            if cold_start and not _cold_start_left_something_playable(ctx, mp):
+            if cold_start and not cold_start_left_something_playable(ctx, mp):
                 await abandon_cold_start(cog, ctx, mp)
             return place_stalled_notice(before_the_put=stall.before_the_put)
         if cold_start and not req.placed:
             # Refused at the lock, with the join already in the channel: tear
             # down like the other exits, unless a sibling or a restore left
             # something playable there.
-            if not _cold_start_left_something_playable(ctx, mp):
+            if not cold_start_left_something_playable(ctx, mp):
                 await abandon_cold_start(cog, ctx, mp)
             return None
     return None
@@ -478,23 +482,6 @@ def _placement_note(mode: PlayMode) -> str:
     _resolve_and_place only with nothing to interrupt, so both flags mean the
     same thing here."""
     return "" if mode is PlayMode.NORMAL else "Plays next once it's queued."
-
-
-def _cold_start_left_something_playable(ctx: commands.Context, mp: MusicPlayer) -> bool:
-    """Whether a cold start refused AFTER its join should leave the session up:
-    with the connection up and the queue not empty, the songs are a sibling's
-    or a restored queue's, and a teardown would disconnect a working session.
-    Synchronous, so the caller decides before its gate release."""
-    return join_succeeded(ctx) and mp.queue.display_size() > 0
-
-
-def _join_failed_notice(query: str) -> discord.Embed:
-    """A waiting request's own report of a failed cold-start join: join() reports
-    only into the context of the request that created it."""
-    return notice_embed(
-        f"Couldn't join the voice channel, so your song wasn't queued: {echo(query)}",
-        discord.Color.red(),
-    )
 
 
 def _restore_unreachable_notice() -> discord.Embed:
