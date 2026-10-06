@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from enum import Enum
 from typing import Any, Final, Optional, TypedDict, Union, cast
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 import aiohttp
 import discord
@@ -251,6 +251,10 @@ class YTDLVideoMetadata(TypedDict, total=False):
     abr: float
     asr: int
     acodec: str
+    # Container extension. Read beside acodec by _encode_bitrate_kbps, because a
+    # direct WAV or AIFF arrives with acodec=None: yt-dlp infers acodec from the
+    # extension only for aac/opus/mp3/flac/vorbis.
+    ext: str
     # Channel count of the served format. _passthrough_codec refuses more than
     # two: `-c:a copy` also copies OpusHead, and clients decode only the front pair.
     audio_channels: int
@@ -740,6 +744,9 @@ _STREAM_CACHE_FIELDS = frozenset(
         # Absent reads as re-encode in _passthrough_codec, so a cache hit must
         # carry it or passthrough silently stops applying.
         "audio_channels",
+        # WAV and AIFF report no acodec, so _encode_bitrate_kbps reads this too:
+        # a cache hit without it silently drops those back to 128k.
+        "ext",
         # Format shape, so cache hits stay attributable (_record_serving_format).
         "format_id",
         "protocol",
@@ -755,6 +762,11 @@ _STREAM_CACHE_FIELDS = frozenset(
 # Once per format per process, so an outage does not warn on every song.
 # Optional[str] because an info-dict can omit format_id.
 _DEGRADED_FORMAT_WARNED: set[Optional[str]] = set()
+# Same rule, for a YouTube Opus itag the passthrough allowlist does not name.
+_UNKNOWN_OPUS_ITAG_WARNED: set[str] = set()
+# YouTube's audio-itag space is a few dozen wide, so this is a backstop against a
+# serve that is not an itag at all rather than an expected bound.
+_MAX_UNKNOWN_OPUS_ITAGS: Final[int] = 64
 
 
 def _record_serving_format(data: YTDLVideoMetadata) -> None:
@@ -782,6 +794,77 @@ def _record_serving_format(data: YTDLVideoMetadata) -> None:
             f"(format_id={format_id}, protocol={data.get('protocol')}) — the "
             "audio-only primary is degraded and the player is on the fallback ladder"
         )
+    _warn_unknown_opus_itag(data)
+
+
+def _warn_unknown_opus_itag(data: YTDLVideoMetadata) -> None:
+    """Say so when YouTube serves an Opus format the allowlist does not cover.
+
+    That serve is re-encoded, spending a lossy generation on a source that could
+    have been copied. Scoped to a format_id that leads with an itag, which is what
+    YouTube's are and what SoundCloud's named `http_opus` rungs are not. Once per
+    format id per process, and never for a serve the gate accepted.
+    Response: see docs/ARCHITECTURE.md#an-unknown-opus-itag.
+    """
+    format_id = str(data.get("format_id") or "")
+    if not _ITAG_LED_FORMAT_ID.fullmatch(format_id):
+        return
+    if format_id in _UNKNOWN_OPUS_ITAG_WARNED:
+        return
+    if _passthrough_itag(format_id) in _PASSTHROUGH_FORMAT_IDS:
+        # Covered, so not the thing this warns about. The gate also refuses a
+        # covered format whose cache entry predates `audio_channels`, which
+        # _STREAM_CACHE_FIELDS expects for the stream TTL after a deploy.
+        return
+    if not str(data.get("acodec") or "").startswith("opus"):
+        return
+    if _passthrough_codec(data, filtered=False) is not None:
+        return
+    if len(_UNKNOWN_OPUS_ITAG_WARNED) < _MAX_UNKNOWN_OPUS_ITAGS:
+        _UNKNOWN_OPUS_ITAG_WARNED.add(format_id)
+    log.warning(
+        f"YouTube served Opus format {format_id}, which is not in the passthrough "
+        f"allowlist ({sorted(_PASSTHROUGH_FORMAT_IDS)}), so the song was "
+        f"re-encoded instead of copied (audio_channels="
+        f"{data.get('audio_channels')}) — see ARCHITECTURE.md#an-unknown-opus-itag"
+    )
+
+
+# Lossless by codec, and by container for the two that report no codec at all:
+# yt-dlp infers `acodec` from the extension only for aac/opus/mp3/flac/vorbis, so a
+# direct WAV arrives with acodec=None. Which containers count, and why m4a is not
+# one of them: docs/ARCHITECTURE.md#encoder-mode.
+_LOSSLESS_ACODECS = frozenset({"flac", "alac"})
+_LOSSLESS_EXTS = frozenset({"flac", "wav", "aiff", "aif"})
+# Discord's own ceiling. libopus caps a packet at 1276 B, so the largest 20 ms
+# datagram is 1320-1324 B of UDP payload once DAVE's frame trailer and discord.py's
+# RTP header, nonce and Poly1305 tag are on it. See docs/ARCHITECTURE.md#encoder-mode.
+_ENCODE_BITRATE_CAP_KBPS = 384
+# discord.py's default, which it emits as `-b:a 128k` with or without us.
+_DEFAULT_ENCODE_KBPS = 128
+
+
+def _encode_bitrate_kbps(
+    data: YTDLVideoMetadata, *, channel_bitrate: Optional[int]
+) -> Optional[int]:
+    """The encoder bitrate to ask for, or None to leave discord.py's 128k.
+
+    Only for a source that is actually lossless, where it buys 2 dB at 256k
+    (39.6 -> 41.5 measured). An Opus serve gains 0.0-0.3 dB, because the encode
+    saturates on what the source already threw away; an AAC one gains 0.6-2.0 dB,
+    which does not pay for doubling its voice traffic.
+    See docs/ARCHITECTURE.md#encoder-mode.
+    """
+    if not channel_bitrate:
+        return None
+    lossless = (
+        data.get("acodec") in _LOSSLESS_ACODECS or data.get("ext") in _LOSSLESS_EXTS
+    )
+    if not lossless:
+        return None
+    kbps = min(channel_bitrate // 1000, _ENCODE_BITRATE_CAP_KBPS)
+    # Below the default is not an improvement, and equal to it is not a change.
+    return kbps if kbps > _DEFAULT_ENCODE_KBPS else None
 
 
 def _source_cache_key(search: str) -> str:
@@ -861,6 +944,20 @@ def _playlist_cache_key(url: str) -> str:
 # Opus itags. The allowlist IS the frame-duration check, since the info-dict reports
 # no frame duration and "opus" alone cannot be trusted to mean 20ms.
 _PASSTHROUGH_FORMAT_IDS = frozenset({"249", "250", "251"})
+# A YouTube audio format id: the itag, and `-N` on a video with several audio
+# tracks, where N numbers the track and the encode is the itag's own.
+_ITAG_FORMAT_ID = re.compile(r"(\d+)(?:-\d+)?", re.ASCII)
+# Anything YouTube-shaped, which also takes in a suffix the allowlist cannot speak
+# for (`251-drc`).
+_ITAG_LED_FORMAT_ID = re.compile(r"\d+(?:-.+)?", re.ASCII)
+
+
+def _passthrough_itag(format_id: object) -> Optional[str]:
+    """The itag of a format id the allowlist can speak for, or None: `251`, and
+    `251-23` alike. See docs/ARCHITECTURE.md#audio-pipeline."""
+    match = _ITAG_FORMAT_ID.fullmatch(str(format_id or ""))
+    return match[1] if match else None
+
 
 # OpusHead + OpusTags, which RFC 7845 mandates at the head of every Ogg Opus stream.
 # discord.py yields them from read() like audio, so YTDL discounts exactly two.
@@ -902,7 +999,7 @@ def _passthrough_codec(data: YTDLVideoMetadata, *, filtered: bool) -> Optional[s
         return None
     if data.get("audio_channels") not in (1, 2):
         return None
-    if str(data.get("format_id") or "") not in _PASSTHROUGH_FORMAT_IDS:
+    if _passthrough_itag(data.get("format_id")) not in _PASSTHROUGH_FORMAT_IDS:
         return None
     return "copy"
 
@@ -1468,9 +1565,50 @@ class _NothingFound(Exception):
         self.public = public
 
 
+def _nothing_playable(search: str) -> _NothingFound:
+    """The miss for a term whose result holds no playable entry."""
+    log.warning(f"no playable result for {search!r}")
+    return _NothingFound(
+        ExtractionError("Couldn't find anything playable for that.", expected=True)
+    )
+
+
 _SEARCH_KIND_ISRC: Final[str] = "isrc"
 _SEARCH_KIND_TITLE: Final[str] = "title"
 _SEARCH_KIND_TITLE_MATCHED: Final[str] = "title_matched"
+_SEARCH_KIND_MUSIC: Final[str] = "music"
+
+# A YouTube video id. Music search answers with album (`MPREb_…`) and channel
+# (`UC…`) ids beside the tracks, and length is what separates them.
+_VIDEO_ID_LEN: Final[int] = 11
+
+# Shortest query word that can carry a match. Three, because "xvi" is a real ask
+# and a two-letter word ("u2") is shared by too much to mean anything.
+_MIN_MATCH_WORD: Final[int] = 3
+_WORD_RE = re.compile(r"[a-z0-9]+")
+# Words that carry no identity, so sharing one is no evidence: a stranger's title
+# matched "song", "the" or "you" in a nonsense query. Kept out of both sides.
+_MATCH_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "the", "and", "you", "your", "for", "with", "from", "that", "this", "are",
+        "not", "does", "was", "but", "all", "out", "now", "into", "about", "what",
+        "song", "songs", "track", "music", "official", "video", "audio", "lyrics",
+        "lyric", "feat", "version", "full", "hd", "new",
+    }
+)  # fmt: skip
+# Renditions of a song that are not the song. Music search can rank one first —
+# measured, a karaoke upload ahead of the original — so a title carrying one is
+# passed over unless the ask names it too.
+_MATCH_VARIANT_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "karaoke", "nightcore", "instrumental", "cover", "remix", "slowed", "sped",
+        "reverb", "8d", "live", "acapella", "acoustic", "piano", "tutorial", "reaction",
+    }
+)  # fmt: skip
+# How far a candidate may run from the length the ask already knows (Spotify's)
+# and still be that recording. A judgment, not a measurement: re-encodes and
+# re-uploads land within seconds, and an edit or extended cut lands well outside.
+_MUSIC_DURATION_TOLERANCE_SECS: Final[int] = 10
 
 # How many results a length gets to choose between. One search POST costs the same
 # for one result as for five (0.51 s either way), but a PROCESSED search extracts
@@ -1514,6 +1652,73 @@ def _search_terms(
     else:
         terms.append((_SEARCH_KIND_TITLE, search))
     return terms
+
+
+def _match_words(text: str) -> set[str]:
+    """The words of `text` that can carry a match: long enough, and not stopwords."""
+    return {
+        word
+        for word in _WORD_RE.findall(text.lower())
+        if len(word) >= _MIN_MATCH_WORD and word not in _MATCH_STOPWORDS
+    }
+
+
+def _music_candidate_matches(query: str, title: Optional[str]) -> bool:
+    """Whether a music-search title is plausibly an answer to `query`: it shares at
+    least half the ask's identifying words and is no rendition (karaoke, a live set)
+    the ask did not name. See docs/ARCHITECTURE.md#the-music-search-fallback."""
+    wanted = _match_words(query)
+    if not wanted:
+        return False
+    words = set(_WORD_RE.findall((title or "").lower()))
+    if (words & _MATCH_VARIANT_WORDS) - set(_WORD_RE.findall(query.lower())):
+        return False
+    shared = wanted & words
+    return bool(shared) and 2 * len(shared) >= len(wanted)
+
+
+def _music_duration_fits(duration: Optional[int], expected: Optional[int]) -> bool:
+    """Whether a resolved candidate's length is the recording the ask knows. Music
+    search's flat entries carry no duration, so this is read after the resolve."""
+    if expected is None or duration is None:
+        return True
+    return abs(int(duration) - expected) <= _MUSIC_DURATION_TOLERANCE_SECS
+
+
+async def _ytmusic_candidate_url(
+    search: str,
+    *,
+    pool_slot: Optional[contextlib.AbstractAsyncContextManager[Any]] = None,
+) -> Optional[str]:
+    """The watch URL of the first track music.youtube.com answers `search` with that
+    passes the relevance gate, or None. FLAT only: processed, one age-restricted
+    track in the result set raises for the whole search.
+    See docs/ARCHITECTURE.md#the-music-search-fallback."""
+    query = _SEARCH_PREFIX_RE.sub("", search).strip()
+    if not query:
+        return None
+    url = "https://music.youtube.com/search?q=" + quote_plus(query)
+    data = await _extract_for_source(
+        _inflight_key(_source_cache_key(url), "music"),
+        ExtractRequest(url=url, opts=_YTDL_FLAT_SEARCH_OPTS),
+        url,
+        pool_slot=pool_slot,
+    )
+    for entry in (data or {}).get("entries") or []:
+        # Music search interleaves album and channel pages with the tracks, as
+        # `YoutubeTab` entries carrying an `MPREb_`/`UC` id and no title.
+        # select_search_entry cannot tell them apart — they are not `_type`
+        # "playlist" — and queueing one plays nothing.
+        if not entry or entry.get("ie_key") != "Youtube":
+            continue
+        video_id = str(entry.get("id") or "")
+        if len(video_id) != _VIDEO_ID_LEN:
+            continue
+        if not _music_candidate_matches(query, entry.get("title")):
+            continue
+        return f"https://www.youtube.com/watch?v={video_id}"
+    trace.get_current_span().set_attribute("ytdl.music_no_match", True)
+    return None
 
 
 def _first_video_entry(
@@ -1659,8 +1864,18 @@ async def _revalidate_source(
 
 class YTDL(discord.FFmpegOpusAudio):
     FFMPEG_OPTS = {
-        "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-        "options": "-vn",
+        # `-reconnect_on_http_error 5xx` is what answers a mid-song 503; the
+        # `-reconnect` beside it covers a truncated stream. Needs an ffmpeg no older
+        # than late 2020. See docs/ARCHITECTURE.md#mid-song-reconnects.
+        "before_options": (
+            "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+            " -reconnect_on_http_error 5xx"
+        ),
+        # discord.py emits `-fec true -packet_loss 15` on every spawn, and libopus
+        # answers in-band FEC above 8 % expected loss by leaving CELT for SILK/hybrid
+        # on every frame. These trail its arguments, so they win; `-c:a copy` has no
+        # encoder to read them. See docs/ARCHITECTURE.md#encoder-mode.
+        "options": "-vn -fec false -packet_loss 0",
     }
 
     def __init__(
@@ -1673,14 +1888,18 @@ class YTDL(discord.FFmpegOpusAudio):
         before_options: Optional[str] = None,
         options: Optional[str] = None,
         codec: Optional[str] = None,
+        bitrate: Optional[int] = None,
     ) -> None:
         # codec=None keeps discord.py's `-c:a libopus` default; "copy" remuxes.
+        # bitrate=None keeps its 128k default; a kbps int raises the encode target
+        # for the one source worth it. The copy path reads neither.
         super().__init__(
             url,
             executable="ffmpeg",
             before_options=before_options,
             options=options,
             codec=codec,
+            bitrate=bitrate,
         )
 
         # The ask this source plays, held rather than copied field by field. Every
@@ -2100,6 +2319,7 @@ class YTDL(discord.FFmpegOpusAudio):
         channel: discord.TextChannel,
         *,
         volume: float = 1.0,
+        channel_bitrate: Optional[int] = None,
         redis: Optional[aioredis.Redis] = None,
         allow_reextract: bool = True,
     ) -> YTDL:
@@ -2131,6 +2351,11 @@ class YTDL(discord.FFmpegOpusAudio):
         codec = _passthrough_codec(data, filtered=bool(filters))
         if filters:
             ffmpeg_opts["options"] += f" -filter:a {','.join(filters)}"
+        # Beside the codec decision, and for the same reason: both describe what
+        # the encoder is asked to do, and the copy path reads neither.
+        bitrate = _encode_bitrate_kbps(data, channel_bitrate=channel_bitrate)
+        if bitrate is not None:
+            trace.get_current_span().set_attribute("ytdl.encode_bitrate_kbps", bitrate)
 
         return cls(
             channel,
@@ -2140,6 +2365,7 @@ class YTDL(discord.FFmpegOpusAudio):
             before_options=ffmpeg_opts["before_options"],
             options=ffmpeg_opts["options"],
             codec=codec,
+            bitrate=bitrate,
         )
 
     @classmethod
@@ -2174,39 +2400,105 @@ class YTDL(discord.FFmpegOpusAudio):
 
         `isrc` and `expected_duration` are what a Spotify track knows about itself,
         and they decide WHICH term resolves: see _search_terms. Each term caches
-        under its own key, so a fallback is spent once per track per TTL.
+        under its own key, so a fallback is spent once per track per TTL; a song
+        only music search found is cached under the first term too.
         """
         terms = _search_terms(
             search, isrc=isrc, expected_duration=expected_duration, flat=flat
         )
+        resolve = partial(
+            cls._resolve_term,
+            requester,
+            expected_duration=expected_duration,
+            query_source=query_source,
+            queued_at=queued_at,
+            queue_position=queue_position,
+            user_input=user_input,
+            download=download,
+            ts=ts,
+            redis=redis,
+            pool_slot=pool_slot,
+        )
+        last_miss: Optional[_NothingFound] = None
         for index, (kind, term) in enumerate(terms):
             trace.get_current_span().set_attribute("ytdl.search_kind", kind)
             try:
-                return await cls._resolve_term(
-                    requester,
-                    term,
-                    expected_duration=expected_duration,
-                    query_source=query_source,
-                    queued_at=queued_at,
-                    queue_position=queue_position,
-                    user_input=user_input,
-                    download=download,
-                    ts=ts,
-                    redis=redis,
-                    flat=flat,
-                    pool_slot=pool_slot,
-                )
+                return await resolve(term, flat=flat)
             except _NothingFound as miss:
-                if index == len(terms) - 1:
-                    # The ask is out of terms, so this miss is the answer. Raised
-                    # as the failure the caller has always seen, `from None`
-                    # because the wrapper is this method's private business.
-                    raise miss.public from None
-                log.info(
-                    f"{kind} search {term!r} found nothing; "
-                    f"falling back to {terms[index + 1][1]!r}"
-                )
-        raise AssertionError("_search_terms never returns an empty ladder")
+                last_miss = miss
+                if index < len(terms) - 1:
+                    log.info(
+                        f"{kind} search {term!r} found nothing; "
+                        f"falling back to {terms[index + 1][1]!r}"
+                    )
+        if last_miss is None:
+            raise AssertionError("_search_terms never returns an empty ladder")
+
+        # Every ytsearch term missed. For a SEARCH that can mean YouTube withheld
+        # the results rather than holding none, which music search is not subject
+        # to. A LINK is excluded: it named one video, and a second opinion on a
+        # different corpus would play something the user did not ask for.
+        if not is_link(search.strip()):
+            trace.get_current_span().set_attribute("ytdl.music_fallback", True)
+            try:
+                watch_url = await _ytmusic_candidate_url(search, pool_slot=pool_slot)
+                if watch_url is not None:
+                    log.info(
+                        f"search {search!r} found nothing; music search found {watch_url}"
+                    )
+                    # Never flat: the candidate is a link now, and the link path is
+                    # what fills both caches from one round. The needle is the ask's,
+                    # not the watch URL's, so -remove still matches what was typed.
+                    found = await resolve(
+                        watch_url,
+                        flat=False,
+                        user_input=user_input if user_input is not None else search,
+                    )
+                    if _music_duration_fits(found.duration, expected_duration):
+                        # Stamped only here: an attempt that declined or failed is
+                        # `ytdl.music_fallback` alone, still the ladder's kind.
+                        trace.get_current_span().set_attribute(
+                            "ytdl.search_kind", _SEARCH_KIND_MUSIC
+                        )
+                        # Under the term the next ask reads first, or every repeat
+                        # re-asks the walled search and music search before reaching
+                        # the watch URL's own entry.
+                        if redis is not None:
+                            await cache_set(
+                                redis,
+                                _source_cache_key(terms[0][1]),
+                                _source_cache_value(
+                                    SourceIdentity(
+                                        webpage_url=found.webpage_url,
+                                        title=found.title,
+                                        duration=found.duration,
+                                        uploader=found.uploader,
+                                        thumbnail=found.thumbnail,
+                                    )
+                                ),
+                                _YT_SOURCE_TTL,
+                            )
+                        return found
+                    # A Spotify ask knows its length, and music search's pick ran
+                    # too far from it to be that recording: declined like any miss.
+                    trace.get_current_span().set_attribute(
+                        "ytdl.music_duration_mismatch", True
+                    )
+                    log.info(
+                        f"music search's candidate {watch_url} for {search!r} runs "
+                        f"{found.duration}s against {expected_duration}s; declined"
+                    )
+            except Exception as e:
+                # BOTH legs are best-effort: the ask keeps the answer it earned. Each
+                # leg has its own way of replacing it — a candidate raises yt-dlp's
+                # cookies boilerplate, which user_message shows verbatim for an
+                # `expected` error, and the music ask's unsupported branch names the
+                # internal search URL in text a user reads.
+                log.warning(f"music fallback for {search!r} failed: {e!r}")
+
+        # Raised as the failure the caller has always seen, `from None` because the
+        # wrapper is this method's private business.
+        raise last_miss.public from None
 
     @classmethod
     async def _resolve_term(
@@ -2287,6 +2579,11 @@ class YTDL(discord.FFmpegOpusAudio):
                 search,
                 pool_slot=pool_slot,
             )
+            if flat_data is not None and flat_data.get("entries") == []:
+                # The search answered with no results at all. The full path below
+                # would re-send the same search POST and get the same empty page,
+                # so this miss is final for the term.
+                raise _nothing_playable(search)
             flat_entry = (
                 _first_video_entry(flat_data, expected_duration=expected_duration)
                 if flat_data is not None
@@ -2325,8 +2622,8 @@ class YTDL(discord.FFmpegOpusAudio):
                         _YT_SOURCE_TTL,
                     )
                 return flat_qobj
-            # A live entry, one without a duration, or no result: take the full path
-            # on top of the flat POST already spent, re-fetching the same video.
+            # A live entry, one without a duration, or no video among the entries:
+            # take the full path on top of the flat POST already spent.
             trace.get_current_span().set_attribute("ytdl.flat_fallback", True)
 
         # The only path for a link: one stream-opts call yields identity AND a
@@ -2355,12 +2652,7 @@ class YTDL(discord.FFmpegOpusAudio):
         ):
             # Refused before the cache write below: an identity that is not a page
             # URL cannot be streamed, and cached it fails every play for 24h.
-            log.warning(f"no playable result for {search!r}")
-            raise _NothingFound(
-                ExtractionError(
-                    "Couldn't find anything playable for that.", expected=True
-                )
-            )
+            raise _nothing_playable(search)
         if not selected.get("url"):
             # This path runs processed, so a result with no stream URL is one
             # yt-dlp could select no format for. It fails at stream time, where
