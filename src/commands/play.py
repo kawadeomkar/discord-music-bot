@@ -18,6 +18,7 @@ from src.play_placement import (
     PlaceStalled,
     PlaceVerdict,
     ResolveWaitExpired,
+    live_voice_client,
     place_stalled_notice,
     resolve_mode_for,
     slow_resolve_notice,
@@ -190,16 +191,7 @@ async def _run_placed(
         # The player the registry admitted this request against, so every
         # failure path below tears down the one abandon_cold_start was given.
         mp = req.mp
-        vc = ctx.voice_client
-        # A narrowed Optional: VoiceProtocol carries neither is_playing nor
-        # is_paused, so a bool would leave vc unnarrowed at both use sites.
-        live_vc = (
-            vc
-            if isinstance(vc, discord.VoiceClient)
-            and mp.current_song is not None
-            and (vc.is_playing() or vc.is_paused())
-            else None
-        )
+        live_vc = live_voice_client(ctx, mp)
         # Decided BEFORE the resolve, which is where whether a song is live
         # can change.
         if live_vc is not None:

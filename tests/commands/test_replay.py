@@ -445,6 +445,7 @@ class TestReplayCommand:
         abandon.assert_awaited_once_with(music_bot, mock_ctx, mp)
         mp.queue_put_front.assert_not_awaited()
         mock_ctx.send.assert_not_awaited()
+        mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
     async def test_a_waiter_on_a_failed_join_reports_it_itself(
         self, music_bot: MusicBot, mock_ctx: MagicMock, mp: MagicMock
@@ -507,6 +508,8 @@ class TestReplayCommand:
         assert (call := music_bot._command_error.await_args) is not None
         assert call.kwargs["title"] == "Failed to replay song"
         assert not music_bot._plays._guilds
+        # Nothing landed, so the ask is handed back.
+        mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
     async def test_a_clear_during_the_warm_drops_it(
         self,
@@ -530,6 +533,7 @@ class TestReplayCommand:
 
         mp.interject.assert_not_awaited()
         assert "queue was cleared" in (self._embed(mock_ctx).description or "")
+        mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
     async def test_a_remove_of_its_link_during_the_warm_drops_it(
         self,
@@ -555,6 +559,7 @@ class TestReplayCommand:
 
         mp.interject.assert_not_awaited()
         assert "`-remove` ran" in (self._embed(mock_ctx).description or "")
+        mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
     @pytest.mark.parametrize(
         ("before_the_put", "wording"),
@@ -576,6 +581,12 @@ class TestReplayCommand:
 
         assert wording in (self._embed(mock_ctx).description or "")
         assert not music_bot._plays._guilds
+        # Ahead of the lock nothing was written; inside the put the song may be
+        # queued, and a refunded retry would queue it twice.
+        if before_the_put:
+            mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
+        else:
+            mock_ctx.command.reset_cooldown.assert_not_called()
 
     async def test_the_inflight_cap_reaches_the_cogs_handler(
         self, music_bot: MusicBot, mock_ctx: MagicMock

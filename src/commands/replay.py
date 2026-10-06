@@ -18,6 +18,7 @@ from src.play_placement import (
     PlaceStalled,
     PlayMode,
     PlayRequest,
+    live_voice_client,
     place_stalled_notice,
 )
 from src.queue_item import QueueObject
@@ -116,14 +117,7 @@ async def run(ctx: commands.Context, *, cog: MusicBot) -> None:
             span.set_attribute("replay.refused", "restore_pending")
             refund_cooldown(ctx)
             return
-        vc = ctx.voice_client
-        live_vc = (
-            vc
-            if isinstance(vc, discord.VoiceClient)
-            and mp.current_song is not None
-            and (vc.is_playing() or vc.is_paused())
-            else None
-        )
+        live_vc = live_voice_client(ctx, mp)
         entry = last_played(
             mp.history,
             pending=pending_entry(mp),
@@ -154,6 +148,7 @@ async def run(ctx: commands.Context, *, cog: MusicBot) -> None:
             mp=mp,
             mode=PlayMode.NOW if live_vc is not None else PlayMode.NEXT,
         )
+        stalled_inside_put = False
         try:
             if cold_start:
                 span.set_attribute("replay.route", "cold_start")
@@ -179,10 +174,16 @@ async def run(ctx: commands.Context, *, cog: MusicBot) -> None:
                     ctx, qobj, mp, req, placement=Placement.NEXT, cog=cog
                 )
         except PlaceStalled as stall:
+            stalled_inside_put = not stall.before_the_put
             await ctx.send(
                 embed=place_stalled_notice(before_the_put=stall.before_the_put)
             )
         finally:
+            # Nothing landed — a drop, a dead stream, a failed join, a stall ahead
+            # of the lock — so the ask comes back with its cooldown. A stall inside
+            # the put may have queued the song and keeps it.
+            if not req.placed and not stalled_inside_put:
+                refund_cooldown(ctx)
             cog._plays.retire(req)
 
 
@@ -234,13 +235,11 @@ async def _join_then_front_insert(
                 release_hold=hold.aclose,
                 cog=cog,
             )
-        except PlaceStalled as stall:
+        except PlaceStalled:
+            # The caller sends the notice; the teardown decision is this route's.
             if not cold_start_left_something_playable(ctx, mp):
                 await abandon_cold_start(cog, ctx, mp)
-            await ctx.send(
-                embed=place_stalled_notice(before_the_put=stall.before_the_put)
-            )
-            return
+            raise
         # Refused at the lock with the join already in the channel: tear down
         # unless a sibling or a restore left something playable there.
         if not req.placed and not cold_start_left_something_playable(ctx, mp):

@@ -378,6 +378,22 @@ class PlaceStalled(Exception):
         self.before_the_put = before_the_put
 
 
+def live_voice_client(
+    ctx: commands.Context, mp: MusicPlayer
+) -> Optional[discord.VoiceClient]:
+    """The voice client with a song live on it, playing or paused, else None. A
+    narrowed Optional rather than a bool: VoiceProtocol carries neither is_playing
+    nor is_paused, so the caller's `vc` would stay unnarrowed at every use."""
+    vc = ctx.voice_client
+    return (
+        vc
+        if isinstance(vc, discord.VoiceClient)
+        and mp.current_song is not None
+        and (vc.is_playing() or vc.is_paused())
+        else None
+    )
+
+
 def place_stalled_notice(*, before_the_put: bool) -> discord.Embed:
     """What a stalled placement may claim. Waiting for the lock nothing was written
     and the song is honestly absent; inside the put the deque is appended before the

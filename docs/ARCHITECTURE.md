@@ -639,8 +639,9 @@ sibling `--now` instead of parking two resume tails for one song.
 `max_concurrency(1, guild)` closes the race the lock cannot: two `-replay`s read the same
 newest entry before either places, and the second, finding the song the first stopped no
 longer live, would front-insert it again. `cooldown(1, 5s, guild)` bounds how fast
-repeats stack parked songs; the two refusals (`restore_pending`, `no_history`) hand it
-back.
+repeats stack parked songs; every exit that lands nothing — the two refusals
+(`restore_pending`, `no_history`), a drop, a dead stream, a failed join, a stall ahead
+of the lock — hands it back. A stall inside the put keeps it: the song may be queued.
 
 **Telemetry.** `bot.replay` records `replay.route` (`now`, `next`, `cold_start`) or
 `replay.refused` (`restore_pending`, `no_history`), and `replay.url`. These keys are new
