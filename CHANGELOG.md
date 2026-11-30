@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.58.3 — 2026-11-30
+## 2.58.6 — 2026-11-30
 
 **A `-play --now` whose interrupted song later fails to come back no longer leaves a
 dead progress bar in the channel.** Interrupting a song freezes its bar where it
@@ -31,6 +31,21 @@ The play itself was always recorded, so `-history` and the archive are unaffecte
 nothing needs backfilling. Nothing to configure and no data touched; rolling back is
 only a redeploy, and bars stranded before the upgrade are not cleaned up retroactively
 — delete those by hand if any are still sitting in a channel.
+
+## 2.58.5 — 2026-11-30
+
+**YouTube songs that failed with "This video is not available" play again.** YouTube's
+current player broke yt-dlp's challenge solver in the version the bot shipped. Most songs
+never noticed. The ones the bot's main YouTube client refuses did fail, chiefly
+made-for-kids videos such as Disney soundtrack tracks. yt-dlp moves to 2026.11.23, and
+those songs now play, often as AAC rather than Opus.
+
+yt-dlp's new lead YouTube client is switched off: YouTube refuses its stream URLs for
+the first few seconds, and the bot would fail the song before they open. Every other
+song plays through the same client as before. Age-restricted videos still fail.
+
+- **Nothing to do** beyond deploying the new image.
+- **Rolling back is data-safe**, but it brings back the failures.
 
 ## 2.58.2 — 2026-11-30
 

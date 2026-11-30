@@ -1,5 +1,5 @@
 [tool.poetry]
-version = "2.58.3"
+version = "2.58.6"
 requires-poetry = '>=2.0'
 
 packages = [
@@ -15,16 +15,11 @@ ujson = "^6.0.0"
 pynacl = "1.6.2"
 davey = "^0.1.5"
 # `default` brings yt-dlp-ejs (JS challenge solver scripts, exact-pinned by yt-dlp);
-# `deno` brings the Deno binary as a PyPI wheel, discovered via the venv scripts dir —
-# together they keep yt-dlp's fallback client usable: it drops `web` from `default`
-# without a JS runtime, and that client's formats need the bgutil PO token.
-#
-# A NIGHTLY (.dev0), deliberately — the only pin here that is not a stable release.
-# 2026.7.4 is the newest stable and 403s on the media fetch for nearly every video
-# under YouTube's current GVS enforcement. Move back to a stable pin as soon as one
-# ships newer than 2026.7.4.
-# allow-prereleases is what makes the .dev0 resolvable.
-yt-dlp = { version = "2026.8.18.122307.dev0", extras = ["default", "deno"], allow-prereleases = true }
+# `deno` brings the Deno binary as a PyPI wheel, discovered via the venv scripts dir.
+# Together they keep yt-dlp's web_embedded fallback usable: yt-dlp appends that client
+# for a video visionos refuses only when a JS runtime is present, and its formats need
+# the bgutil PO token. See docs/ARCHITECTURE.md#yt-dlp-client-strategy.
+yt-dlp = { version = "2026.11.23", extras = ["default", "deno"] }
 # Exact pin: the pip plugin and the bgutil-pot-provider sidecar image in
 # docker-compose.yml are released in lockstep — bump both together.
 bgutil-ytdlp-pot-provider = "2.0.2"
