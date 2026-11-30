@@ -17,6 +17,19 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.58.1 — 2026-11-30
+
+**Security updates to several of the bot's libraries.** No behaviour changes.
+
+- `brotli` 1.2.0 → 1.2.1 (decoder buffer overflow) and `certifi` 2026.6.17 → 2026.11.20
+  (a distrusted root removed from the CA bundle), both used by yt-dlp.
+- OpenTelemetry, which exports the bot's traces, moves 1.43.0 → 1.45.2 (instrumentation
+  0.64b0 → 0.66b2) for two `tracestate` header ReDoS advisories.
+- `filelock` and `virtualenv` also move, but only in the development tools; the bot's
+  image does not ship them.
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only library versions change.
+
 ## 2.58.0 — 2026-10-03
 
 **New setting: `-settings loudness`.** Off by default, and off behaves exactly as the bot
