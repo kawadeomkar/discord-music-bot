@@ -1706,7 +1706,7 @@ class TestTheParkedSongSurvivesACrash:
         assert GuildStateData.from_redis(raw).current_song is None
 
     def test_the_prefixed_fields_beside_a_blob_are_not_read(self) -> None:
-        """A hash a build through 2.58.4 parked holds both spellings. The blob
+        """A hash a build through 2.58.7 parked holds both spellings. The blob
         answers alone, so a prefixed field that disagrees changes nothing."""
         parked = self._entry("https://yt.com/v=A", thumbnail="https://img/a.jpg")
         raw = self._hash(parked) | {
