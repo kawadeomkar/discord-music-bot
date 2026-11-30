@@ -18,9 +18,10 @@ SAFE-LOOKING direction — green unit tests, broken production:
     4  XADD against a list key: fakeredis raises AttributeError, real Redis
        raises ResponseError (WRONGTYPE)
     5  ref_policy=KEEPREF/DELREF/ACKED: syntax error below Redis 8.2 on both
-    6  generated IDs after the stream empties: fakeredis derives `*` from the
-       live entries alone, so a drained stream forgets its last ID and reissues
-       one the group already delivered; real Redis keeps last_id independently
+    6  generated IDs after the stream empties: fakeredis below 2.40 derived `*`
+       from the live entries alone, so a drained stream forgot its last ID and
+       reissued one the group already delivered; real Redis keeps last_id
+       independently. Fixed upstream in fakeredis 2.40, which is now the floor
 
 A seventh divergence is not about streams at all and is asserted here too:
 fakeredis has no CONNECTION POOL, so a per-guild fan-out looks perfect against
@@ -28,8 +29,9 @@ it and loses every guild past `max_connections` on a real server, silently.
 
 Rows 1, 3 and 4 are undetectable without a real server; rows 2 and 6 are
 asserted here so the unit tier's workarounds stay honest about what they work
-around. Row 6 is patched into the fake — see _patch_xadd_monotonic_ids in
-tests/conftest.py — because it surfaces as a rare, silent drain of nothing.
+around. Row 6 needed no workaround once fakeredis 2.40 fixed it (conftest.py used
+to patch XADD for it); the real-server assertion stays, so a fakeredis regression
+cannot hide behind green unit tests.
 
 Floor is Redis 7.0, not 6.2: XAUTOCLAIM's 3-element reply carrying the
 deleted-ID list — the tombstone behaviour the drainer depends on — arrived in
@@ -597,8 +599,9 @@ class TestGeneratedIdsOutrankRetiredOnes:
 
     retire_outbox empties the stream while the group keeps its
     last-delivered-id, so every later push depends on the server issuing an ID
-    above it. Real Redis carries last_id on the stream itself; fakeredis derives
-    it from the live entries and reissues a retired ID, which `>` then skips.
+    above it. Real Redis carries last_id on the stream itself; fakeredis below
+    2.40 derived it from the live entries and reissued a retired ID, which `>`
+    then skipped.
     """
 
     async def test_an_emptied_stream_still_issues_a_rising_id(
