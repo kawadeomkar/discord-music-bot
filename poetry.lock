@@ -390,14 +390,14 @@ files = [
 
 [[package]]
 name = "bgutil-ytdlp-pot-provider"
-version = "2.0.0"
+version = "2.0.2"
 description = ""
 optional = false
 python-versions = ">=3.8"
 groups = ["main"]
 files = [
-    {file = "bgutil_ytdlp_pot_provider-2.0.0-py3-none-any.whl", hash = "sha256:22884c399802771ddfd9275bb05b178d67c89db67a1d5d1e17ed7f681956628e"},
-    {file = "bgutil_ytdlp_pot_provider-2.0.0.tar.gz", hash = "sha256:dac2d1aeeac63218efe879e538e978d2efc088ed887124095e6fd6a09c3077df"},
+    {file = "bgutil_ytdlp_pot_provider-2.0.2-py3-none-any.whl", hash = "sha256:4f488008d25a715837df79472aad06ea052d20e14ad3a02609bbb0fbd746b8be"},
+    {file = "bgutil_ytdlp_pot_provider-2.0.2.tar.gz", hash = "sha256:a127b20c4757edb33f88061afb01220829d1b340638cf638a293065577a000b4"},
 ]
 
 [[package]]
@@ -4002,4 +4002,4 @@ charts = ["matplotlib"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14,<4.0"
-content-hash = "4bf3cd47386db060aab0ee0147d5a8f28089664235fae196bc930ef315aedc7f"
+content-hash = "a7bfaa0744ebd34f2d7564e49b8450e9bab6ae8869f5c565089d069cff28ea9c"
