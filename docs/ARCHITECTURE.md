@@ -100,8 +100,8 @@ graph TD
 |---|---|---|
 | Runtime | Python 3.14 (`requires-python >=3.14,<4.0`) | Asyncio event loop |
 | Discord client | `discord.py` 2.7.1 | Gateway, voice, commands framework |
-| Audio extraction | `yt-dlp` 2026.8.18.122307.dev0 (pinned to a **nightly**; `[default, deno]` extras) | YouTube / SoundCloud metadata and stream URLs; extras ship `yt-dlp-ejs` (JS challenge solver) + the Deno runtime so yt-dlp's fallback client stays available |
-| PO token provider | `bgutil-ytdlp-pot-provider` 1.3.1 (pip plugin, pinned to the sidecar image tag) | Mints GVS Proof-of-Origin tokens via the `discord-pot-provider` sidecar so the fallback client's formats are served at all |
+| Audio extraction | `yt-dlp` 2026.11.23 (exact pin; `[default, deno]` extras) | YouTube / SoundCloud metadata and stream URLs; extras ship `yt-dlp-ejs` (JS challenge solver) + the Deno runtime so yt-dlp's `web_embedded` fallback stays available |
+| PO token provider | `bgutil-ytdlp-pot-provider` 2.0.2 (pip plugin, pinned to the sidecar image tag; `just pins` asserts the pair) | Mints GVS Proof-of-Origin tokens via the `discord-pot-provider` sidecar so the fallback client's formats are served at all |
 | Codec | FFmpeg (system, installed in the runtime image) | Remux Opus straight through (`-c:a copy`) when the serve already is 20 ms mono or stereo Opus and volume is 1.0; decode + re-encode to Opus otherwise |
 | State / cache | `redis` 8.x (`redis.asyncio` client; constraint `>=5.0.0`) | Runtime queue/state, yt-dlp URL cache, Spotify cache, `history:outbox` buffer |
 | Durable tier | `asyncpg` (Postgres 18) | `play_history` archive: outbox drain writes, `-leaderboard` reads, in-app SQL migration runner (`src/db_migrate.py`) |
@@ -126,7 +126,7 @@ Five containers are defined in [docker-compose.yml](../docker-compose.yml):
 | `discord-music-bot` | Local build (tagged with git SHA) | `restart: always`, `network_mode: host`, `depends_on: service_healthy` on Redis, named volume for yt-dlp's disk cache (player JS + solved challenges survive restarts) |
 | `discord-redis` | `redis:7-alpine` | AOF persistence, 256 MB `volatile-lru` eviction, healthcheck |
 | `discord-postgres` | `postgres:18-alpine` | The durable tier (`play_history`). On the `archive` profile, which the deploy tooling activates from `HISTORY_ARCHIVE_ENABLED` — Compose never reads that flag itself, so a raw `docker compose up` deploys no Postgres; NOT in `depends_on` — the outbox buffers in Redis until it comes up. Volume target is `/var/lib/postgresql` (the 18+ image layout — the old `.../data` path would store the cluster outside the volume) plus a `postgres-backups` volume at `/backups` for `pg_backup.sh`'s nightly dumps |
-| `discord-pot-provider` | `brainicism/bgutil-ytdlp-pot-provider:1.3.1` (tag locked to the pip plugin pin) | GVS Proof-of-Origin token minting for yt-dlp's fallback client, `127.0.0.1:4416`; NOT in `depends_on` — the bot degrades gracefully without it (see [PO_TOKEN_SIDECAR_PLAN.md](PO_TOKEN_SIDECAR_PLAN.md)) |
+| `discord-pot-provider` | `brainicism/bgutil-ytdlp-pot-provider:2.0.2` (tag locked to the pip plugin pin) | GVS Proof-of-Origin token minting for yt-dlp's fallback client, `127.0.0.1:4416`; NOT in `depends_on` — the bot degrades gracefully without it (see [PO_TOKEN_SIDECAR_PLAN.md](PO_TOKEN_SIDECAR_PLAN.md)) |
 | `discord-otel-lgtm` | `grafana/otel-lgtm` | All-in-one Grafana (UI `:3000`) + Tempo + Loki + Mimir, OTLP gRPC on `:4317` |
 
 `network_mode: host` is used because the bot makes only outbound connections — no inbound ports are needed.
@@ -2775,37 +2775,58 @@ counting attempts against a real connect distinguishes them. Without an explicit
 
 ### yt-dlp client strategy
 
-The bot names **no client**: `_EXTRACTOR_ARGS` passes `default`, which is yt-dlp's own
-list. That is the strategy, not an omission — upstream moves its default when YouTube
-breaks a client, and a hardcoded name pins us to one nobody is defending. Today
-`default` is `visionos,web` (yt-dlp README: "By default, `visionos,web` is used"); it
-was `android_vr`-led in an earlier release, so **treat every client name in this section
-as a snapshot to re-verify on each yt-dlp bump.**
+The bot names **no client of its own**: `_EXTRACTOR_ARGS` passes `default`, which is
+yt-dlp's own list, and subtracts from it. Upstream moves its default when YouTube breaks
+a client, and a hardcoded name would pin us to one nobody is defending. At the
+2026.11.23 pin `default` is `tv_samsung,visionos` (`_DEFAULT_CLIENTS` in
+`yt_dlp/extractor/youtube/_video.py`; `visionos` alone without a JS runtime), and **every
+client name in this section is a snapshot to re-verify on each yt-dlp bump.**
+
+**`tv_samsung` is subtracted because the bot cannot wait for its URLs.** Its formats
+carry `available_at`, the end of YouTube's pre-roll ad window, and the URL answers 403
+until then. Only yt-dlp's own downloader sleeps for it (`downloader/common.py`). The bot
+hands the URL to the pre-play probe and to ffmpeg at once, so a `tv_samsung` serve probes
+DEAD and the song fails. Measured 2026-11-29 on a made-for-kids track: `tv_samsung`'s 251
+answered 403 at once and 206 after the ~3.6 s window. As upstream's first default client
+it would have served nearly every song. Honouring `available_at` before the probe and
+before ffmpeg would lift the subtraction, and would open the age-gated rung below.
 
 `visionos` carries playback: no PO token, no JS player, audio-only https (251/opus).
-`web` is the fallback, and it only exists because the image ships Deno plus yt-dlp-ejs —
-yt-dlp drops `web` from `default` outright when no JS runtime is available — with the
-bgutil sidecar minting the GVS PO token its formats require. The plugin pin in
-`pyproject.toml` and the sidecar image tag in `docker-compose.yml` **move in lockstep,
-and nothing enforces it**: `just pins` does not cover this pair, so it is a hand check
-(see CLAUDE.md rule 6a).
+The fallbacks are yt-dlp's own, appended per video from what `visionos` answered:
 
-The pin is a **nightly** because the newest stable, 2026.7.4, 403s on the media fetch
-under current GVS enforcement: 6 of 7 videos failed on it against 7 of 7 on the nightly,
-same host and extractor args. Extraction succeeds either way, so the ladder above never
-degrades and nothing warns — the song simply dies at ffmpeg. `security.yml`'s
-`ytdlp-stable-watch` job warns when PyPI carries a stable newer than the pinned base.
+- **Made for kids.** `visionos` answers `UNPLAYABLE` ("This video is not available") and
+  the watch page says "made for kids". yt-dlp then appends `web_embedded` if a JS
+  runtime is available and, signed out, `ios_producer`. On the 2026-11-29 track,
+  `ios_producer` served 140 (AAC) that answered 206 at once. `web_embedded` held a
+  single ciphered https format (itag 18) behind its own 6 s ad window.
+- **Age-gated.** yt-dlp appends `web_embedded`, which refuses a non-embeddable gated
+  video outright. An embeddable one it serves only as muxed itag 18 behind the same kind
+  of ad window: on `HtVdAasjOgU` (2026-11-29) the URL answered 403 at once and 206 after
+  ~5 s. The probe calls it DEAD, so an age-gated video does not play.
 
-The degradation ladder is designed so every rung lands on a previously-working
-configuration: `visionos` healthy → audio-only 251/opus; `visionos` out → `web` muxed or
-SABR, warned once per format by `_record_serving_format` (yt-dlp's `tv_downgraded` /
-`web_embedded` clients are **not** a rung here: they live in `_DEFAULT_AUTHED_CLIENTS`,
-selected only `if self.is_authenticated`, and this bot sends no cookies or
-credentials); sidecar down → `web`'s formats are withheld without a GVS
-token, and `web` alone frequently resolves no usable format at all, so this rung is
-thinner than it reads; Deno broken → `web` leaves `default` entirely and
-`visionos` is all that remains. Those warnings are the early-warning system for
-YouTube-side changes; watch them after any yt-dlp bump.
+Two dependencies exist only for `web_embedded`. Deno plus yt-dlp-ejs solve its JS
+challenges: yt-dlp appends it only when a runtime is present, and its ciphered URLs are
+unusable without a solve. The bgutil sidecar mints the GVS PO token its https formats
+require. `just pins` asserts the plugin pin in `pyproject.toml` against the sidecar image
+tag in `docker-compose.yml`. **A failed solve is silent for a video `visionos` serves and
+fatal for one it refuses.** yt-dlp then reports the first client's playability reason,
+so a `[jsc] Error solving` warning ahead of an extraction `ERROR` points at the solver,
+not at the video.
+
+The degradation ladder, rung by rung:
+
+- `visionos` healthy → audio-only 251/opus.
+- `visionos` refuses a made-for-kids video → `ios_producer` or `web_embedded`.
+- `visionos` refuses an embeddable age-gated video → `web_embedded`'s itag 18, which
+  probes DEAD inside its ad window, so the song fails.
+- `visionos` out for every video → nothing in `default` is left, so YouTube playback is
+  down until upstream moves its default or the bot honours `available_at`.
+- Sidecar down → `web_embedded`'s https formats are withheld.
+- Deno broken → yt-dlp never appends `web_embedded`.
+
+`_record_serving_format` warns once per format when a serve degrades to muxed or HLS.
+Those warnings and yt-dlp's own are the early-warning system for YouTube-side changes;
+watch them after any yt-dlp bump.
 
 Two facts that constrain deployment rather than extraction: YouTube signs `ip` inside
 the `sparams` HMAC of every stream URL, so a URL is bound to the host that extracted
