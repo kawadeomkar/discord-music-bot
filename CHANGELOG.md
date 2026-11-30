@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.58.1 — 2026-10-03
+## 2.58.2 — 2026-11-30
 
 **Spotify links resolve more reliably by recording.** A Spotify album longer than 50
 tracks no longer loses its tracks' ISRCs to an oversized request, a malformed ISRC is no
@@ -25,6 +25,19 @@ longer searched verbatim, and a Spotify track whose ISRC YouTube does not index 
 one search faster.
 
 Nothing to do on deploy, and rolling back is safe.
+
+## 2.58.1 — 2026-11-30
+
+**Security updates to several of the bot's libraries.** No behaviour changes.
+
+- `brotli` 1.2.0 → 1.2.1 (decoder buffer overflow) and `certifi` 2026.6.17 → 2026.11.20
+  (a distrusted root removed from the CA bundle), both used by yt-dlp.
+- OpenTelemetry, which exports the bot's traces, moves 1.43.0 → 1.45.2 (instrumentation
+  0.64b0 → 0.66b2) for two `tracestate` header ReDoS advisories.
+- `filelock` and `virtualenv` also move, but only in the development tools; the bot's
+  image does not ship them.
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only library versions change.
 
 ## 2.58.0 — 2026-10-03
 
