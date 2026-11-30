@@ -49,16 +49,22 @@ the top `_STREAM_CANDIDATES` (3) audio-only formats into `audio_candidates` firs
 because after the drop those URLs exist nowhere in the process.
 
 **Client strategy** (comment block above `_EXTRACTOR_ARGS` in youtube.py):
-the config names **no client** — it passes `default`, yt-dlp's own list, which is
-`visionos,web` today and was `android_vr`-led before. Tracking upstream's default IS the strategy: yt-dlp moves it
-when YouTube breaks a client. Any client name in these docs is a record of what
-`default` resolved to at the time — **re-verify on every yt-dlp bump**. `visionos`
-carries playback (no PO token, no JS player, audio-only 251/opus over https); `web` is
-the fallback, and both extras exist to keep it usable — yt-dlp DROPS `web` from
-`default` when no JS runtime is present, so Deno (`deno` extra) + yt-dlp-ejs (`default`
-extra) is what keeps a fallback at all, and the **bgutil PO-token sidecar** (compose
-service on :4416, plugin pin hand-checked in lockstep — NOT covered by `just pins`, see
-rule 6a) mints the GVS token `web`'s formats need. Format ladder
+the config names **no client of its own** — it passes `default`, yt-dlp's own list
+(`tv_samsung,visionos` at 2026.11.23), and subtracts `tv_samsung`: its URLs 403 until
+the info-dict's `available_at` (a pre-roll ad window, ~4–5 s), and the probe and ffmpeg
+fetch at once. Tracking upstream's default IS the strategy: yt-dlp moves it when YouTube
+breaks a client. Any client name in these docs is a record of what `default` resolved to
+at the time — **re-verify on every yt-dlp bump**. `visionos` carries playback (no PO
+token, no JS player, audio-only 251/opus over https). The fallbacks are yt-dlp's own,
+per video: for a made-for-kids video `visionos` refuses, it appends `web_embedded` (only
+with a JS runtime) and `ios_producer`; for an age-gated one, `web_embedded`, whose
+muxed itag 18 waits out the same kind of ad window and so probes DEAD. Both extras
+exist for `web_embedded` — Deno (`deno` extra) + yt-dlp-ejs (`default` extra) solve its
+JS challenges, and the **bgutil PO-token sidecar** (compose service on :4416, plugin pin
+asserted by `just pins`) mints the GVS token its https formats need. A failed solve is
+silent until a video needs the fallback, and yt-dlp then reports `visionos`'s reason
+("This video is not available"): a `[jsc] Error solving` warning ahead of the `ERROR`
+means the solver, not the video. Format ladder
 `bestaudio/best[height<=360]/best` — the 360p cap matters: on the muxed fallback rung,
 plain `best` would stream ~120 MB of 1080p video per song just for ffmpeg's `-vn` to
 discard. `_record_serving_format` warns once per format_id when serves degrade to
@@ -108,14 +114,23 @@ on the nearest webm cluster, measured **5–10s early**, which `position_secs` w
 overstate everywhere. Volume via `-filter:a volume=` (which is why `-volume` applies from the
 song after next — the prefetch has already built the next one at the old level, and
 rebuilding it would re-request a signed URL that may since have been revoked).
+**Encode bitrate**: `_encode_bitrate_kbps` raises the encoder's 128k target to the voice
+channel's own ceiling (capped at 384k) for a LOSSLESS source only — read from `acodec` and
+`ext`, since a direct WAV arrives with no acodec. An Opus serve saturates, so raising its
+target buys 0.0–0.3 dB; an AAC one 0.6–2.0 dB, not worth doubling its traffic; a lossless
+one gains 2 dB at 256k. `ext` is a cached field for the
+same reason `audio_channels` is.
 **Opus passthrough**: `codec="copy"` remuxes instead of re-encoding. `_passthrough_codec`
 is the gate and all four clauses are required, because `-c:a copy` also discards the
-`-ac 2 -ar 48000 -b:a 128k` discord.py always emits: `acodec` opus; no filter (ffmpeg
+`-ac 2 -ar 48000 -b:a 128k -fec -packet_loss` discord.py always emits (the last two are
+overridden on the encode path — docs/ARCHITECTURE.md#encoder-mode): `acodec` opus; no filter (ffmpeg
 refuses copy alongside a filtergraph — exit 234, zero bytes — so `yt_stream` asks
 `_audio_filters` what it produced rather than re-testing volume); `audio_channels` in
 (1, 2) (a 5.1 serve reaches Discord as multistream and clients decode only the front
-pair); and `format_id` in `{249, 250, 251}`, which stands in for the 20 ms frame
-duration the info-dict does not report. Absent fields mean re-encode.
+pair); and a `format_id` that is itag 249, 250 or 251 — bare, or with the `-N` track
+number a multi-audio-track video carries (`251-23`) — which stands in for the 20 ms frame
+duration the info-dict does not report. Any other suffix (`251-drc`) and absent fields
+mean re-encode.
 `read()` counts AUDIO frames (the first two packets are OpusHead and OpusTags, which
 discord.py yields like any other) → `elapsed_secs`/`position_secs` is the single source
 of truth for every position surface (bar, presence, paused card, history,
@@ -146,7 +161,7 @@ label's art track (263 s against 234 s for "Shape of You"). A playlist asks for 
 `fields` mask; an album's simplified tracks carry none, so `_page_isrcs` batches one
 `/v1/tracks?ids=` per page, best-effort. Spotify's length then picks between the results
 of a FLAT search, which costs the same for five as for one. Full rule and numbers:
-ARCHITECTURE.md#which-recording-a-spotify-track-resolves-to.
+docs/ARCHITECTURE.md#which-recording-a-spotify-track-resolves-to.
 An album (`Spotify.album`) returns
 the playlist's `SpotifyPlaylist` shape plus its artists and cover, and from there takes
 the playlist's path through `queue_source`, the card and every placement; page 1 rides
@@ -172,6 +187,7 @@ ARCHITECTURE.md#the-music-search-fallback.
 
 | Primitive | Protects |
 |---|---|
+| `youtube._scan_slot()` (semaphore, process-wide) + `_INFLIGHT_SCANS` | how many loudness scans run at once (`_SCAN_CONCURRENCY`, 2 — one CPU-bound scan keeps about two cores busy), and that a song has one scan however many callers want it: every caller joins through a shield, so a cancelled one never stops it. The scan's deadline starts once it holds a slot; a play's WAIT is bounded separately by `LOUDNESS_SCAN_TIMEOUT_SECS`. `docs/ARCHITECTURE.md#when-a-song-is-measured` |
 | `youtube.prefetch_warm_slot()` (semaphore, process-wide) | how many enqueue-time stream warms may hold a worker. A search resolves flat and leaves the stream to `prefetch_stream`, which `queue_put` spawns per song and nobody awaits — so those never pass through `resolves` and would otherwise be bounded only by `PLAY_INFLIGHT_MAX`. Half the pool, and NOT per guild: the harm is a warm queued ahead of another guild's in-band resolve. The loop's own one-ahead prefetch takes `_stream_source` instead and never waits here |
 | `_playlist_slot()` (semaphore, src/spotify.py, process-wide) | how many Spotify playlist walks, and album walks past their first page, run at once (2) — Spotify's rate limiter is per application, and a walk is up to 100 requests. An album re-reads its cache once it holds the slot, which is its single flight. The wait is bounded by `PLAY_RESOLVE_WAIT_SECS` (`SpotifyBusyError`), and the semaphore is rebuilt when the running loop changes |
 | `_INFLIGHT_PLAYLISTS` / `_PLAYLIST_SUBSCRIBERS` (src/spotify.py, process-wide) | one walk per playlist, awaited through `asyncio.shield` by every caller, each of whose cards receives the walk's page reports; the job writes the cache itself, so a cancelled caller costs nothing |
@@ -180,22 +196,27 @@ ARCHITECTURE.md#the-music-search-fallback.
 
 ## Recipes
 
-**Bump yt-dlp**: it is exact-pinned; if `bgutil-ytdlp-pot-provider` moves too, bump the
-compose image tag in the same commit. The pin is currently a **nightly** (`.dev0`,
-`allow-prereleases = true`) because the newest stable, 2026.7.4, 403s on the media fetch
-for nearly every video under YouTube's current GVS enforcement — extraction succeeds, so
-the client ladder never degrades and the song dies at ffmpeg with the stream refused.
-**Check for a stable newer than 2026.7.4 before assuming a nightly
-is still required**, and move back to one when it ships — `security.yml`'s weekly
-`ytdlp-stable-watch` job warns when PyPI has one, since nothing else notices a nightly
-quietly becoming permanent. **Rolling the image back reinstates the broken stable**: the
-change is data-safe (nothing new is persisted; both caches are TTL'd and self-heal within
-the hour) but rolling back restores the outage this pin exists to fix, so never do it to
-chase an unrelated symptom. After any dependency change, `just
-test-image-rebuild` before `DOCKER=1` recipes. Then run **`just ytdl-formats <url>`**
+**Bump yt-dlp**: it is exact-pinned to a stable release; if `bgutil-ytdlp-pot-provider`
+moves too, bump the compose image tag in the same commit. A nightly (`.dev0`) needs
+`allow-prereleases = true` on the pin, and `security.yml`'s weekly `ytdlp-stable-watch`
+job warns once PyPI has a stable newer than a pinned nightly, since nothing else notices
+a nightly quietly becoming permanent. **Test the media fetch, not only the extraction**:
+a build whose URLs 403 extracts fine, so the client ladder never degrades and the song
+dies at the probe or at ffmpeg. GET the selected URL the moment extraction returns, as
+the bot does, and read the info-dict's `available_at` — a lead client whose URLs wait out
+an ad window fails every song (why `-tv_samsung` is subtracted). **A pin that falls
+behind YouTube's player fails soft**: the JS challenge solver breaks on a new player
+version, every extraction logs `[jsc] Error solving`, and only the videos `visionos`
+refuses stop playing — treat that warning as a reason to bump. After any dependency
+change, `just test-image-rebuild` before `DOCKER=1` recipes. Then run **`just ytdl-formats <url>`**
 against a real video and reconcile what it prints with the format claims in
 `src/youtube.py` (the client ladder, `_STREAM_CANDIDATES`, the passthrough itag
 allowlist) — those claims are empirical and both YouTube and yt-dlp move under them.
+Read its `LOUDNESS` line too: `normalize` takes YouTube's own figure from a PRIVATE
+yt-dlp method (`YoutubeIE._extract_player_responses`, wrapped by
+`capture_player_loudness`), and a bump that moves it fails soft — every song is scanned
+again and nothing errors. The line says "seam missing" when that has happened, and
+`TestCapturePlayerLoudness` fails in the suite.
 Watch `_record_serving_format` warnings
 and the `_YtdlpLogger` warnings after deploy — they are the early-warning system for
 YouTube-side changes.

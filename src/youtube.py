@@ -1,10 +1,13 @@
 import asyncio
 import contextlib
 import copy
+import functools
+import math
 import os
 import re
+import signal
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
 from enum import Enum
@@ -22,17 +25,21 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from src import config
+from src.guild_state import LoudnessMode
 from src.queue_item import NpCard, QueueObject
 from src.redis_client import cache_del, cache_get, cache_set
 from src.sources import is_link, is_mix
 from src.telemetry import get_tracer
 from src.util import (
+    LoopSemaphore,
     PoolSlotUnavailable,
     ProgressFn,
+    cancel_task,
     current_traceparent,
     fmt_duration,
     get_logger,
     spawn_background,
+    start_single_flight,
 )
 from src import ytdlp_pool as ytdlp_pool_module
 from src.ytdlp_pool import YtdlpPool
@@ -251,6 +258,10 @@ class YTDLVideoMetadata(TypedDict, total=False):
     abr: float
     asr: int
     acodec: str
+    # Container extension. Read beside acodec by _encode_bitrate_kbps, because a
+    # direct WAV or AIFF arrives with acodec=None: yt-dlp infers acodec from the
+    # extension only for aac/opus/mp3/flac/vorbis.
+    ext: str
     # Channel count of the served format. _passthrough_codec refuses more than
     # two: `-c:a copy` also copies OpusHead, and clients decode only the front pair.
     audio_channels: int
@@ -259,6 +270,16 @@ class YTDLVideoMetadata(TypedDict, total=False):
     format_id: str
     protocol: str
     vcodec: str
+    # Not yt-dlp's: the loudness YouTube's own player normalizes this song against,
+    # lifted from the player response in the worker (_lift_player_loudness).
+    loudness_lkfs: float
+    # yt-dlp's live flags. A livestream is never scanned; a direct file reports
+    # neither, nor a duration (_scan_target).
+    is_live: bool
+    live_status: str
+    # Not yt-dlp's: the served track's itag 249, which a loudness scan reads in
+    # place of the 251 that plays (_lift_scan_url, _scan_target).
+    scan_url: str
     # The song's audio ladder, best first, candidate[0] being the format above.
     # Mined in the worker (_mine_audio_candidates) and walked at probe time, so a
     # revoked URL costs one sideways probe instead of the song.
@@ -469,6 +490,105 @@ def _lift_thumbnail(info: dict[str, Any]) -> None:
             info["thumbnail"] = last["url"]
 
 
+# video id -> the loudness YouTube's player normalizes it against, from the player
+# responses of the extraction this process is running. A pool worker runs one at a
+# time, and _ytdlp_extract empties this before each.
+# See docs/ARCHITECTURE.md#loudness-normalization.
+_PLAYER_LOUDNESS: dict[str, float] = {}
+# The wrapper capture_player_loudness installed, so a second call can tell.
+_noting_player_loudness: Optional[Callable[..., Any]] = None
+
+
+def _finite_lkfs(value: object) -> Optional[float]:
+    """`value` as a loudness figure, or None. bool is an int, and a NaN would
+    become the gain."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _note_player_loudness(player_responses: object) -> None:
+    """Record `trackAbsoluteLoudnessLkfs` for every video these responses describe.
+    Keyed by the response's own video id, and total over any shape: yt-dlp's
+    internals are not a contract, and a figure is never worth an extraction."""
+    if not isinstance(player_responses, list):
+        return
+    for response in player_responses:
+        try:
+            video_id = response["videoDetails"]["videoId"]
+            lkfs = response["playerConfig"]["audioConfig"]["trackAbsoluteLoudnessLkfs"]
+        except KeyError, TypeError:
+            continue
+        figure = _finite_lkfs(lkfs)
+        if isinstance(video_id, str) and figure is not None:
+            # Two places is all YouTube sends; the rest is its float32.
+            _PLAYER_LOUDNESS.setdefault(video_id, round(figure, 2))
+
+
+def capture_player_loudness() -> bool:
+    """Have yt-dlp's YouTube extractor leave each video's loudness in
+    _PLAYER_LOUDNESS, and answer whether it could. Idempotent.
+
+    The seam is a private method of the pinned yt-dlp, so its absence is an answer
+    rather than an error: the song is then measured by the scan.
+    """
+    global _noting_player_loudness
+    from yt_dlp.extractor.youtube import YoutubeIE
+
+    original = getattr(YoutubeIE, "_extract_player_responses", None)
+    if original is None:
+        return False
+    if original is _noting_player_loudness:
+        return True
+
+    @functools.wraps(original)
+    def noting(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        # (player_responses, player_url) today.
+        if isinstance(result, tuple) and result:
+            _note_player_loudness(result[0])
+        return result
+
+    _noting_player_loudness = noting
+    setattr(YoutubeIE, "_extract_player_responses", noting)
+    return True
+
+
+def _lift_player_loudness(node: dict[str, Any]) -> None:
+    """Put YouTube's figure for this video on its info-dict, when the format served
+    is one the figure describes: the only audio track, or the default one of
+    several. A `-drc` serve is a different signal, and falls to the scan."""
+    lkfs = _PLAYER_LOUDNESS.get(str(node.get("id") or ""))
+    if lkfs is None:
+        return
+    track = _ITAG_FORMAT_ID.fullmatch(str(node.get("format_id") or ""))
+    if track is None:
+        return
+    numbered = track[0] != track[1]
+    if numbered and "(default)" not in str(node.get("format_note") or ""):
+        return
+    node["loudness_lkfs"] = lkfs
+
+
+def _lift_scan_url(node: dict[str, Any]) -> None:
+    """Keep the URL of the served track's itag 249 before `formats` leaves: the
+    retry ladder keeps three rungs, 251-140-250 on a typical video, so 249 is
+    rarely one of them. Not for a song _lift_player_loudness already gave a figure,
+    which is never scanned. See docs/ARCHITECTURE.md#when-a-song-is-measured."""
+    served = _ITAG_FORMAT_ID.fullmatch(str(node.get("format_id") or ""))
+    formats = node.get("formats")
+    if served is None or not isinstance(formats, list) or "loudness_lkfs" in node:
+        return
+    # The track suffix, so a dub's scan reads the dub: `251-23` -> `249-23`.
+    twin = "249" + served[0][len(served[1]) :]
+    if twin == served[0]:
+        return
+    for fmt in formats:
+        if isinstance(fmt, dict) and fmt.get("format_id") == twin and fmt.get("url"):
+            node["scan_url"] = fmt["url"]
+            return
+
+
 def _slim_info(info: Any) -> Optional[YTDLExtractResult]:
     """Make a yt-dlp result cheap and safe to ship back from the worker:
     sanitize_info() reduces the live objects of a process=True info-dict to JSON
@@ -486,6 +606,8 @@ def _slim_info(info: Any) -> Optional[YTDLExtractResult]:
         nodes.extend(entry for entry in entries if isinstance(entry, dict))
     for node in nodes:
         _lift_thumbnail(node)
+        _lift_player_loudness(node)
+        _lift_scan_url(node)
         candidates = _mine_audio_candidates(node)
         if candidates:
             node["audio_candidates"] = candidates
@@ -512,6 +634,8 @@ def _ytdlp_extract(req: ExtractRequest) -> Optional[YTDLExtractResult]:
     """Extraction worker run in the process pool. Top-level so it is picklable."""
     url, opts = req.url, req.opts
     download, process = req.download, req.process
+    capture_player_loudness()
+    _PLAYER_LOUDNESS.clear()
     # YoutubeDL.__init__ keeps the params dict by reference and writes into it;
     # the copy keeps the opts profile immutable across a worker's extractions.
     try:
@@ -580,19 +704,16 @@ class _YtdlpLogger:
 
 _YTDLP_LOGGER = _YtdlpLogger()
 
-# Client strategy — re-verify on every yt-dlp bump. No client is named: `default`
-# is yt-dlp's own list, which upstream moves when YouTube breaks a client. Today
-# it resolves to `visionos,web`. visionos carries playback (no PO token, no JS
-# player, audio-only opus). The deno + yt-dlp-ejs extras and the bgutil sidecar
-# exist only to keep `web` usable as the fallback: yt-dlp drops `web` without a
-# JS runtime, and its formats are withheld without a GVS token. The bgutil pin
-# tracks the compose image tag by hand. Revoked URLs are a separate mechanism
-# (_resolve_playable_stream's probe-and-re-extract). `-tv_simply` is a no-op
-# against today's default; kept as a guard if it returns.
+# Client strategy — re-verify on every yt-dlp bump. `default` is yt-dlp's own list
+# (`tv_samsung,visionos` today) minus tv_samsung, whose URLs 403 until the info-dict's
+# `available_at` and which the probe and ffmpeg fetch at once. visionos carries
+# playback; for a made-for-kids or age-gated video it refuses, yt-dlp itself appends
+# web_embedded (needs deno + yt-dlp-ejs and the bgutil token) and, for made-for-kids,
+# ios_producer. `-tv_simply` guards a client upstream may restore.
 # See docs/ARCHITECTURE.md#yt-dlp-client-strategy.
 _EXTRACTOR_ARGS = {
     "youtube": {
-        "player_client": ["default", "-tv_simply"],
+        "player_client": ["default", "-tv_simply", "-tv_samsung"],
     },
     # Without this, a search or playlist extraction opens by downloading the
     # ~880 KB homepage for a ytcfg only cookie-authenticated playlists read, and
@@ -740,6 +861,14 @@ _STREAM_CACHE_FIELDS = frozenset(
         # Absent reads as re-encode in _passthrough_codec, so a cache hit must
         # carry it or passthrough silently stops applying.
         "audio_channels",
+        # WAV and AIFF report no acodec, so _encode_bitrate_kbps reads this too:
+        # a cache hit without it silently drops those back to 128k.
+        "ext",
+        # A cache hit without it falls back to the scan, and its wait.
+        "loudness_lkfs",
+        # A cache hit without them leaves a livestream to the scan's header check.
+        "is_live",
+        "live_status",
         # Format shape, so cache hits stay attributable (_record_serving_format).
         "format_id",
         "protocol",
@@ -748,6 +877,8 @@ _STREAM_CACHE_FIELDS = frozenset(
         # sideways probe rather than a re-extraction. This key is TTL'd and
         # evictable, so it carries no golden-rule-12 obligation.
         "audio_candidates",
+        # One more such URL; a cache hit without it scans the 251 that plays.
+        "scan_url",
     }
 )
 
@@ -755,6 +886,11 @@ _STREAM_CACHE_FIELDS = frozenset(
 # Once per format per process, so an outage does not warn on every song.
 # Optional[str] because an info-dict can omit format_id.
 _DEGRADED_FORMAT_WARNED: set[Optional[str]] = set()
+# Same rule, for a YouTube Opus itag the passthrough allowlist does not name.
+_UNKNOWN_OPUS_ITAG_WARNED: set[str] = set()
+# YouTube's audio-itag space is a few dozen wide, so this is a backstop against a
+# serve that is not an itag at all rather than an expected bound.
+_MAX_UNKNOWN_OPUS_ITAGS: Final[int] = 64
 
 
 def _record_serving_format(data: YTDLVideoMetadata) -> None:
@@ -782,6 +918,582 @@ def _record_serving_format(data: YTDLVideoMetadata) -> None:
             f"(format_id={format_id}, protocol={data.get('protocol')}) — the "
             "audio-only primary is degraded and the player is on the fallback ladder"
         )
+    _warn_unknown_opus_itag(data)
+
+
+def _warn_unknown_opus_itag(data: YTDLVideoMetadata) -> None:
+    """Say so when YouTube serves an Opus format the allowlist does not cover.
+
+    That serve is re-encoded, spending a lossy generation on a source that could
+    have been copied. Scoped to a format_id that leads with an itag, which is what
+    YouTube's are and what SoundCloud's named `http_opus` rungs are not. Once per
+    format id per process, and never for a serve the gate accepted.
+    Response: see docs/ARCHITECTURE.md#an-unknown-opus-itag.
+    """
+    format_id = str(data.get("format_id") or "")
+    if not _ITAG_LED_FORMAT_ID.fullmatch(format_id):
+        return
+    if format_id in _UNKNOWN_OPUS_ITAG_WARNED:
+        return
+    if _passthrough_itag(format_id) in _PASSTHROUGH_FORMAT_IDS:
+        # Covered, so not the thing this warns about. The gate also refuses a
+        # covered format whose cache entry predates `audio_channels`, which
+        # _STREAM_CACHE_FIELDS expects for the stream TTL after a deploy.
+        return
+    if not str(data.get("acodec") or "").startswith("opus"):
+        return
+    if _passthrough_codec(data, filtered=False) is not None:
+        return
+    if len(_UNKNOWN_OPUS_ITAG_WARNED) < _MAX_UNKNOWN_OPUS_ITAGS:
+        _UNKNOWN_OPUS_ITAG_WARNED.add(format_id)
+    log.warning(
+        f"YouTube served Opus format {format_id}, which is not in the passthrough "
+        f"allowlist ({sorted(_PASSTHROUGH_FORMAT_IDS)}), so the song was "
+        f"re-encoded instead of copied (audio_channels="
+        f"{data.get('audio_channels')}) — see ARCHITECTURE.md#an-unknown-opus-itag"
+    )
+
+
+# Lossless by codec, and by container for the two that report no codec at all:
+# yt-dlp infers `acodec` from the extension only for aac/opus/mp3/flac/vorbis, so a
+# direct WAV arrives with acodec=None. Which containers count, and why m4a is not
+# one of them: docs/ARCHITECTURE.md#encoder-mode.
+_LOSSLESS_ACODECS = frozenset({"flac", "alac"})
+_LOSSLESS_EXTS = frozenset({"flac", "wav", "aiff", "aif"})
+# Discord's own ceiling. libopus caps a packet at 1276 B, so the largest 20 ms
+# datagram is 1320-1324 B of UDP payload once DAVE's frame trailer and discord.py's
+# RTP header, nonce and Poly1305 tag are on it. See docs/ARCHITECTURE.md#encoder-mode.
+_ENCODE_BITRATE_CAP_KBPS = 384
+# discord.py's default, which it emits as `-b:a 128k` with or without us.
+_DEFAULT_ENCODE_KBPS = 128
+
+
+def _encode_bitrate_kbps(
+    data: YTDLVideoMetadata, *, channel_bitrate: Optional[int]
+) -> Optional[int]:
+    """The encoder bitrate to ask for, or None to leave discord.py's 128k.
+
+    Only for a source that is actually lossless, where it buys 2 dB at 256k
+    (39.6 -> 41.5 measured). An Opus serve gains 0.0-0.3 dB, because the encode
+    saturates on what the source already threw away; an AAC one gains 0.6-2.0 dB,
+    which does not pay for doubling its voice traffic.
+    See docs/ARCHITECTURE.md#encoder-mode.
+    """
+    if not channel_bitrate:
+        return None
+    lossless = (
+        data.get("acodec") in _LOSSLESS_ACODECS or data.get("ext") in _LOSSLESS_EXTS
+    )
+    if not lossless:
+        return None
+    kbps = min(channel_bitrate // 1000, _ENCODE_BITRATE_CAP_KBPS)
+    # Below the default is not an improvement, and equal to it is not a change.
+    return kbps if kbps > _DEFAULT_ENCODE_KBPS else None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Loudness:
+    """One song's measured level: integrated loudness in LUFS and true peak in
+    dBFS, both as ffmpeg's ebur128 summary reports them."""
+
+    i: float
+    peak: float
+    # Seconds of the song the reading covers when it is a prefix of it; None when
+    # the scan read the whole song.
+    covered_secs: Optional[float] = None
+
+    def to_cache(self) -> dict[str, float]:
+        """The ytdl:loudness entry that holds this reading."""
+        value = {"i": self.i, "peak": self.peak}
+        if self.covered_secs is not None:
+            value["covered"] = self.covered_secs
+        return value
+
+    @classmethod
+    def from_cache(cls, value: object) -> Optional[Loudness]:
+        """The reading an entry holds, or None for one that holds none."""
+        if not isinstance(value, dict) or "i" not in value or "peak" not in value:
+            return None
+        try:
+            covered = value.get("covered")
+            return cls(
+                i=float(value["i"]),
+                peak=float(value["peak"]),
+                covered_secs=None if covered is None else float(covered),
+            )
+        except TypeError, ValueError:
+            return None
+
+
+# ebur128's summary block, printed at info level once the stream ends. Anchored per
+# line, because the same words appear in its per-frame log.
+_LOUDNESS_LINE = re.compile(r"^\s*(I|Peak):\s+(-?[\d.]+)\s+(?:LUFS|dBFS)\s*$", re.M)
+
+# A month. What a song measures does not change, so the only reason to re-measure is
+# that the entry is cheap to lose, not that it goes stale. TTL'd and evictable, so it
+# carries none of the non-evictable-key obligations.
+_LOUDNESS_TTL: Final[int] = 30 * 86400
+
+# An hour, for "this one did not measure" and for a reading cut short by the scan's
+# deadline: without it every play re-pays the scan, and an hour is short enough that
+# a transient failure or a slow fetch heals.
+_LOUDNESS_UNMEASURED_TTL: Final[int] = 3600
+
+# A song longer than this is measured from its first twenty minutes. On nine 43-150
+# minute mixes, albums, concerts and a podcast that prefix landed within 1.1 LU of
+# the whole, against up to 9.8 LU off the target unmeasured; re-scanning reads the
+# same prefix, so it is cached like a whole song. See docs/ARCHITECTURE.md#long-songs.
+_SCAN_MAX_AUDIO_SECS: Final[float] = 1200.0
+# All a scan may spend once it holds a slot. Past it ffmpeg is told to stop and prints
+# the summary of what it read, which is kept if it covers _PARTIAL_MIN_SECS.
+_SCAN_DEADLINE_SECS: Final[float] = 30.0
+# ffmpeg exited 18 ms after SIGINT, measured; this only bounds one that does not.
+_SCAN_STOP_GRACE_SECS: Final[float] = 2.0
+# How long a first SIGINT gets before the second (_interrupt).
+_SCAN_SECOND_SIGNAL_SECS: Final[float] = 0.25
+# Ten minutes landed within 2.5 LU of the whole on the same nine.
+_PARTIAL_MIN_SECS: Final[float] = 600.0
+# ffmpeg's closing progress line, printed even under -nostats: how much it read.
+_SCAN_TIME = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+# Sample peak, which is the one `alimiter` holds the ceiling on, and it costs what
+# asking for no peak costs: 0.35 s against 0.82 s for `peak=true` on a 3½-minute
+# song, measured.
+_SCAN_FILTER: Final[str] = "ebur128=framelog=quiet:peak=sample"
+
+# The play path's reconnect flags as argv: YTDL.FFMPEG_OPTS joins them into its
+# before_options, and the loudness scan passes them as they are.
+_RECONNECT_ARGS: Final[tuple[str, ...]] = (
+    "-reconnect",
+    "1",
+    "-reconnect_streamed",
+    "1",
+    "-reconnect_delay_max",
+    "5",
+    "-reconnect_on_http_error",
+    "5xx",
+)
+
+
+# googlevideo serves one request for more than this at about twice realtime, from
+# its first byte; yt-dlp chunks its own downloads at the same size.
+# See docs/ARCHITECTURE.md#loudness-normalization.
+_SCAN_RANGE_BYTES: Final[int] = 10 << 20
+# How many dead connections or 5xx answers one ranged scan rides out.
+_SCAN_FETCH_RETRIES: Final[int] = 2
+
+
+# How many scans run at once, process-wide. One CPU-bound scan keeps about two cores
+# busy (ffmpeg's demux, decode and filter threads); two leave most of a small host
+# to playback. See docs/ARCHITECTURE.md#when-a-song-is-measured.
+_SCAN_CONCURRENCY: Final[int] = 2
+_scan_slot = LoopSemaphore(lambda: _SCAN_CONCURRENCY)
+
+
+def _loudness_cache_key(webpage_url: str) -> str:
+    return f"ytdl:loudness:v1:{webpage_url}"
+
+
+def _ranged_scan_size(stream_url: str) -> Optional[int]:
+    """The byte size of a googlevideo file, which is what a scan needs to ask for
+    it in ranges, or None for any other URL."""
+    parsed = urlparse(stream_url)
+    if not (parsed.hostname or "").endswith(".googlevideo.com"):
+        return None
+    try:
+        return int(parse_qs(parsed.query)["clen"][0])
+    except KeyError, ValueError:
+        return None
+
+
+async def _feed_ranges(stream_url: str, size: int, stdin: asyncio.StreamWriter) -> None:
+    """Write a googlevideo file to the scan's stdin, fetched in ranges small
+    enough to be served at full speed.
+
+    A dead connection or a 5xx resumes at the byte it reached, up to
+    _SCAN_FETCH_RETRIES times; any other answer than the range asked for raises.
+    stdin is closed either way, which is what lets ffmpeg finish.
+    """
+    session = _get_probe_session()
+    # The scan's own timeout bounds this; the session's backstop would undercut it.
+    timeout = aiohttp.ClientTimeout(total=None)
+    sent = deaths = 0
+    try:
+        while sent < size:
+            last = min(sent + _SCAN_RANGE_BYTES, size) - 1
+            try:
+                async with session.get(
+                    _probe_target(stream_url),
+                    headers={"Range": f"bytes={sent}-{last}"},
+                    timeout=timeout,
+                ) as response:
+                    if response.status != 206:
+                        # A 200 is the whole file again, from byte 0.
+                        raise aiohttp.ClientResponseError(
+                            response.request_info,
+                            response.history,
+                            status=response.status,
+                            message="the range was not served",
+                        )
+                    async for chunk in response.content.iter_any():
+                        stdin.write(chunk)
+                        await stdin.drain()
+                        sent += len(chunk)
+            except aiohttp.ClientError as e:
+                refused = isinstance(e, aiohttp.ClientResponseError) and e.status < 500
+                deaths += 1
+                if refused or deaths > _SCAN_FETCH_RETRIES:
+                    raise
+    finally:
+        stdin.close()
+
+
+class _EndlessInput(Exception):
+    """ffmpeg found no duration in a source yt-dlp did not call live: a radio
+    stream, which a scan would read until its deadline."""
+
+
+async def _read_scan_output(stderr: asyncio.StreamReader, live_gate: bool) -> bytes:
+    """Everything a scan prints. With `live_gate`, its input header is read first
+    and `Duration: N/A` raises _EndlessInput at once — measured: a direct MP3 prints
+    an estimated duration, an Icecast stream N/A."""
+    if not live_gate:
+        return await stderr.read()
+    head = bytearray()
+    while line := await stderr.readline():
+        head += line
+        if b"Duration:" in line:
+            if b"Duration: N/A" in line:
+                raise _EndlessInput
+            break
+    return bytes(head) + await stderr.read()
+
+
+async def _run_scan(
+    process: asyncio.subprocess.Process,
+    stream_url: str,
+    feed_bytes: Optional[int],
+    live_gate: bool,
+) -> tuple[bytes, bool]:
+    """Drive one scan to its end or its deadline: what ffmpeg printed, and whether
+    it was stopped early. stderr is read throughout — a pipe nobody drains stops
+    ffmpeg, which stops it reading stdin. A feed that fails raises."""
+    assert process.stderr is not None
+    printed = asyncio.create_task(_read_scan_output(process.stderr, live_gate))
+    feed: Optional[asyncio.Task[None]] = None
+    if feed_bytes is not None:
+        assert process.stdin is not None
+        feed = asyncio.create_task(_feed_ranges(stream_url, feed_bytes, process.stdin))
+    stopped = False
+    try:
+        try:
+            async with asyncio.timeout(_SCAN_DEADLINE_SECS) as deadline:
+                if feed is not None:
+                    await asyncio.shield(feed)
+                await asyncio.shield(printed)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            stopped = True
+            # The end of its input, or SIGINT: either way ffmpeg finishes the
+            # stream it has and prints the summary of it.
+            if feed is not None and not feed.done():
+                await cancel_task(feed)
+            else:
+                await _interrupt(process, printed)
+            async with asyncio.timeout(_SCAN_STOP_GRACE_SECS):
+                await asyncio.shield(printed)
+        # Its summary is in hand; one that lingers past this is killed below.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_SCAN_STOP_GRACE_SECS):
+                await process.wait()
+        return printed.result(), stopped
+    finally:
+        await cancel_task(feed)
+        await cancel_task(printed)
+
+
+async def _interrupt(
+    process: asyncio.subprocess.Process, printed: asyncio.Task[bytes]
+) -> None:
+    """Tell ffmpeg to finish what it has. It reads a first SIGINT only between
+    packets, so one blocked on a stalled fetch needs a second to break the read —
+    measured on 7.1.5 and 9.0.2. A third would abort it without the summary."""
+    for _ in range(2):
+        with contextlib.suppress(ProcessLookupError):
+            process.send_signal(signal.SIGINT)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_SCAN_SECOND_SIGNAL_SECS):
+                await asyncio.shield(printed)
+                return
+
+
+def _scan_covered_secs(stderr: str) -> Optional[float]:
+    """How much audio a scan read, from ffmpeg's closing progress line."""
+    found = _SCAN_TIME.findall(stderr)
+    if not found:
+        return None
+    hours, minutes, seconds = found[-1]
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def parse_ebur128_summary(stderr: str) -> Optional[Loudness]:
+    """The I and Peak of an ebur128 summary, or None when either is missing —
+    which is what a scan that died mid-stream looks like, and is not a level."""
+    found = {key: value for key, value in _LOUDNESS_LINE.findall(stderr)}
+    if "I" not in found or "Peak" not in found:
+        return None
+    try:
+        return Loudness(i=float(found["I"]), peak=float(found["Peak"]))
+    except ValueError:
+        return None
+
+
+def normalize_gain_db(lufs: float) -> float:
+    """The gain that puts a song of this integrated loudness on the target,
+    clamped."""
+    lo, hi = _LOUDNESS_GAIN_CLAMP_DB
+    return max(lo, min(hi, _LOUDNESS_TARGET_LUFS - lufs))
+
+
+# cache key -> the scan measuring that song right now. Callers join it through a
+# shield, so one waiter's cancellation never stops a scan another is waiting for.
+# See docs/ARCHITECTURE.md#when-a-song-is-measured.
+_INFLIGHT_SCANS: dict[str, asyncio.Future[Optional[Loudness]]] = {}
+
+
+async def measure_loudness(
+    stream_url: str,
+    webpage_url: str,
+    redis: Optional[aioredis.Redis],
+    *,
+    duration: Optional[float] = None,
+    wait: Optional[float] = None,
+) -> Optional[Loudness]:
+    """How loud this song is, from the cache when it has been measured before.
+
+    None means "play it at its own level": a failed scan, no summary in what ffmpeg
+    printed, or a scan still running after `wait` seconds. Never raises — a level
+    is an improvement to a play, not a precondition for one.
+
+    The scan itself is one task per song, shared by every caller: giving up on it
+    (`wait`, or a cancellation) leaves it running to its own bound, and what it
+    measures is cached for the next play.
+    """
+    span = trace.get_current_span()
+    cache_key = _loudness_cache_key(webpage_url)
+    cached = await cache_get(redis, cache_key)
+    if isinstance(cached, dict) and cached.get("unmeasured"):
+        span.set_attribute("ytdl.loudness_source", "cached-unmeasured")
+        return None
+    measured = Loudness.from_cache(cached)
+    if measured is not None:
+        span.set_attribute("ytdl.loudness_source", "cache")
+        span.set_attribute("ytdl.loudness_lufs", measured.i)
+        return measured
+
+    job = _INFLIGHT_SCANS.get(cache_key)
+    if job is None:
+        job = start_single_flight(
+            _INFLIGHT_SCANS,
+            cache_key,
+            _loudness_scan(stream_url, webpage_url, redis, duration),
+            f"loudness scan crashed for {webpage_url}",
+        )
+    else:
+        span.set_attribute("ytdl.loudness_joined_scan", True)
+    try:
+        async with asyncio.timeout(wait):
+            measured = await asyncio.shield(job)
+    except TimeoutError:
+        span.set_attribute("ytdl.loudness_source", "pending")
+        return None
+    except asyncio.CancelledError:
+        # The job itself was cancelled (shutdown), not this caller: no level.
+        task = asyncio.current_task()
+        if job.cancelled() and task is not None and not task.cancelling():
+            return None
+        raise
+    span.set_attribute("ytdl.loudness_source", "scan" if measured else "none")
+    if measured is not None:
+        span.set_attribute("ytdl.loudness_lufs", measured.i)
+    return measured
+
+
+@_tracer.start_as_current_span("ytdl.loudness_scan")
+async def _loudness_scan(
+    stream_url: str,
+    webpage_url: str,
+    redis: Optional[aioredis.Redis],
+    duration: Optional[float],
+) -> Optional[Loudness]:
+    """Measure one song with ffmpeg's ebur128 and cache the answer either way.
+
+    It runs as a job of its own under a span of its own: it outlives the span of the
+    caller that started it, and an ended span drops every attribute written to it.
+    The child is spawned with asyncio, not run in an executor, so a cancellation
+    KILLS it — which only the process's own shutdown does, since every caller
+    joins through a shield.
+    """
+    span = trace.get_current_span()
+    span.set_attribute("ytdl.url", webpage_url)
+    cache_key = _loudness_cache_key(webpage_url)
+    process: Optional[asyncio.subprocess.Process] = None
+    stderr = b""
+    stopped = False
+    failure: Optional[str] = None
+    capped = duration is not None and duration > _SCAN_MAX_AUDIO_SECS
+    # A googlevideo file over the range is fetched here and piped in: ffmpeg's one
+    # request for it is throttled past any deadline this scan has. A capped one is
+    # fed the same share of its bytes as of its length: the serves are near-
+    # constant bitrate. Anything else ffmpeg reads itself, with the play path's
+    # reconnects, and stops at the cap on its own.
+    size = _ranged_scan_size(stream_url) or 0
+    ranged = size > _SCAN_RANGE_BYTES
+    feed_bytes: Optional[int] = None
+    if ranged:
+        feed_bytes = (
+            min(size, math.ceil(size * _SCAN_MAX_AUDIO_SECS / duration))
+            if capped and duration
+            else size
+        )
+        source: tuple[str, ...] = ("-i", "pipe:0")
+    else:
+        cap = f"{_SCAN_MAX_AUDIO_SECS:g}"
+        source = (*_RECONNECT_ARGS, "-t", cap, "-i", stream_url)
+    # The process-wide bound holds the fetch and the decode, not the bookkeeping;
+    # the scan's deadline starts once it holds a slot.
+    queued = time.monotonic()
+    async with _scan_slot():
+        span.set_attribute(
+            "ytdl.loudness_scan_queued_secs", round(time.monotonic() - queued, 3)
+        )
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-nostats",
+                "-loglevel",
+                "info",
+                *source,
+                "-vn",
+                "-af",
+                _SCAN_FILTER,
+                "-f",
+                "null",
+                "-",
+                stdin=asyncio.subprocess.PIPE if ranged else None,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stderr, stopped = await _run_scan(
+                process, stream_url, feed_bytes, live_gate=duration is None
+            )
+        except _EndlessInput:
+            failure = "ffmpeg found no duration: a live stream"
+        except aiohttp.ClientResponseError as e:
+            # Not its repr, which carries the signed URL.
+            failure = f"HTTP {e.status} for a range"
+        except (TimeoutError, OSError, aiohttp.ClientError, ProbeSessionClosed) as e:
+            failure = repr(e)
+        finally:
+            # A failure, a stop that did not end it and a cancellation all land here,
+            # and each leaves a child holding a CDN connection. kill(), not
+            # terminate(): this one has no cleanup to do.
+            if process is not None and process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+
+    printed = stderr.decode("utf-8", "replace")
+    measured = None if failure else parse_ebur128_summary(printed)
+    covered = _scan_covered_secs(printed)
+    short = covered is None or covered < _PARTIAL_MIN_SECS
+    if measured is not None and stopped and short:
+        failure = f"stopped at its deadline after {covered or 0.0:.0f}s of audio"
+        measured = None
+    if measured is None:
+        log.warning(
+            f"loudness scan failed for {webpage_url}: {failure}"
+            if failure
+            else f"loudness scan printed no summary for {webpage_url}"
+        )
+        span.set_attribute("ytdl.loudness_scan_failed", True)
+        await cache_set(
+            redis, cache_key, {"unmeasured": True}, _LOUDNESS_UNMEASURED_TTL
+        )
+        return None
+    if stopped or capped:
+        covered = covered if covered is not None else _SCAN_MAX_AUDIO_SECS
+        measured = replace(measured, covered_secs=covered)
+        span.set_attribute("ytdl.loudness_covered_secs", covered)
+    span.set_attribute("ytdl.loudness_lufs", measured.i)
+    span.set_attribute("ytdl.loudness_scan_stopped", stopped)
+    # A reading cut short by the deadline is a slow fetch's, retried within the
+    # hour; a capped one is what every re-scan would read again.
+    ttl = _LOUDNESS_UNMEASURED_TTL if stopped else _LOUDNESS_TTL
+    await cache_set(redis, cache_key, measured.to_cache(), ttl)
+    return measured
+
+
+def _player_loudness(data: YTDLVideoInfo) -> Optional[float]:
+    """YouTube's own figure for this song in LUFS, when the extraction carried one.
+    Re-validated because it has been through the stream cache."""
+    lkfs = _finite_lkfs(data.get("loudness_lkfs"))
+    if lkfs is None:
+        return None
+    span = trace.get_current_span()
+    span.set_attribute("ytdl.loudness_source", "youtube")
+    span.set_attribute("ytdl.loudness_lufs", lkfs)
+    return lkfs
+
+
+# yt-dlp's live_status values for a stream with no end yet.
+_LIVE_STATUSES: Final = frozenset({"is_live", "is_upcoming", "post_live"})
+
+
+def _scan_target(data: YTDLVideoInfo) -> Optional[str]:
+    """The URL a scan of this song reads, or None when it is not to be scanned.
+    Livestreams never are: the scan would read until its bound and measure whatever
+    it happened to catch. A song with no duration that yt-dlp does not call live — a
+    direct file — is scanned, and the scan itself refuses one ffmpeg finds endless."""
+    if not data.get("url"):
+        return None
+    if data.get("is_live") or data.get("live_status") in _LIVE_STATUSES:
+        return None
+    return _smallest_opus_url(data) or data["url"]
+
+
+def _smallest_opus_url(data: YTDLVideoInfo) -> Optional[str]:
+    """The served track's itag 249, which the worker lifted. Its integrated
+    loudness matched 251's within 0.1 LU on eleven videos at 35-42 % of the bytes;
+    its sample peak reads up to 2.9 dB higher, which only the span reports. A song
+    promoted onto a `-drc` rung keeps the lift but is scanned as served.
+    See docs/ARCHITECTURE.md#when-a-song-is-measured."""
+    if _ITAG_FORMAT_ID.fullmatch(str(data.get("format_id") or "")) is None:
+        return None
+    return data.get("scan_url")
+
+
+async def _song_loudness(
+    data: YTDLVideoInfo,
+    webpage_url: str,
+    redis: Optional[aioredis.Redis],
+    *,
+    wait: Optional[float] = None,
+) -> tuple[Optional[float], Optional[Loudness]]:
+    """The integrated loudness to normalize this song by, and the scan's reading
+    when a scan supplied it. YouTube's own figure costs nothing, so the scan is for
+    a song without one; (None, None) for a song not to be scanned, or not measured
+    within `wait`."""
+    lufs = _player_loudness(data)
+    if lufs is not None:
+        return lufs, None
+    target = _scan_target(data)
+    if target is None:
+        return None, None
+    measured = await measure_loudness(
+        target, webpage_url, redis, duration=data.get("duration"), wait=wait
+    )
+    return (None, None) if measured is None else (measured.i, measured)
 
 
 def _source_cache_key(search: str) -> str:
@@ -861,22 +1573,70 @@ def _playlist_cache_key(url: str) -> str:
 # Opus itags. The allowlist IS the frame-duration check, since the info-dict reports
 # no frame duration and "opus" alone cannot be trusted to mean 20ms.
 _PASSTHROUGH_FORMAT_IDS = frozenset({"249", "250", "251"})
+# A YouTube audio format id: the itag, and `-N` on a video with several audio
+# tracks, where N numbers the track and the encode is the itag's own.
+_ITAG_FORMAT_ID = re.compile(r"(\d+)(?:-\d+)?", re.ASCII)
+# Anything YouTube-shaped, which also takes in a suffix the allowlist cannot speak
+# for (`251-drc`).
+_ITAG_LED_FORMAT_ID = re.compile(r"\d+(?:-.+)?", re.ASCII)
+
+
+def _passthrough_itag(format_id: object) -> Optional[str]:
+    """The itag of a format id the allowlist can speak for, or None: `251`, and
+    `251-23` alike. See docs/ARCHITECTURE.md#audio-pipeline."""
+    match = _ITAG_FORMAT_ID.fullmatch(str(format_id or ""))
+    return match[1] if match else None
+
 
 # OpusHead + OpusTags, which RFC 7845 mandates at the head of every Ogg Opus stream.
 # discord.py yields them from read() like audio, so YTDL discounts exactly two.
 _OGG_HEADER_PACKETS = 2
 
 
-def _audio_filters(volume: float) -> list[str]:
+# EBU R128 target. YouTube's own reference, which is why most tracks move by a
+# decibel or two rather than being rebuilt: matching it also matches what a listener
+# hears on YouTube itself.
+_LOUDNESS_TARGET_LUFS: Final[float] = -14.0
+# What a measured song's gain is allowed to be. Past these a track is not merely
+# quiet — it is a field recording or a mastering error, and moving it by 30 dB
+# amplifies its noise floor into the room.
+_LOUDNESS_GAIN_CLAMP_DB: Final[tuple[float, float]] = (-20.0, 12.0)
+# The ceiling every loudness mode applies, and the headroom a gain is read against.
+# Sample peak, which is what alimiter holds.
+_PEAK_CEILING_DBFS: Final[float] = -1.0
+# The same ceiling in the linear unit the filter takes, so the two cannot drift.
+# `level=disabled` holds it to a ceiling rather than a leveller, and `latency=1`
+# aligns the lookahead so everything under the ceiling comes through unchanged.
+# Both measured in the ffmpeg tier. See docs/ARCHITECTURE.md#loudness-normalization.
+_PEAK_LIMITER: Final[str] = (
+    f"alimiter=limit={10 ** (_PEAK_CEILING_DBFS / 20):.3f}:level=disabled:latency=1"
+)
+
+
+def _audio_filters(
+    volume: float,
+    loudness: LoudnessMode = LoudnessMode.OFF,
+    gain_db: Optional[float] = None,
+) -> list[str]:
     """The -filter:a chain for one song, in application order.
 
     The ONLY place a filter enters the argv. _passthrough_codec refuses whenever
     this is non-empty, so a filter added here disables the remux path by
     construction rather than by a second test that could disagree with it.
+
+    Volume, then the measured gain, then the ceiling: a limiter has to cap the
+    signal the listener actually receives, so a guild playing at 200 % is capped
+    after its gain rather than before it. NORMALIZE without a gain — the scan
+    failed or timed out — still takes the ceiling, and the song plays at its own
+    level. See docs/ARCHITECTURE.md#loudness-normalization.
     """
     filters = []
     if volume != 1.0:
         filters.append(f"volume={volume}")
+    if loudness is LoudnessMode.NORMALIZE and gain_db is not None:
+        filters.append(f"volume={gain_db:.1f}dB")
+    if loudness is not LoudnessMode.OFF:
+        filters.append(_PEAK_LIMITER)
     return filters
 
 
@@ -902,7 +1662,7 @@ def _passthrough_codec(data: YTDLVideoMetadata, *, filtered: bool) -> Optional[s
         return None
     if data.get("audio_channels") not in (1, 2):
         return None
-    if str(data.get("format_id") or "") not in _PASSTHROUGH_FORMAT_IDS:
+    if _passthrough_itag(data.get("format_id")) not in _PASSTHROUGH_FORMAT_IDS:
         return None
     return "copy"
 
@@ -1131,29 +1891,28 @@ def _probe_is_recent(data: YTDLVideoInfo) -> bool:
 
 async def _probe_and_cache(
     redis: Optional[aioredis.Redis], cache_key: str, data: YTDLVideoInfo
-) -> bool:
+) -> Optional[StreamProbe]:
     """Success-path post-processing for a fresh stream extraction: record the
-    serving format, probe, cache. True when an entry was written. A DEAD URL is
-    never cached; an UNCONFIRMED one for _UNCONFIRMED_STREAM_TTL only."""
+    serving format, probe, cache. Answers the probe's verdict, or None for a URL
+    not worth caching and so never probed. A DEAD URL is never cached; an
+    UNCONFIRMED one for _UNCONFIRMED_STREAM_TTL only."""
     span = trace.get_current_span()
     _record_serving_format(data)
     if _stream_url_ttl(data.get("url", "")) is None:
         # Uncacheable (no usable expiry, e.g. SoundCloud): a probe would spend a
         # network round only for _cache_stream to decline the write.
-        return False
+        return None
     probe = await _probe_stream_url(data.get("url", ""))
     span.set_attribute("ytdl.stream_probe", probe.value)
     if probe is StreamProbe.PLAYABLE:
-        return await _cache_stream(redis, cache_key, data, probed=True)
-    if probe is StreamProbe.UNCONFIRMED:
+        await _cache_stream(redis, cache_key, data, probed=True)
+    elif probe is StreamProbe.UNCONFIRMED:
         log.warning(
             "could not confirm a freshly extracted stream URL — caching it for "
             f"{_UNCONFIRMED_STREAM_TTL}s only"
         )
-        return await _cache_stream(
-            redis, cache_key, data, max_ttl=_UNCONFIRMED_STREAM_TTL
-        )
-    return False
+        await _cache_stream(redis, cache_key, data, max_ttl=_UNCONFIRMED_STREAM_TTL)
+    return probe
 
 
 # Stream-cache warms in flight, keyed by their cache key. yt_source starts one from
@@ -1161,12 +1920,12 @@ async def _probe_and_cache(
 # not a probed URL. Everything that reads the stream cache joins through
 # _stream_cache_get, so the warm is shared rather than raced into a second extraction
 # of the same URL. See docs/ARCHITECTURE.md#warming-the-stream-cache.
-_INFLIGHT_STREAM_WARMS: dict[str, asyncio.Future[bool]] = {}
+_INFLIGHT_STREAM_WARMS: dict[str, asyncio.Future[Optional[StreamProbe]]] = {}
 
 
 async def _warm_in_its_own_span(
     redis: Optional[aioredis.Redis], cache_key: str, data: YTDLVideoInfo
-) -> bool:
+) -> Optional[StreamProbe]:
     """_probe_and_cache under a span of its own. The warm outlives the resolve that
     started it, whose span has ended by the time the probe answers, and an ended
     span drops every attribute written to it."""
@@ -1176,29 +1935,20 @@ async def _warm_in_its_own_span(
 
 def _start_stream_warm(
     redis: Optional[aioredis.Redis], cache_key: str, data: YTDLVideoInfo
-) -> asyncio.Future[bool]:
+) -> asyncio.Future[Optional[StreamProbe]]:
     """Probe and cache one stream URL in the background, or return the job already
-    doing it. Nobody is obliged to await the result, so the done-callback retrieves
-    any exception itself: an unretrieved one would surface at collection time, in a
-    task with no caller left to name."""
+    doing it. Its key is gone by the time a joiner resumes, so the next miss starts
+    a fresh warm rather than joining a settled one — the same ordering _extract_once
+    depends on."""
     running = _INFLIGHT_STREAM_WARMS.get(cache_key)
     if running is not None:
         return running
-    job = asyncio.ensure_future(_warm_in_its_own_span(redis, cache_key, data))
-    _INFLIGHT_STREAM_WARMS[cache_key] = job
-
-    # Registered before anything can await the job, so the key is gone by the time a
-    # joiner resumes and the next miss starts a fresh warm rather than joining a
-    # settled one — the same ordering _extract_once depends on.
-    def _settle(finished: asyncio.Future[bool]) -> None:
-        _INFLIGHT_STREAM_WARMS.pop(cache_key, None)
-        if not finished.cancelled() and finished.exception() is not None:
-            log.warning(
-                f"stream cache warm failed for {cache_key}: {finished.exception()!r}"
-            )
-
-    job.add_done_callback(_settle)
-    return job
+    return start_single_flight(
+        _INFLIGHT_STREAM_WARMS,
+        cache_key,
+        _warm_in_its_own_span(redis, cache_key, data),
+        f"stream cache warm failed for {cache_key}",
+    )
 
 
 async def _stream_cache_get(
@@ -1342,22 +2092,10 @@ def _queue_object_from_identity(
 
 _INFLIGHT_EXTRACTS: dict[str, asyncio.Future[Optional[YTDLExtractResult]]] = {}
 
-_prefetch_gate: Optional[asyncio.Semaphore] = None
-_prefetch_gate_loop: Optional[asyncio.AbstractEventLoop] = None
-
-
-def prefetch_warm_slot() -> asyncio.Semaphore:
-    """The bound on enqueue-time stream warms, which are spawned one per song and
-    share the pool with the in-band resolves of every OTHER guild's playback loop.
-    Half the workers, so one guild's paste burst can never hold all of them.
-    Rebuilt when the running loop changes — a Semaphore binds to the first loop
-    that awaits it and refuses another."""
-    global _prefetch_gate, _prefetch_gate_loop
-    loop = asyncio.get_running_loop()
-    if _prefetch_gate is None or _prefetch_gate_loop is not loop:
-        _prefetch_gate = asyncio.Semaphore(max(1, ytdlp_pool.max_workers // 2))
-        _prefetch_gate_loop = loop
-    return _prefetch_gate
+# The bound on enqueue-time stream warms, which are spawned one per song and share
+# the pool with the in-band resolves of every OTHER guild's playback loop. Half the
+# workers, so one guild's paste burst can never hold all of them.
+prefetch_warm_slot = LoopSemaphore(lambda: max(1, ytdlp_pool.max_workers // 2))
 
 
 def _inflight_key(cache_key: str, profile: str) -> str:
@@ -1555,6 +2293,15 @@ def _search_terms(
     else:
         terms.append((_SEARCH_KIND_TITLE, search))
     return terms
+
+
+def _search_answered_with_nothing(data: YTDLExtractResult) -> bool:
+    """A search that found no results at all, as against one whose results are
+    unusable — the second is worth a second look at, the first is not. Only a list
+    is read: the pick below walks the same entries, and a generator would come back
+    empty from having been counted here."""
+    entries = data.get("entries")
+    return isinstance(entries, list) and not entries
 
 
 def _match_words(text: str) -> set[str]:
@@ -1767,8 +2514,15 @@ async def _revalidate_source(
 
 class YTDL(discord.FFmpegOpusAudio):
     FFMPEG_OPTS = {
-        "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-        "options": "-vn",
+        # `-reconnect_on_http_error 5xx` is what answers a mid-song 503; the
+        # `-reconnect` beside it covers a truncated stream. Needs an ffmpeg no older
+        # than late 2020. See docs/ARCHITECTURE.md#mid-song-reconnects.
+        "before_options": " ".join(_RECONNECT_ARGS),
+        # discord.py emits `-fec true -packet_loss 15` on every spawn, and libopus
+        # answers in-band FEC above 8 % expected loss by leaving CELT for SILK/hybrid
+        # on every frame. These trail its arguments, so they win; `-c:a copy` has no
+        # encoder to read them. See docs/ARCHITECTURE.md#encoder-mode.
+        "options": "-vn -fec false -packet_loss 0",
     }
 
     def __init__(
@@ -1781,14 +2535,18 @@ class YTDL(discord.FFmpegOpusAudio):
         before_options: Optional[str] = None,
         options: Optional[str] = None,
         codec: Optional[str] = None,
+        bitrate: Optional[int] = None,
     ) -> None:
         # codec=None keeps discord.py's `-c:a libopus` default; "copy" remuxes.
+        # bitrate=None keeps its 128k default; a kbps int raises the encode target
+        # for the one source worth it. The copy path reads neither.
         super().__init__(
             url,
             executable="ffmpeg",
             before_options=before_options,
             options=options,
             codec=codec,
+            bitrate=bitrate,
         )
 
         # The ask this source plays, held rather than copied field by field. Every
@@ -1934,7 +2692,6 @@ class YTDL(discord.FFmpegOpusAudio):
         return self.start_offset + self.elapsed_secs
 
     @classmethod
-    @_tracer.start_as_current_span("ytdl.prefetch_stream")
     async def prefetch_stream(
         cls,
         qo: QueueObject,
@@ -1957,10 +2714,27 @@ class YTDL(discord.FFmpegOpusAudio):
         ladder and re-extracting a revoked one, and a PLAYABLE verdict is restamped
         so the play reuses it. None when nothing playable came of that. A miss is
         probed by its extraction either way."""
+        warmed, _ = await cls.warm_stream(qo, redis, confirm=confirm)
+        return warmed
+
+    @classmethod
+    @_tracer.start_as_current_span("ytdl.warm_stream")
+    async def warm_stream(
+        cls,
+        qo: QueueObject,
+        redis: Optional[aioredis.Redis] = None,
+        *,
+        confirm: bool = False,
+    ) -> tuple[Optional[QueueObject], Optional[YTDLVideoInfo]]:
+        """prefetch_stream, and the stream a loudness scan of the song can read: the
+        cached entry, or the fresh extraction unless its probe found the URL dead.
+        A source whose URL is never cached — SoundCloud, a direct file — answers
+        with its extraction all the same. See
+        docs/ARCHITECTURE.md#when-a-song-is-measured."""
         trace.get_current_span().set_attribute("ytdl.url", qo.webpage_url)
         if redis is None:
             trace.get_current_span().set_attribute("ytdl.skipped", True)
-            return qo
+            return qo, None
         cache_key = _stream_cache_key(qo.webpage_url)
         cached = await _stream_cache_get(redis, cache_key)
         already_cached = cached is not None
@@ -1977,8 +2751,8 @@ class YTDL(discord.FFmpegOpusAudio):
                     log.warning(
                         f"could not confirm the stream for {qo.webpage_url}: {e}"
                     )
-                    return None
-            return _enrich_queueobject(qo, cached)
+                    return None, None
+            return _enrich_queueobject(qo, cached), cached
         try:
             # Single-video cast: stream opts on a watch URL never yield a
             # search/playlist wrapper. Single-flighted with the playback loop's
@@ -2000,14 +2774,28 @@ class YTDL(discord.FFmpegOpusAudio):
                 StatusCode.ERROR, f"prefetch_stream failed: {e}"
             )
             log.warning(f"prefetch_stream failed for {qo.webpage_url}: {e}")
-            return None
+            return None, None
         if data is not None:
             # Shielded like every other join: a cancelled prefetch (every bulk queue
             # mutation cancels one) must leave the warm running for whoever else is
             # waiting on this key. The CancelledError still propagates from here.
-            await asyncio.shield(_start_stream_warm(redis, cache_key, data))
-            return _enrich_queueobject(qo, data)
-        return None
+            probe = await asyncio.shield(_start_stream_warm(redis, cache_key, data))
+            stream = None if probe is StreamProbe.DEAD else data
+            return _enrich_queueobject(qo, data), stream
+        return None, None
+
+    @classmethod
+    @_tracer.start_as_current_span("ytdl.prefetch_loudness")
+    async def prefetch_loudness(
+        cls, qo: QueueObject, stream: YTDLVideoInfo, redis: Optional[aioredis.Redis]
+    ) -> None:
+        """Measure a queued song before its turn, from the stream its warm resolved,
+        so a normalizing guild's play reads the level from Redis instead of waiting
+        on the scan. Waits for the whole scan: nobody is listening here.
+        See docs/ARCHITECTURE.md#when-a-song-is-measured."""
+        trace.get_current_span().set_attribute("ytdl.url", qo.webpage_url)
+        if redis is not None:
+            await _song_loudness(stream, qo.webpage_url, redis)
 
     @staticmethod
     def _candidate_ladder(data: YTDLVideoInfo) -> list[AudioCandidate]:
@@ -2231,6 +3019,8 @@ class YTDL(discord.FFmpegOpusAudio):
         channel: discord.TextChannel,
         *,
         volume: float = 1.0,
+        loudness: LoudnessMode = LoudnessMode.OFF,
+        channel_bitrate: Optional[int] = None,
         redis: Optional[aioredis.Redis] = None,
         allow_reextract: bool = True,
     ) -> YTDL:
@@ -2255,13 +3045,34 @@ class YTDL(discord.FFmpegOpusAudio):
             # song still plays. MusicPlayer's start path announces the offset.
             ffmpeg_opts["before_options"] += f" -ss {qo.ts}"
             ffmpeg_opts["options"] += " -ss 0"
+        gain_db: Optional[float] = None
+        if loudness is LoudnessMode.NORMALIZE:
+            span = trace.get_current_span()
+            lufs, measured = await _song_loudness(
+                data, qo.webpage_url, redis, wait=config.loudness_scan_timeout_secs()
+            )
+            if measured is not None:
+                # The gain asked for, against what fits under the ceiling. A song
+                # with less headroom than gain lands short of the target, because
+                # the limiter holds back the difference.
+                span.set_attribute(
+                    "ytdl.normalize_headroom_db", _PEAK_CEILING_DBFS - measured.peak
+                )
+            if lufs is not None:
+                gain_db = normalize_gain_db(lufs)
+                span.set_attribute("ytdl.normalize_gain_db", gain_db)
         # Chain first, codec second: ffmpeg refuses `-c:a copy` alongside any
         # filtergraph, and asking _audio_filters what it produced keeps the two
         # from disagreeing when a filter is added.
-        filters = _audio_filters(volume)
+        filters = _audio_filters(volume, loudness, gain_db)
         codec = _passthrough_codec(data, filtered=bool(filters))
         if filters:
             ffmpeg_opts["options"] += f" -filter:a {','.join(filters)}"
+        # Beside the codec decision, and for the same reason: both describe what
+        # the encoder is asked to do, and the copy path reads neither.
+        bitrate = _encode_bitrate_kbps(data, channel_bitrate=channel_bitrate)
+        if bitrate is not None:
+            trace.get_current_span().set_attribute("ytdl.encode_bitrate_kbps", bitrate)
 
         return cls(
             channel,
@@ -2271,6 +3082,7 @@ class YTDL(discord.FFmpegOpusAudio):
             before_options=ffmpeg_opts["before_options"],
             options=ffmpeg_opts["options"],
             codec=codec,
+            bitrate=bitrate,
         )
 
     @classmethod
@@ -2401,11 +3213,12 @@ class YTDL(discord.FFmpegOpusAudio):
                 # internal search URL in text a user reads.
                 log.warning(f"music fallback for {search!r} failed: {e!r}")
 
-        # Raised as the failure the caller has always seen, `from None` because the
-        # wrapper is this method's private business.
-        raise last_miss.public from None
+        # Raised as the failure the caller has always seen, chained to the wrapper
+        # so the traceback keeps the frame that found nothing.
+        raise last_miss.public from last_miss
 
     @classmethod
+    @_tracer.start_as_current_span("ytdl.resolve_term")
     async def _resolve_term(
         cls,
         requester: Union[discord.User, discord.Member],
@@ -2484,7 +3297,7 @@ class YTDL(discord.FFmpegOpusAudio):
                 search,
                 pool_slot=pool_slot,
             )
-            if flat_data is not None and flat_data.get("entries") == []:
+            if flat_data is not None and _search_answered_with_nothing(flat_data):
                 # The search answered with no results at all. The full path below
                 # would re-send the same search POST and get the same empty page,
                 # so this miss is final for the term.

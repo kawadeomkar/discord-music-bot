@@ -41,6 +41,7 @@ from src.guild_state import (
     ConfigField,
     GuildConfig,
     HistoryEntry,
+    LoudnessMode,
     NowPlayingData,
     SongQueueEntry,
 )
@@ -303,6 +304,7 @@ class MusicPlayer:
         "play_message",
         "history",
         "volume",
+        "loudness",
         "timezone",
         "_player",
         "_prefetch_task",
@@ -415,6 +417,9 @@ class MusicPlayer:
         self.play_next = asyncio.Event()
         self.play_message: Optional[discord.Embed] = None
         self.volume = DEFAULT_VOLUME
+        # OFF until a restore says otherwise: a guild that never chose plays
+        # filterless, and bit-copied.
+        self.loudness = LoudnessMode.OFF
         # Replaced at restore from GuildConfig.
         self.timezone = ZoneInfo(DEFAULT_TIMEZONE)
 
@@ -834,15 +839,16 @@ class MusicPlayer:
     # ── State restore ─────────────────────────────────────────────────────────
 
     def _adopt_cached_settings(self) -> None:
-        """The volume and zone the settings cache holds, taken before any read. The
-        cache keeps a write that did not reach Redis, which seed() never replaces,
-        and it is all a player has without a store or a readable snapshot."""
+        """Every setting the cache holds, taken before any read. The cache keeps a
+        write that did not reach Redis, which seed() never replaces, and it is all a
+        player has without a store or a readable snapshot."""
         cached = self._cog.guild_settings.peek(self._guild.id)
         if cached is None:
             return
         if cached.volume is not None:
             self.volume = cached.volume
         self.timezone = cached.tzinfo()
+        self.loudness = cached.loudness_mode()
 
     async def _restore_state(self) -> None:
         """Restore queue, history, and volume from Redis after a restart. Runs as a
@@ -887,6 +893,9 @@ class MusicPlayer:
                         if ConfigField.TIMEZONE in accepted:
                             # tzinfo() degrades an unset or unusable name.
                             self.timezone = snapshot.config.tzinfo()
+                        if ConfigField.LOUDNESS in accepted:
+                            # loudness_mode() degrades an unset or unknown mode.
+                            self.loudness = snapshot.config.loudness_mode()
                         # Config, then the legacy :state copy; both are in domain.
                         stored_volume = snapshot.stored_volume
                         if ConfigField.VOLUME in accepted and stored_volume is not None:
@@ -982,9 +991,9 @@ class MusicPlayer:
 
     async def repark_crashed_head(self) -> bool:
         """Write a crash-recovered queue head back into the state hash it came from;
-        True when something was re-parked. _restore_state clears current_song_* as
-        soon as it re-queues that song, so this player's memory is its only copy.
-        Call AFTER cleanup(): its clear_connection() HDELs these same fields."""
+        True when something was re-parked. _restore_state clears the parked song as
+        soon as it re-queues it, so this player's memory is its only copy.
+        Call AFTER cleanup(): its clear_connection() HDELs that same field."""
         head = self.queue.peek_next()
         if self.store is None or head is None or head.unresolved:
             # An unresolved head has no page to park under: its webpage_url is
@@ -1039,17 +1048,25 @@ class MusicPlayer:
         """One enqueue-time stream warm, under the process-wide background bound.
         One spawns per song, so a paste burst is N of them at once against a four-
         worker pool; the bound is what keeps a worker free for the in-band resolve
-        another guild's playback loop is waiting on."""
+        another guild's playback loop is waiting on.
+
+        A normalizing guild's song is then measured here, outside that bound — the
+        scan holds no worker — so its turn reads the level instead of waiting on it.
+        See docs/ARCHITECTURE.md#when-a-song-is-measured."""
         if self.store is None:
             return
         async with prefetch_warm_slot():
-            warmed = await YTDL.prefetch_stream(item, redis=self.store.redis)
-        if warmed is not None:
-            # The back-fill goes into the queue's slot for the item; a card already
-            # rendered from the old object shows it when it next re-renders. A
-            # refused swap means the item left the queue, and what it drops is
-            # display fields the play-time resolve derives again.
-            self.queue.replace_item(item, warmed)
+            warmed, stream = await YTDL.warm_stream(item, redis=self.store.redis)
+        if warmed is None:
+            return
+        # The back-fill goes into the queue's slot for the item; a card already
+        # rendered from the old object shows it when it next re-renders. A refused
+        # swap means the item left the queue: nothing left to measure it for.
+        if not self.queue.replace_item(item, warmed):
+            return
+        normalizing = self.loudness is LoudnessMode.NORMALIZE
+        if normalizing and stream is not None and not self.retired:
+            await YTDL.prefetch_loudness(warmed, stream, redis=self.store.redis)
 
     async def queue_put_front(
         self,
@@ -1147,12 +1164,15 @@ class MusicPlayer:
     async def _retire_failed_dequeue(
         self, item: Optional[QueueObject], *, context: str
     ) -> None:
-        """Retire a dequeue that will never play, and record it if a listener already
-        heard part of it. For a resume TAIL the flush is the only writer left: the
-        interrupted fragment declined to record itself."""
+        """Retire a dequeue that will never play — the third queue exit, owed the
+        same pair as -clear and -remove. For a resume TAIL the flush is the only
+        writer left: the interrupted fragment declined to record itself. The
+        disposal is owed too — the tail holds the ONLY pointer to the card that
+        fragment left frozen, and disposal otherwise fires when the tail STARTS."""
         await self.queue.finish_failed_dequeue(item, context=context)
         if item is not None:
             await self._flush_played([item])
+            await self._dispose_orphaned_cards([item])
 
     async def queue_clear(self) -> list[str]:
         await self._cancel_prefetch()  # before the drain — see _cancel_prefetch
@@ -2107,6 +2127,15 @@ class MusicPlayer:
             isrc=None,
         )
 
+    def _channel_bitrate(self) -> Optional[int]:
+        """The connected voice channel's bitrate ceiling in bits/s, or None while
+        this guild is not connected. Only a lossless source spends it; every other
+        serve is capped by what it already threw away."""
+        vc = self._guild.voice_client
+        if not isinstance(vc, discord.VoiceClient):
+            return None
+        return vc.channel.bitrate
+
     async def _stream_source(
         self, source: QueueObject, *, allow_reextract: bool = True
     ) -> Optional[YTDL]:
@@ -2116,6 +2145,8 @@ class MusicPlayer:
                 source,
                 self._channel,
                 volume=self.volume,
+                loudness=self.loudness,
+                channel_bitrate=self._channel_bitrate(),
                 redis=self.store.redis if self.store is not None else None,
                 allow_reextract=allow_reextract,
             )

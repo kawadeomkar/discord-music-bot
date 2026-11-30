@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.57.0 — 2026-10-06
+## 2.60.0 — 2026-11-30
 
 **`-replay` now plays the song before the one playing, and the old `-replay` is
 `-restart`.** Until this release `-replay` (and `-rp`) started the current song over;
@@ -49,6 +49,151 @@ changes meaning at the deploy.
 
 Nothing to migrate, and rolling back is safe — nothing written to Redis or Postgres
 changes shape.
+
+## 2.59.0 — 2026-11-30
+
+**The playing song is parked in Redis once.** Nothing changes in chat. Since 2.53.3 the
+state hash `guild:{id}:state` has held the playing song twice: whole, under
+`current_song`, and again as thirteen `current_song_*` fields kept for the builds before
+it. This release stops writing the thirteen and reads `current_song` alone.
+
+- **Deploy from 2.53.3 or later, and a song playing across the deploy resumes where it
+  was.** Those builds already write the entry this one reads. Coming straight from an
+  older build, the song playing at that moment is not resumed; the queue behind it is.
+- **Rolling back costs the song that is playing.** Every earlier build looks for the
+  thirteen fields first and finds none, so a rollback made mid-song picks up at the next
+  song in the queue instead of resuming. Nothing else is lost, and a rollback made while
+  nothing is playing loses nothing.
+- **The old fields clear themselves.** A state hash an earlier build wrote loses its
+  thirteen fields the next time a song starts or ends in that server. Nothing to do.
+
+## 2.58.7 — 2026-11-30
+
+**An update to the voice-encryption library.** `davey`, which discord.py uses for
+Discord's end-to-end encrypted voice (DAVE), moves from 0.1.6 to 0.1.7. Its only change is
+that it now builds on Python 3.15, which a later move of the image to Python 3.15 needs.
+No behaviour changes.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only the library version changes.
+
+## 2.58.6 — 2026-11-30
+
+**A `-play --now` whose interrupted song later fails to come back no longer leaves a
+dead progress bar in the channel.** Interrupting a song freezes its bar where it
+stopped; the queued remainder of that song carries a pointer to it and deletes it when
+it resumes, so exactly one live bar is in the channel at a time. If that remainder was
+destroyed before it could play the bar stayed behind forever — `-clear` and `-remove`
+already cleaned it up, but a remainder that simply failed to load did not, and every
+level of a stack of interruptions could leave one of its own.
+
+The play itself was always recorded, so `-history` and the archive are unaffected and
+nothing needs backfilling. Nothing to configure and no data touched; rolling back is
+only a redeploy, and bars stranded before the upgrade are not cleaned up retroactively
+— delete those by hand if any are still sitting in a channel.
+
+## 2.58.5 — 2026-11-30
+
+**YouTube songs that failed with "This video is not available" play again.** YouTube's
+current player broke yt-dlp's challenge solver in the version the bot shipped. Most songs
+never noticed. The ones the bot's main YouTube client refuses did fail, chiefly
+made-for-kids videos such as Disney soundtrack tracks. yt-dlp moves to 2026.11.23, and
+those songs now play, often as AAC rather than Opus.
+
+yt-dlp's new lead YouTube client is switched off: YouTube refuses its stream URLs for
+the first few seconds, and the bot would fail the song before they open. Every other
+song plays through the same client as before. Age-restricted videos still fail.
+
+- **Nothing to do** beyond deploying the new image.
+- **Rolling back is data-safe**, but it brings back the failures.
+
+## 2.58.2 — 2026-11-30
+
+**Spotify links resolve more reliably by recording.** A Spotify album longer than 50
+tracks no longer loses its tracks' ISRCs to an oversized request, a malformed ISRC is no
+longer searched verbatim, and a Spotify track whose ISRC YouTube does not index resolves
+one search faster.
+
+Nothing to do on deploy, and rolling back is safe.
+
+## 2.58.1 — 2026-11-30
+
+**Security updates to several of the bot's libraries.** No behaviour changes.
+
+- `brotli` 1.2.0 → 1.2.1 (decoder buffer overflow) and `certifi` 2026.6.17 → 2026.11.20
+  (a distrusted root removed from the CA bundle), both used by yt-dlp.
+- OpenTelemetry, which exports the bot's traces, moves 1.43.0 → 1.45.2 (instrumentation
+  0.64b0 → 0.66b2) for two `tracestate` header ReDoS advisories.
+- `filelock` and `virtualenv` also move, but only in the development tools; the bot's
+  image does not ship them.
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only library versions change.
+
+## 2.58.0 — 2026-10-03
+
+**New setting: `-settings loudness`.** Off by default, and off behaves exactly as the bot
+always has. The other two even out how loud songs play:
+
+- `peak` caps the loudest peaks, so a hot track stops jumping out of the mix. Anything
+  below the ceiling is left alone.
+- `normalize` brings every song to one loudness, raising quiet ones as well as lowering
+  loud ones. A YouTube song uses the loudness YouTube itself reports, so it starts as fast
+  as any other. Anything else — SoundCloud, a direct file — is measured once and remembered
+  for a month, and a song queued behind another is measured while it waits its turn, so
+  it starts without a pause too. Only a song that reaches its turn unmeasured, typically
+  the first of a session, waits: `-settings bot loudness-scan-timeout` (default 8s,
+  `LOUDNESS_SCAN_TIMEOUT_SECS`) bounds that wait. Past it the song plays at its own level
+  and the measurement finishes in the background for its next play. A song longer than 20
+  minutes — a DJ set, a full album — is measured from its first twenty. A recording with
+  very sharp peaks lands short of the rest rather than being squashed into line.
+
+Measuring costs CPU and bandwidth only in a `normalize` server, and only for songs YouTube
+did not measure: at most two measurements run at once, each reads at most twenty minutes
+of the song (the smallest YouTube format when one is needed), and `off` and `peak` measure
+nothing. Either mode re-encodes the audio instead of copying YouTube's bitstream through
+untouched, which spends one lossy generation and about 3% of one CPU core per playing server;
+`off` remains the only bit-exact setting. If a future
+yt-dlp update stops reporting YouTube's figure, nothing breaks — YouTube songs are measured
+before their first play again — and `just ytdl-formats <url>` prints a `LOUDNESS` line that
+says which is happening.
+
+The README has a troubleshooting section for a listener who hears the bot muffled when
+nobody else does.
+
+Nothing to do on deploy: no guild has the loudness setting until someone sets it. Rolling
+back is safe; an older build ignores the setting and the cached measurements.
+
+## 2.57.0 — 2026-10-03
+
+**Songs the bot re-encodes sound right.** Anything not bit-copied from YouTube — every
+SoundCloud track, every song played at a volume other than 100 %, every video whose only
+audio is AAC — was leaving the encoder in Opus's speech mode. It now stays in the music
+mode, which is also cheaper to encode. Budget for roughly a third more voice traffic per
+such song (119 to 153 kbps measured on a real YouTube stream), though how much depends
+entirely on the music.
+
+**A lossless link encodes at the voice channel's bitrate.** A direct FLAC, WAV or AIFF URL
+now uses the channel's own ceiling, up to 384k, instead of 128k: +2 dB measured on a 256k
+channel. Apple Lossless is not included — it shares `.m4a` with AAC. Everything else stays
+at 128k, because a lossy source gains little or nothing from more. Those songs send up to
+3x the voice traffic they did; like `-volume`, it applies from the song after next.
+
+**A song no longer ends halfway when the connection hiccups.** A connection that died
+mid-play and was answered with a server error used to stop the song there, with nothing
+retried and nothing logged. It is now retried and resumes exactly where it left off. A
+failure that cannot be recovered ends the song about four seconds later than before, on
+the image's ffmpeg 7.1. A `just run` on an older ffmpeg, such as Ubuntu 24.04's 6.1,
+recovers the same songs but takes about 12 seconds to give up on one it cannot.
+
+**Videos with dubbed audio tracks are copied, not re-encoded.** They were decoded and
+re-encoded like a non-Opus source, with nothing in the logs.
+
+**A new WARNING if YouTube serves an Opus format the bot does not copy.** It reads
+`YouTube served Opus format <id>, which is not in the passthrough allowlist`, fires at most
+once per format per restart, and means those songs are being re-encoded — worth reporting.
+
+Nothing to do on deploy, and rolling back is safe: nothing here is stored.
+
 ## 2.56.0 — 2026-10-02
 
 **Searches that YouTube refused to answer now play.** Some searches came back as
