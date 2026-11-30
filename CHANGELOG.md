@@ -17,6 +17,31 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.58.7 — 2026-11-30
+
+**An update to the voice-encryption library.** `davey`, which discord.py uses for
+Discord's end-to-end encrypted voice (DAVE), moves from 0.1.6 to 0.1.7. Its only change is
+that it now builds on Python 3.15, which a later move of the image to Python 3.15 needs.
+No behaviour changes.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only the library version changes.
+
+## 2.58.6 — 2026-11-30
+
+**A `-play --now` whose interrupted song later fails to come back no longer leaves a
+dead progress bar in the channel.** Interrupting a song freezes its bar where it
+stopped; the queued remainder of that song carries a pointer to it and deletes it when
+it resumes, so exactly one live bar is in the channel at a time. If that remainder was
+destroyed before it could play the bar stayed behind forever — `-clear` and `-remove`
+already cleaned it up, but a remainder that simply failed to load did not, and every
+level of a stack of interruptions could leave one of its own.
+
+The play itself was always recorded, so `-history` and the archive are unaffected and
+nothing needs backfilling. Nothing to configure and no data touched; rolling back is
+only a redeploy, and bars stranded before the upgrade are not cleaned up retroactively
+— delete those by hand if any are still sitting in a channel.
+
 ## 2.58.5 — 2026-11-30
 
 **YouTube songs that failed with "This video is not available" play again.** YouTube's

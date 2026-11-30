@@ -1,5 +1,5 @@
 [tool.poetry]
-version = "2.58.5"
+version = "2.58.7"
 requires-poetry = '>=2.0'
 
 packages = [
@@ -13,7 +13,7 @@ bot = "src.main:main"
 requests = "^2.31.0"
 ujson = "^6.0.0"
 pynacl = "1.6.2"
-davey = "^0.1.5"
+davey = "^0.1.7"
 # `default` brings yt-dlp-ejs (JS challenge solver scripts, exact-pinned by yt-dlp);
 # `deno` brings the Deno binary as a PyPI wheel, discovered via the venv scripts dir.
 # Together they keep yt-dlp's web_embedded fallback usable: yt-dlp appends that client
