@@ -1,5 +1,5 @@
 [tool.poetry]
-version = "2.57.1"
+version = "2.60.1"
 requires-poetry = '>=2.0'
 
 packages = [
@@ -13,33 +13,28 @@ bot = "src.main:main"
 requests = "^2.31.0"
 ujson = "^6.0.0"
 pynacl = "1.6.2"
-davey = "^0.1.5"
+davey = "^0.1.7"
 # `default` brings yt-dlp-ejs (JS challenge solver scripts, exact-pinned by yt-dlp);
-# `deno` brings the Deno binary as a PyPI wheel, discovered via the venv scripts dir —
-# together they keep yt-dlp's fallback client usable: it drops `web` from `default`
-# without a JS runtime, and that client's formats need the bgutil PO token.
-#
-# A NIGHTLY (.dev0), deliberately — the only pin here that is not a stable release.
-# 2026.7.4 is the newest stable and 403s on the media fetch for nearly every video
-# under YouTube's current GVS enforcement. Move back to a stable pin as soon as one
-# ships newer than 2026.7.4.
-# allow-prereleases is what makes the .dev0 resolvable.
-yt-dlp = { version = "2026.8.18.122307.dev0", extras = ["default", "deno"], allow-prereleases = true }
+# `deno` brings the Deno binary as a PyPI wheel, discovered via the venv scripts dir.
+# Together they keep yt-dlp's web_embedded fallback usable: yt-dlp appends that client
+# for a video visionos refuses only when a JS runtime is present, and its formats need
+# the bgutil PO token. See docs/ARCHITECTURE.md#yt-dlp-client-strategy.
+yt-dlp = { version = "2026.11.23", extras = ["default", "deno"] }
 # Exact pin: the pip plugin and the bgutil-pot-provider sidecar image in
 # docker-compose.yml are released in lockstep — bump both together.
-bgutil-ytdlp-pot-provider = "2.0.0"
+bgutil-ytdlp-pot-provider = "2.0.2"
 async-timeout = "^5.0.1"
 discord-py = "2.7.1"
 redis = ">=8.1.0"
 orjson = ">=3.12.0"
-aiohttp = ">=3.14.3"
+aiohttp = ">=3.14.5"
 opentelemetry-api = ">=1.27.0"
 opentelemetry-sdk = ">=1.27.0"
 opentelemetry-exporter-otlp-proto-grpc = ">=1.27.0"
 opentelemetry-instrumentation-redis = ">=0.48b0"
 opentelemetry-instrumentation-aiohttp-client = ">=0.48b0"
 structlog = ">=24.4.0"
-asyncpg = ">=0.30"
+asyncpg = ">=0.32.0"
 # The -analytics chart renderer, and the only OPTIONAL main dependency. It and its
 # transitive tree are 133MB — 40% of the installed venv — and a deployment with the
 # archive disabled can never reach the command that draws with it, so it is an extra
@@ -57,7 +52,7 @@ matplotlib = { version = "^3.11", optional = true }
 #
 # `--only=` is unaffected by this flag — it selects groups explicitly — so the
 # Dockerfile stages and CI's composite action keep resolving exactly as before.
-tzdata = "^2026.4"
+tzdata = "^2026.5"
 
 # One extra, named by every install path that wants charts. The runtime image is
 # published in both shapes (`:<tag>` with, `:<tag>-slim` without); the test image and
@@ -78,7 +73,11 @@ pytest-asyncio = ">=0.25"
 # path the unit tier exists to cover. Below this floor the shape is wrong and the
 # guard tests pass against a fiction. The lock has resolved above it for a while;
 # the declared floor had not moved, so a fresh resolve could have gone under it.
-fakeredis = ">=2.38.0"
+# Raised to 2.40: that release keeps a stream's last generated ID after the stream
+# empties, as real Redis does, which retired tests/conftest.py's XADD patch. Below
+# it a drained outbox reissues an ID its group already delivered and the drain
+# skips the entry.
+fakeredis = ">=2.40.0"
 pytest-cov = "^7.1.0"
 # Parallel runs, OPT-IN: no -n in addopts, so `just test` and `just check` are
 # unchanged. `just test-fast` is the inner loop and carries the measurements for
@@ -120,7 +119,7 @@ pyright = { version = "1.1.414", extras = ["nodejs"] }
 # ruff from its own isolated environment. Under a caret range any `poetry update`
 # moved this side silently and the hook then formatted to a different version
 # than `just lint` and CI checked. Bump both in the same commit.
-ruff = "0.16.8"
+ruff = "0.17.6"
 pre-commit = "^4.6.2"
 
 [tool.poetry.group.dev]
@@ -143,7 +142,7 @@ optional = true
 # so `poetry install` followed by a bare `just` only works for an activated shell —
 # contributors install `just` system-wide (see README), which is also what makes the
 # pre-push hook work. Keep this >= the justfile's `set minimum-version`.
-rust-just = "1.58.0"
+rust-just = "1.59.0"
 
 [tool.pyright]
 # The single source of truth for pyright, read by both CI and Pylance. Settings

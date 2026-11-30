@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.57.1 — 2026-10-06
+## 2.60.1 — 2026-11-30
 
 **Songs whose top YouTube result is age-restricted now play.** Some searches found a
 video, but one YouTube will not play without a signed-in, adult account — `yoru ni kakeru
@@ -52,6 +52,152 @@ Spotify tracks too, single or from a playlist.
   answers are ordinary cache entries with one extra field, and queued Spotify songs
   carry three extra fields on the saved queue; an older version ignores both (it
   rewrites the saved queue once, the first time it removes such a song).
+
+## 2.60.0 — 2026-11-30
+
+**`-replay` now plays the song before the one playing, and the old `-replay` is
+`-restart`.** Until this release `-replay` (and `-rp`) started the current song over;
+that is now `-restart`, alias `-rs`, and works the same way, with its replies reading
+"Restarting" rather than "Replaying". `-replay`, `-rp` and the new `-previous` play the
+last song that finished again, from the beginning — handy after a `-skip` by mistake. A
+song that is playing is interrupted and picks up where it left off once the replay ends
+(unless it had only seconds left), and a paused one comes back playing. With nothing
+playing the replay plays next, and if the bot has left voice it joins first. Run it
+again and it goes one song further back. It has a 5-second per-server cooldown, as the
+old command did. Tell your users: anyone used to `-rp` or `-replay` restarting the
+current song now needs `-restart`.
+
+**`-play --now` and `-replay` check the song's stream link before they interrupt.**
+A cached link that YouTube had since revoked used to be noticed only after the current
+song stopped, so its replacement was fetched in silence; the check now runs while the
+current song keeps playing, and a link that cannot be replaced leaves the current song
+alone. A song whose link was checked in the last few seconds is not checked again.
+
+**If you watch the bot's traces, queries on the old names change meaning.** The
+restart command's spans and attributes moved: `bot.replay` → `bot.restart`,
+`player.replay` → `player.restart`, `replay.outcome`/`replay.position`/`replay.stopped`
+→ `restart.*`, `song.is_replay` → `song.is_restart`, `song.ended_by=replay` →
+`restart`, and the link kinds `replay_of`/`replayed_song` → `restart_of`/
+`restarted_song`. `bot.replay` and `command.replay` now time the NEW command, which
+records `replay.route` or `replay.refused`; `replay.outcome` is no longer written by
+anything. A per-command panel keyed on span name shows one `command.replay` series that
+changes meaning at the deploy.
+
+Nothing to migrate, and rolling back is safe — nothing written to Redis or Postgres
+changes shape.
+
+## 2.59.0 — 2026-11-30
+
+**The playing song is parked in Redis once.** Nothing changes in chat. Since 2.53.3 the
+state hash `guild:{id}:state` has held the playing song twice: whole, under
+`current_song`, and again as thirteen `current_song_*` fields kept for the builds before
+it. This release stops writing the thirteen and reads `current_song` alone.
+
+- **Deploy from 2.53.3 or later, and a song playing across the deploy resumes where it
+  was.** Those builds already write the entry this one reads. Coming straight from an
+  older build, the song playing at that moment is not resumed; the queue behind it is.
+- **Rolling back costs the song that is playing.** Every earlier build looks for the
+  thirteen fields first and finds none, so a rollback made mid-song picks up at the next
+  song in the queue instead of resuming. Nothing else is lost, and a rollback made while
+  nothing is playing loses nothing.
+- **The old fields clear themselves.** A state hash an earlier build wrote loses its
+  thirteen fields the next time a song starts or ends in that server. Nothing to do.
+
+## 2.58.7 — 2026-11-30
+
+**An update to the voice-encryption library.** `davey`, which discord.py uses for
+Discord's end-to-end encrypted voice (DAVE), moves from 0.1.6 to 0.1.7. Its only change is
+that it now builds on Python 3.15, which a later move of the image to Python 3.15 needs.
+No behaviour changes.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only the library version changes.
+
+## 2.58.6 — 2026-11-30
+
+**A `-play --now` whose interrupted song later fails to come back no longer leaves a
+dead progress bar in the channel.** Interrupting a song freezes its bar where it
+stopped; the queued remainder of that song carries a pointer to it and deletes it when
+it resumes, so exactly one live bar is in the channel at a time. If that remainder was
+destroyed before it could play the bar stayed behind forever — `-clear` and `-remove`
+already cleaned it up, but a remainder that simply failed to load did not, and every
+level of a stack of interruptions could leave one of its own.
+
+The play itself was always recorded, so `-history` and the archive are unaffected and
+nothing needs backfilling. Nothing to configure and no data touched; rolling back is
+only a redeploy, and bars stranded before the upgrade are not cleaned up retroactively
+— delete those by hand if any are still sitting in a channel.
+
+## 2.58.5 — 2026-11-30
+
+**YouTube songs that failed with "This video is not available" play again.** YouTube's
+current player broke yt-dlp's challenge solver in the version the bot shipped. Most songs
+never noticed. The ones the bot's main YouTube client refuses did fail, chiefly
+made-for-kids videos such as Disney soundtrack tracks. yt-dlp moves to 2026.11.23, and
+those songs now play, often as AAC rather than Opus.
+
+yt-dlp's new lead YouTube client is switched off: YouTube refuses its stream URLs for
+the first few seconds, and the bot would fail the song before they open. Every other
+song plays through the same client as before. Age-restricted videos still fail.
+
+- **Nothing to do** beyond deploying the new image.
+- **Rolling back is data-safe**, but it brings back the failures.
+
+## 2.58.2 — 2026-11-30
+
+**Spotify links resolve more reliably by recording.** A Spotify album longer than 50
+tracks no longer loses its tracks' ISRCs to an oversized request, a malformed ISRC is no
+longer searched verbatim, and a Spotify track whose ISRC YouTube does not index resolves
+one search faster.
+
+Nothing to do on deploy, and rolling back is safe.
+
+## 2.58.1 — 2026-11-30
+
+**Security updates to several of the bot's libraries.** No behaviour changes.
+
+- `brotli` 1.2.0 → 1.2.1 (decoder buffer overflow) and `certifi` 2026.6.17 → 2026.11.20
+  (a distrusted root removed from the CA bundle), both used by yt-dlp.
+- OpenTelemetry, which exports the bot's traces, moves 1.43.0 → 1.45.2 (instrumentation
+  0.64b0 → 0.66b2) for two `tracestate` header ReDoS advisories.
+- `filelock` and `virtualenv` also move, but only in the development tools; the bot's
+  image does not ship them.
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only library versions change.
+
+## 2.58.0 — 2026-10-03
+
+**New setting: `-settings loudness`.** Off by default, and off behaves exactly as the bot
+always has. The other two even out how loud songs play:
+
+- `peak` caps the loudest peaks, so a hot track stops jumping out of the mix. Anything
+  below the ceiling is left alone.
+- `normalize` brings every song to one loudness, raising quiet ones as well as lowering
+  loud ones. A YouTube song uses the loudness YouTube itself reports, so it starts as fast
+  as any other. Anything else — SoundCloud, a direct file — is measured once and remembered
+  for a month, and a song queued behind another is measured while it waits its turn, so
+  it starts without a pause too. Only a song that reaches its turn unmeasured, typically
+  the first of a session, waits: `-settings bot loudness-scan-timeout` (default 8s,
+  `LOUDNESS_SCAN_TIMEOUT_SECS`) bounds that wait. Past it the song plays at its own level
+  and the measurement finishes in the background for its next play. A song longer than 20
+  minutes — a DJ set, a full album — is measured from its first twenty. A recording with
+  very sharp peaks lands short of the rest rather than being squashed into line.
+
+Measuring costs CPU and bandwidth only in a `normalize` server, and only for songs YouTube
+did not measure: at most two measurements run at once, each reads at most twenty minutes
+of the song (the smallest YouTube format when one is needed), and `off` and `peak` measure
+nothing. Either mode re-encodes the audio instead of copying YouTube's bitstream through
+untouched, which spends one lossy generation and about 3% of one CPU core per playing server;
+`off` remains the only bit-exact setting. If a future
+yt-dlp update stops reporting YouTube's figure, nothing breaks — YouTube songs are measured
+before their first play again — and `just ytdl-formats <url>` prints a `LOUDNESS` line that
+says which is happening.
+
+The README has a troubleshooting section for a listener who hears the bot muffled when
+nobody else does.
+
+Nothing to do on deploy: no guild has the loudness setting until someone sets it. Rolling
+back is safe; an older build ignores the setting and the cached measurements.
 
 ## 2.57.0 — 2026-10-03
 

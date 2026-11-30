@@ -30,7 +30,7 @@ from src.guild_queue import (
     RemoveOutcome,
     ShuffleOutcome,
     is_persisted,
-    is_replay_of,
+    is_restart_of,
     item_label,
     remove_matcher,
 )
@@ -41,6 +41,7 @@ from src.guild_state import (
     ConfigField,
     GuildConfig,
     HistoryEntry,
+    LoudnessMode,
     NowPlayingData,
     SongQueueEntry,
 )
@@ -175,16 +176,16 @@ class InterjectOutcome:
 
     interrupted_title: str
     # None → no resume entry (the interrupted song was nearly finished, had no
-    # webpage_url to rebuild from, or a -replay copy of it is next).
+    # webpage_url to rebuild from, or a -restart copy of it is next).
     resume_position: Optional[int]
     was_paused: bool  # the OBSERVED state when it was interrupted
     # Whether the resume entry comes back PAUSED — distinct from was_paused, since
     # `--now` restores what it interrupted while plain -play brings it back
     # playing. Wording keys off this.
     returns_paused: bool = False
-    # A -replay copy of the interrupted song was next: it plays after this from
+    # A -restart copy of the interrupted song was next: it plays after this from
     # 0:00, and resume_position is None.
-    replay_pending: bool = False
+    restart_pending: bool = False
 
     @property
     def resume_position_str(self) -> str:
@@ -303,6 +304,7 @@ class MusicPlayer:
         "play_message",
         "history",
         "volume",
+        "loudness",
         "timezone",
         "_player",
         "_prefetch_task",
@@ -329,7 +331,7 @@ class MusicPlayer:
         "_skip_history_for",
         "_pending_resume_tail",
         "_retire_np_for",
-        "_replay_of",
+        "_restart_of",
         "_consecutive_dead_songs",
         "_ended_song",
         "_last_stream_error",
@@ -379,7 +381,7 @@ class MusicPlayer:
     _skip_history_for: Optional[YTDL]
     _pending_resume_tail: Optional[QueueObject]
     _retire_np_for: Optional[YTDL]
-    _replay_of: Optional[trace.SpanContext]
+    _restart_of: Optional[trace.SpanContext]
     _consecutive_dead_songs: int
     _ended_song: Optional[YTDL]
     _last_stream_error: Optional[StreamFailure]
@@ -415,6 +417,9 @@ class MusicPlayer:
         self.play_next = asyncio.Event()
         self.play_message: Optional[discord.Embed] = None
         self.volume = DEFAULT_VOLUME
+        # OFF until a restore says otherwise: a guild that never chose plays
+        # filterless, and bit-copied.
+        self.loudness = LoudnessMode.OFF
         # Replaced at restore from GuildConfig.
         self.timezone = ZoneInfo(DEFAULT_TIMEZONE)
 
@@ -489,9 +494,9 @@ class MusicPlayer:
         # The song whose NP card the loop retires instead of finalizing. An identity,
         # like _skip_history_for, so a stale marker cannot retire another song's card.
         self._retire_np_for: Optional[YTDL] = None
-        # The trace of the play a -replay stopped, linked from the replay's own
-        # trace when that starts: one song is one trace, and a replay is two.
-        self._replay_of: Optional[trace.SpanContext] = None
+        # The trace of the play a -restart stopped, linked from the restart's own
+        # trace when that starts: one song is one trace, and a restart is two.
+        self._restart_of: Optional[trace.SpanContext] = None
         # Songs in a row that spent their whole stream-retry budget; any song that
         # produces audio resets it (see _STREAM_FAILURE_CIRCUIT).
         self._consecutive_dead_songs = 0
@@ -780,6 +785,20 @@ class MusicPlayer:
                 inline=True,
             )
 
+    @property
+    def ended_unrecorded(self) -> Optional[YTDL]:
+        """The play that has ended but whose history row the loop has not written
+        yet — it awaits the prefetch between the two — when the loop will write one:
+        not a parked song (its tail records it) and not one that produced no audio.
+        The write appends to the cache before it awaits Redis, so the same play can
+        briefly be both here and the cache's newest entry."""
+        song = self._ended_song
+        if song is None or self._skip_history_for is song:
+            return None
+        if not song.produced_audio:
+            return None
+        return song
+
     def claim_current_song_for_history(self) -> Optional[HistoryEntry]:
         """Take the playing song's history entry so a teardown can record it: its
         queue entry was LPOPed at start, clear_connection() drops the parked state
@@ -820,15 +839,16 @@ class MusicPlayer:
     # ── State restore ─────────────────────────────────────────────────────────
 
     def _adopt_cached_settings(self) -> None:
-        """The volume and zone the settings cache holds, taken before any read. The
-        cache keeps a write that did not reach Redis, which seed() never replaces,
-        and it is all a player has without a store or a readable snapshot."""
+        """Every setting the cache holds, taken before any read. The cache keeps a
+        write that did not reach Redis, which seed() never replaces, and it is all a
+        player has without a store or a readable snapshot."""
         cached = self._cog.guild_settings.peek(self._guild.id)
         if cached is None:
             return
         if cached.volume is not None:
             self.volume = cached.volume
         self.timezone = cached.tzinfo()
+        self.loudness = cached.loudness_mode()
 
     async def _restore_state(self) -> None:
         """Restore queue, history, and volume from Redis after a restart. Runs as a
@@ -873,6 +893,9 @@ class MusicPlayer:
                         if ConfigField.TIMEZONE in accepted:
                             # tzinfo() degrades an unset or unusable name.
                             self.timezone = snapshot.config.tzinfo()
+                        if ConfigField.LOUDNESS in accepted:
+                            # loudness_mode() degrades an unset or unknown mode.
+                            self.loudness = snapshot.config.loudness_mode()
                         # Config, then the legacy :state copy; both are in domain.
                         stored_volume = snapshot.stored_volume
                         if ConfigField.VOLUME in accepted and stored_volume is not None:
@@ -968,9 +991,9 @@ class MusicPlayer:
 
     async def repark_crashed_head(self) -> bool:
         """Write a crash-recovered queue head back into the state hash it came from;
-        True when something was re-parked. _restore_state clears current_song_* as
-        soon as it re-queues that song, so this player's memory is its only copy.
-        Call AFTER cleanup(): its clear_connection() HDELs these same fields."""
+        True when something was re-parked. _restore_state clears the parked song as
+        soon as it re-queues it, so this player's memory is its only copy.
+        Call AFTER cleanup(): its clear_connection() HDELs that same field."""
         head = self.queue.peek_next()
         if self.store is None or head is None or head.unresolved:
             # An unresolved head has no page to park under: its webpage_url is
@@ -1025,17 +1048,25 @@ class MusicPlayer:
         """One enqueue-time stream warm, under the process-wide background bound.
         One spawns per song, so a paste burst is N of them at once against a four-
         worker pool; the bound is what keeps a worker free for the in-band resolve
-        another guild's playback loop is waiting on."""
+        another guild's playback loop is waiting on.
+
+        A normalizing guild's song is then measured here, outside that bound — the
+        scan holds no worker — so its turn reads the level instead of waiting on it.
+        See docs/ARCHITECTURE.md#when-a-song-is-measured."""
         if self.store is None:
             return
         async with prefetch_warm_slot():
-            warmed = await YTDL.prefetch_stream(item, redis=self.store.redis)
-        if warmed is not None:
-            # The back-fill goes into the queue's slot for the item; a card already
-            # rendered from the old object shows it when it next re-renders. A
-            # refused swap means the item left the queue, and what it drops is
-            # display fields the play-time resolve derives again.
-            self.queue.replace_item(item, warmed)
+            warmed, stream = await YTDL.warm_stream(item, redis=self.store.redis)
+        if warmed is None:
+            return
+        # The back-fill goes into the queue's slot for the item; a card already
+        # rendered from the old object shows it when it next re-renders. A refused
+        # swap means the item left the queue: nothing left to measure it for.
+        if not self.queue.replace_item(item, warmed):
+            return
+        normalizing = self.loudness is LoudnessMode.NORMALIZE
+        if normalizing and stream is not None and not self.retired:
+            await YTDL.prefetch_loudness(warmed, stream, redis=self.store.redis)
 
     async def queue_put_front(
         self,
@@ -1133,12 +1164,15 @@ class MusicPlayer:
     async def _retire_failed_dequeue(
         self, item: Optional[QueueObject], *, context: str
     ) -> None:
-        """Retire a dequeue that will never play, and record it if a listener already
-        heard part of it. For a resume TAIL the flush is the only writer left: the
-        interrupted fragment declined to record itself."""
+        """Retire a dequeue that will never play — the third queue exit, owed the
+        same pair as -clear and -remove. For a resume TAIL the flush is the only
+        writer left: the interrupted fragment declined to record itself. The
+        disposal is owed too — the tail holds the ONLY pointer to the card that
+        fragment left frozen, and disposal otherwise fires when the tail STARTS."""
         await self.queue.finish_failed_dequeue(item, context=context)
         if item is not None:
             await self._flush_played([item])
+            await self._dispose_orphaned_cards([item])
 
     async def queue_clear(self) -> list[str]:
         await self._cancel_prefetch()  # before the drain — see _cancel_prefetch
@@ -1375,8 +1409,8 @@ class MusicPlayer:
         channel = safe_label(item.uploader or "", _FIELD_VALUE_MAX) or "Unknown channel"
         duration = fmt_duration(item.duration) if item.duration is not None else "?:??"
         detail = [f"Channel: {channel}", f"Duration: `{duration}`"]
-        if item.is_replay:
-            detail.append("🔁 Replays from `0:00`")
+        if item.is_restart:
+            detail.append("🔁 Restarts from `0:00`")
         elif item.is_resume and item.ts:
             detail.append(f"⏮ Resumes at `{fmt_duration(item.ts)}`")
         elif item.ts:
@@ -1868,10 +1902,10 @@ class MusicPlayer:
         was_paused = vc.is_paused()
         position = int(current.position_secs)
         resume: Optional[QueueObject] = None
-        # A -replay copy of this song is next, so it already plays again after the
+        # A -restart copy of this song is next, so it already plays again after the
         # interjection; a resume tail ahead of it would play the song a third time.
-        replay_pending = is_replay_of(self.queue.peek_next(), current.webpage_url)
-        if current.webpage_url and not replay_pending:
+        restart_pending = is_restart_of(self.queue.peek_next(), current.webpage_url)
+        if current.webpage_url and not restart_pending:
             # On the RAW position: the EOF cap below would mask "almost over".
             near_end = (
                 current.duration_secs > 0
@@ -1905,7 +1939,7 @@ class MusicPlayer:
                     # so it takes neither a restored head's unlisted state nor the
                     # frozen card of the fragment being interrupted.
                     persisted=True,
-                    is_replay=False,
+                    is_restart=False,
                     np_card=None,
                     # Reset where the rest is inherited: this song is producing
                     # audio, which ends its retry chain.
@@ -1957,12 +1991,12 @@ class MusicPlayer:
             resume_position=position if resume is not None else None,
             was_paused=was_paused,
             returns_paused=resume is not None and resume.start_paused,
-            replay_pending=replay_pending,
+            restart_pending=restart_pending,
         )
 
     async def settle_prefetch(self) -> None:
         """Take any in-flight prefetch off the board ahead of a front insert that
-        must play next (`--now`, `-replay`). Called before a place lock, the cancel of
+        must play next (`--now`, `-restart`). Called before a place lock, the cancel of
         a prefetch pinned in the yt-dlp executor runs outside it."""
         await self._neutralize_prefetch()
 
@@ -2114,6 +2148,7 @@ class MusicPlayer:
                 source,
                 self._channel,
                 volume=self.volume,
+                loudness=self.loudness,
                 channel_bitrate=self._channel_bitrate(),
                 redis=self.store.redis if self.store is not None else None,
                 allow_reextract=allow_reextract,
@@ -2140,8 +2175,8 @@ class MusicPlayer:
     def still_live(self, song: YTDL) -> bool:
         """Is `song` still the song the loop is playing? Each term is a window a
         command can wake up in: play_next is set before current_song is cleared,
-        a -skip, --now or -replay may already have stopped it, and a finished loop
-        task is a torn-down player. See docs/ARCHITECTURE.md#-replay."""
+        a -skip, --now or -restart may already have stopped it, and a finished loop
+        task is a torn-down player. See docs/ARCHITECTURE.md#-restart."""
         return (
             self.current_song is song
             and not self.play_next.is_set()
@@ -2173,15 +2208,15 @@ class MusicPlayer:
         """Whether a command stopped the live song, as opposed to it ending."""
         return self._stopped_deliberately
 
-    def hand_over_to_replay(self, song: YTDL) -> Optional[trace.SpanContext]:
-        """After -replay stops `song`: retire its NP card, and have the replay's trace
+    def hand_over_to_restart(self, song: YTDL) -> Optional[trace.SpanContext]:
+        """After -restart stops `song`: retire its NP card, and have the restart's trace
         link back to this play's. Returns that play's span context, or None when it had
         no trace."""
         self._retire_np_for = song
         if self._playback_span is None:
             return None
-        self._replay_of = self._playback_span.get_span_context()
-        return self._replay_of
+        self._restart_of = self._playback_span.get_span_context()
+        return self._restart_of
 
     @staticmethod
     def _blacklist_after(song: YTDL, attempts_used: int) -> frozenset[str]:
@@ -2720,11 +2755,11 @@ class MusicPlayer:
 
                     span.set_attribute("song.title", self.current_song.title or "")
                     _link_stream_provenance(span, self.current_song)
-                    if self.current_song.is_replay:
-                        span.set_attribute("song.is_replay", True)
-                        if self._replay_of is not None:
-                            span.add_link(self._replay_of, {"link.kind": "replay_of"})
-                            self._replay_of = None
+                    if self.current_song.is_restart:
+                        span.set_attribute("song.is_restart", True)
+                        if self._restart_of is not None:
+                            span.add_link(self._restart_of, {"link.kind": "restart_of"})
+                            self._restart_of = None
                     # Advances with the song, not the iteration: a failed resolve
                     # renders no card, so the previous song's tail keeps naming its
                     # own trace.
@@ -2899,7 +2934,7 @@ class MusicPlayer:
                     if song.is_resume and self._np_host_message is not None:
                         self._spawn_background(self._dispose_previous_np_card(song))
 
-                    # A -replay or -shuffle may already have filled the slot.
+                    # A -restart or -shuffle may already have filled the slot.
                     self.ensure_prefetch()
 
                     await self.play_next.wait()
@@ -2939,12 +2974,12 @@ class MusicPlayer:
 
                     # Capture the host, release it (the finished bar stays behind as
                     # a record), then fire one last edit so the bar shows its true
-                    # final state. A -replay plays this song again, so its bar is
+                    # final state. A -restart plays this song again, so its bar is
                     # retired instead; identity, cleared either way.
                     retire_np = self._retire_np_for is song
                     self._retire_np_for = None
                     if retire_np:
-                        span.set_attribute("song.ended_by", "replay")
+                        span.set_attribute("song.ended_by", "restart")
                     finished_host = self._np_host_message
                     finished_own = self._np_host_own_embeds
                     finished_dedicated = self._np_host_dedicated
@@ -2958,7 +2993,7 @@ class MusicPlayer:
                     if finished_host is not None:
                         if stream_failed or retire_np:
                             # No 100% bar above a failure notice, and an
-                            # interrupted song's bar belongs to its replay's card:
+                            # interrupted song's bar belongs to its restart's card:
                             # dispose of the block rather than finalize it.
                             self._spawn_background(
                                 self._retire_np_host(
