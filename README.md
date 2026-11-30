@@ -46,8 +46,9 @@ and FFmpeg, with Redis for playback state, caching, and crash recovery.
   per-command notes
 - **Resilient YouTube extraction** — PO-token sidecar support makes yt-dlp's fallback
   client usable when the primary client is throttled or blocked
-- **Observability** — OpenTelemetry tracing and structured logging (structlog), with a
-  bundled Grafana LGTM stack in Docker Compose
+- **Observability** — structured JSON logging (structlog) always; OpenTelemetry traces
+  and logs into a bundled Grafana LGTM stack when you opt in with one flag
+  ([details](#observability-opt-in))
 - **Sharding-ready** — built on `AutoShardedBot`; FFmpeg streaming reconnects on
   network drops
 
@@ -143,8 +144,9 @@ Credentials *must* be set in a `.env` file at the project root before starting a
 `docker-compose.yml` declares `env_file: .env`, and Compose treats a missing one as
 an error rather than a warning. The format is under [step 2](#install-and-configure).
 
-`docker compose up` starts the whole default stack, not just the bot: Redis, the
-bgutil POT provider, and `grafana/otel-lgtm` (a ~1 GB pull the first time).
+`docker compose up` starts the default stack: the bot, Redis and the bgutil POT
+provider. The Grafana observability stack is opt-in
+([Observability](#observability-opt-in)), and so is the Postgres archive below.
 
 **Long-term storage is opt-in.** By default the bot archives nothing: plays live
 only in a capped per-guild Redis list (the newest 50, serving `-history`), and no
@@ -258,9 +260,10 @@ to when something is missing; `just --evaluate` prints it directly.
 
 ```bash
 # Backing services: Redis, plus Postgres and the schema one-shot when
-# HISTORY_ARCHIVE_ENABLED=true in .env. The recipe reads the flag, so there is
-# nothing to remember. (db-migrate exits 0 when the database is up to date —
-# the bot refuses to archive against an unmigrated one.)
+# HISTORY_ARCHIVE_ENABLED=true in .env, plus otel-lgtm when
+# OBSERVABILITY_ENABLED=true. The recipe reads the flags, so there is nothing to
+# remember. (db-migrate exits 0 when the database is up to date — the bot
+# refuses to archive against an unmigrated one.)
 just services
 
 just run
@@ -466,7 +469,8 @@ The Compose stack runs the bot plus its supporting services:
 | `db-migrate` | One-shot schema migration for the archive — same `archive` profile. Every deploy runs it before recreating the bot, and `docker compose up` runs it too; re-running applies nothing |
 | `db-backfill` | One-shot copy of pre-archive Redis history into Postgres, run by hand ([procedure](#backfilling-history-that-predates-the-archive)). On the `ops` profile, **not** `archive`, so it is never started by `up` — only by `just db-backfill-docker` |
 | `bgutil-pot-provider` | Mints YouTube Proof-of-Origin tokens so yt-dlp's fallback client works; optional — the bot degrades gracefully without it |
-| `otel-lgtm` | Grafana LGTM observability stack — UI at [localhost:3014](http://localhost:3014) (admin/admin); optional |
+| `otel-lgtm` | Grafana LGTM observability stack — UI at [localhost:3014](http://localhost:3014) (admin/admin). **Opt-in**: on the `observability` profile, which the deploy tooling activates when `OBSERVABILITY_ENABLED=true` ([details](#observability-opt-in)), and on `metrics` |
+| `otelcol-metrics` | Per-container CPU/memory/network metrics into `otel-lgtm`'s Prometheus. **Opt-in** on the `metrics` profile, because it mounts the Docker socket |
 
 ```bash
 # Full pipeline: test gate → build image → deploy
@@ -477,9 +481,30 @@ just check            # lint + type-check + tests (the gate)
 just build            # build the runtime image, no gate
 ./deploy_docker.sh    # deploy the image already built for HEAD
 
-# Just the essentials (bot + Redis, no observability/PO-token sidecar)
+# Just the essentials (bot + Redis, no PO-token sidecar)
 docker compose up -d discord-music-bot redis
 ```
+
+**Observability (opt-in)**
+<a id="observability-opt-in"></a>
+
+A default deployment exports no telemetry and runs no Grafana: the bot writes
+structured JSON logs to stdout (`just logs`), and that is all. To get traces, logs
+and dashboards in Grafana, set one line in `.env`
+
+```env
+OBSERVABILITY_ENABLED=true
+```
+
+then `just up` (or `./build_docker.sh`, or `./deploy_docker.sh`). The deploy tooling
+derives Compose's `observability` profile from the flag and starts `grafana/otel-lgtm`
+(a ~1 GB pull the first time; Grafana at [localhost:3014](http://localhost:3014),
+admin/admin), and the bot exports traces and logs to it. Like the archive, a raw
+`docker compose up` never reads the flag; `just compose up -d` does. To turn it off
+again: `just down` first (it always stops every profile), then set the flag to `false`,
+then `just up`. `just up` warns when it finds `discord-otel-lgtm` still running with
+the flag off. To send telemetry to a collector you already run instead, set
+`OTEL_EXPORTER_OTLP_ENDPOINT` in `.env` as well.
 
 `build_docker.sh` composes those three steps rather than reimplementing them. Its
 gate is `just check`, so there is one definition of "will CI pass".
@@ -537,7 +562,7 @@ reset. A variable you set outside that range still applies, and `-settings bot` 
 | `SPOTIFY_CLIENT_SECRET` | | — | Spotify app client secret. Required alongside `SPOTIFY_CLIENT_ID` to enable Spotify links |
 | `REDIS_URL` | | `redis://localhost:6379` | Redis connection URL |
 | `HISTORY_ARCHIVE_ENABLED` | | `false` | **The consent switch for long-term storage.** `true` turns on the Postgres archive: every play (guild id, user id, title, timestamp) is recorded permanently. Unset or `false` — the default — nothing is written to long-term storage and no Postgres is required. Strictly parsed (`true/1/yes` or `false/0/no`, case-insensitive); anything else refuses startup rather than silently picking a side — and refuses the deploy too, for the same value. It is also the **only** switch: the deploy tooling derives Compose's `archive` profile from it, so nothing else needs setting. See [Operating the play-history archive](#operating-the-play-history-archive) |
-| `COMPOSE_PROFILES` | | derived | Read by Docker Compose itself, never by the bot. `build_common.sh`'s `resolve_archive_profile` sets it from the flag above on every deploy path, adding or removing `archive` and preserving any other profile you set. Set it by hand only to drive `docker compose` directly |
+| `COMPOSE_PROFILES` | | derived | Read by Docker Compose itself, never by the bot. `build_common.sh` sets it on every deploy path, adding or removing `archive` (from the flag above) and `observability` (from `OBSERVABILITY_ENABLED`) and preserving any other profile you set, such as `metrics`. Set it by hand only to drive `docker compose` directly |
 | `POSTGRES_URL` | when the archive is enabled | built by Compose from the three vars below | Play-history archive connection URL. With `HISTORY_ARCHIVE_ENABLED=true` the bot refuses to start without it, rather than quietly buffering history into an outbox nothing drains; with the archive disabled it is ignored (an INFO line says so — the flag, never URL presence, is what enables archiving). To point at a Postgres you already run, set this in `.env`; Compose falls back to the parts-built DSN only when it is unset, so no tracked file needs editing |
 | `POSTGRES_PASSWORD` | — | `password` | Password for the bundled Postgres service. The default exists so a first `docker compose up` needs no setup; while it is in use the bot logs an ERROR at startup and renders a warning embed on every `-ping`. Replace it with `./setup_env.sh` (a fresh 128-bit value, independent of every other secret). **Changing it later needs three, in order** — Postgres reads this only when initializing an empty data directory, so an existing volume keeps its old password: (1) `ALTER USER <user> PASSWORD '<new>'`, (2) edit `.env`, (3) `docker compose up -d`. Doing (2) first silences the warning while the server still accepts the old password. To start clean instead, drop only the database volume (`docker compose down && docker volume rm discord-music-bot_postgres-data`) — not `down -v`, which also removes the Redis volume holding un-drained plays |
 | `POSTGRES_USER` | | `musicbot` | Role owning the bundled Postgres service's database |
@@ -564,7 +589,7 @@ reset. A variable you set outside that range still applies, and `-settings bot` 
 | `PING_DEADLINE_SECS` | | `3.0` | `-ping` health dashboard: how long a probe may run before the row is marked failed |
 | `DEBUG_MODE` | | `false` | Debug mode adds a footer carrying the trace id, elapsed time and live runtime metrics to every embed the bot sends in that server — including the Now Playing card, which refreshes its numbers on every progress tick. Note what that publishes: the runtime figures describe the whole bot process, and the Now Playing card shows them to anyone who can read the channel for as long as music plays. Observation-only, it never changes how the bot plays, queues or stores anything. This is the default **for servers that have never chosen**: a server's `-settings debug on`/`off` (or `-debug --enable`/`--disable`, the same choice) persists to Redis and wins over this value from then on, across restarts, until `-settings debug reset`. So changing it moves every server that never ran the command and none that did — a server that opted out stays out when you turn this on. The operator's `-settings bot debug-default on`/`off` replaces this default until the bot restarts; it is never stored. Strictly parsed like `HISTORY_ARCHIVE_ENABLED`; a typo refuses startup rather than silently reading as off |
 | `BOT_SETTINGS_OVERRIDES` | | `apply` | Set `ignore` to run the bot on its environment and code values, ignoring the bot-wide overrides stored in Redis, and to stop them being changed from chat. The stored values stay: remove the variable and restart to use them again. Anything but `apply` or `ignore` refuses startup. `just bot-settings reset <application_id>` deletes them instead |
-| `DEBUG_PROMETHEUS_URL` | | — (Compose sets `http://localhost:9090`) | Where `-debug` reads the Postgres container's CPU/memory from — the bot cannot see another container's cgroup, and Postgres reports no OS metrics over SQL. The series come from the `otelcol-metrics` sidecar, which is **opt-in via the `metrics` Compose profile** because it mounts the Docker socket, so on a default `up` that one row reads `n/a (no metrics source)` even though this URL is set and Prometheus answers. Unset, the same row and nothing else changes |
+| `DEBUG_PROMETHEUS_URL` | | — (Compose sets `http://localhost:9090`) | Where `-debug` reads the Postgres container's CPU/memory from — the bot cannot see another container's cgroup, and Postgres reports no OS metrics over SQL. The series come from the `otelcol-metrics` sidecar, which is **opt-in via the `metrics` Compose profile** because it mounts the Docker socket; that profile also deploys the Prometheus this URL points at. Without it that one row reads `n/a (no metrics source)` even though this URL is set. Unset, the same row and nothing else changes |
 | `PROMETHEUS_HOST_PORT` | | `9090` | Host port the metrics stack's Prometheus publishes on (loopback only). Read by Compose, never by the bot; `DEBUG_PROMETHEUS_URL`'s default follows it. Change it when something on this machine already owns 9090 — a collision fails the whole `docker compose up`, not just the metrics row |
 | `DEBUG_TICK_SECS` | | `1.0` | `-debug` snapshot: a ceiling on how long the card can be stale, not a polling interval — the loop wakes as soon as a block is ready |
 | `DEBUG_DEADLINE_SECS` | | `8.0` | `-debug` snapshot: how long a block may collect before it renders `timed out`. Longer than `-ping`'s because each block does strictly more work (a Postgres stats query, a Prometheus round trip) and a straggler is not retried |
@@ -572,9 +597,10 @@ reset. A variable you set outside that range still applies, and `-settings bot` 
 | `LIVENESS_FILE` | | — (`/tmp/bot-alive` in the image) | Path a loop-resident task touches every `LIVENESS_INTERVAL_SECS`, read by the container `HEALTHCHECK`. A stale mtime (>90s) means the event loop wedged while the process stayed up — something `restart: always` cannot see, because it only observes the process exiting. It **reports**; Compose takes no action on an unhealthy container. Not a dependency probe: a Redis blip must not mark the bot dead. Unset outside Docker, where the task never starts |
 | `LIVENESS_INTERVAL_SECS` | | `15.0` | How often that file is touched. Must stay well under the healthcheck's 90s staleness window, so it is accepted between 1 and 60 |
 | `GUILD_READY_TIMEOUT_SECS` | | `0.5` | How long the bot waits for another server to arrive before it considers itself ready. The library ends that wait only by letting it expire, so the whole value is spent on every start whatever your server count, and crash recovery cannot begin until it does — which is why this is well under the library’s own 2.0. A server that arrives late is still picked up, so it is a dial rather than a threshold: raise it if a server is ever missing at startup. Accepted between 0.1 and 10 |
+| `OBSERVABILITY_ENABLED` | | `false` | **The switch for telemetry export.** `true` makes the bot export OpenTelemetry traces and logs, and makes the deploy tooling start the bundled Grafana stack (`otel-lgtm`) through Compose's `observability` profile. Unset or `false` — the default — the bot exports nothing (stdout logs are unaffected) and no observability container runs. Strictly parsed like `HISTORY_ARCHIVE_ENABLED`; anything else refuses startup and the deploy. See [Observability](#observability-opt-in) |
 | `OTEL_SERVICE_NAME` | | `discord-music-bot` | OpenTelemetry service name |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | | `http://localhost:4317` | OTLP gRPC endpoint for traces |
-| `OTEL_SDK_DISABLED` | | `false` | Set `true` to disable tracing entirely |
+| `OTEL_SDK_DISABLED` | | `false` | Set `true` to turn export off even while `OBSERVABILITY_ENABLED=true` |
 
 ## Upgrading
 
@@ -799,8 +825,8 @@ design) and starts refusing
 backlog you want to survive, or set `HISTORY_OUTBOX_MAX` and accept the loss. A backlog
 past 10 000 escalates the drainer's
 retry log from WARNING to ERROR; each drain cycle is also an OTEL span
-(`history.drain`) carrying batch size, so drain latency and throughput are visible in
-Grafana. If you would rather bound the memory than keep every play, set
+(`history.drain`) carrying batch size, so with [observability](#observability-opt-in)
+on, drain latency and throughput are visible in Grafana. If you would rather bound the memory than keep every play, set
 `HISTORY_OUTBOX_MAX` — the drainer then drops the oldest entries above the cap and
 logs each drop at ERROR.
 

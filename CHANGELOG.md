@@ -17,6 +17,36 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.59.0 — 2026-12-03
+
+**The default deployment is the bot, Redis and the PO-token sidecar — nothing else.**
+The Grafana observability stack (`otel-lgtm`, about 1 GB) is now opt-in, like the
+Postgres archive, and the bot exports no traces or logs unless you turn it on. Its
+structured logs on stdout (`just logs`) are unchanged. One line in `.env` turns both
+halves on, and `just up` deploys the stack beside the bot:
+
+```env
+OBSERVABILITY_ENABLED=true
+```
+
+- **To keep Grafana**, add that line before deploying this release. Without it the bot
+  stops exporting, and `just up` warns that `discord-otel-lgtm` is still running from
+  the earlier deploy. `just down` followed by `just up` removes it. Its stored traces,
+  logs and metrics stay in their volumes either way.
+- **The `metrics` profile deploys `otel-lgtm` too**, so `-debug`'s Postgres CPU/memory
+  row keeps working on a deployment that sets `COMPOSE_PROFILES=metrics`, with or
+  without the flag.
+- **`OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` set in `.env` now reach the
+  container.** Compose used to override both, so an enabled bot can now report to a
+  collector on another host.
+- **A misspelt `OBSERVABILITY_ENABLED`** (anything but `true/false`, `1/0`, `yes/no`)
+  refuses the deploy and stops the bot at startup, as `HISTORY_ARCHIVE_ENABLED` does.
+- **Rolling back is data-safe, with one wrinkle.** An earlier image ignores the flag
+  and always exports, so `just up <sha>` from this checkout runs it without the stack it
+  exports to, logging a failed export on every batch. For such a rollback set either
+  `OBSERVABILITY_ENABLED=true` (deploys the stack) or `OTEL_SDK_DISABLED=true` (stops
+  the export) in `.env`.
+
 ## 2.58.7 — 2026-11-30
 
 **An update to the voice-encryption library.** `davey`, which discord.py uses for

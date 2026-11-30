@@ -68,9 +68,13 @@ Postgres once made `archive.close()` raise, which skipped every later step perma
 
 ### Observability
 
-structlog JSON to stdout always; when `OTEL_SDK_DISABLED` ≠ true, OTLP gRPC traces +
-logs to `OTEL_EXPORTER_OTLP_ENDPOINT` (compose: Grafana LGTM — Tempo/Loki/Grafana at
-localhost:3014, admin/admin). Every log line carries `environment`, `trace_id`/`span_id`
+structlog JSON to stdout always; when `OBSERVABILITY_ENABLED` is true (default off)
+and `OTEL_SDK_DISABLED` ≠ true, OTLP gRPC traces + logs to
+`OTEL_EXPORTER_OTLP_ENDPOINT` (compose: Grafana LGTM, the `observability` profile —
+Tempo/Loki/Grafana at localhost:3014, admin/admin). The flag gates the exporters only:
+the `TracerProvider` is built regardless, so trace ids exist with export off.
+`setup_telemetry()` reads the flag, so a garbage value aborts startup before the token
+check. Every log line carries `environment`, `trace_id`/`span_id`
 when in a span, and command context (`guild_id`, `user_id`, `command`) bound in
 `cog_before_invoke` (which also opens a `command.<name>` span; `cog_after_invoke`
 closes it, `cog_command_error` records onto it). `_DiscordGatewayFilter` drops

@@ -38,9 +38,15 @@ services:
       # precedence resolve_archive_profile applies when deriving the compose
       # profile, so the bot and the deployment can never disagree about the flag.
       - HISTORY_ARCHIVE_ENABLED
-      - OTEL_SERVICE_NAME=discord-music-bot
-      - OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
-      # Set OTEL_SDK_DISABLED=true in .env to disable tracing in local dev
+      # Valueless for the same reason: resolve_observability_profile derives the
+      # `observability` profile (otel-lgtm) from this flag, and the bot exports
+      # traces and logs only while it is true. See
+      # docs/ARCHITECTURE.md#the-observability-profile.
+      - OBSERVABILITY_ENABLED
+      # Interpolated so .env can point the bot at a collector on another host; a
+      # valued entry would override .env (see DEBUG_PROMETHEUS_URL below).
+      - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-discord-music-bot}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}
       #
       # Where `-debug` reads the postgres CONTAINER's cpu/memory from: the bot
       # cannot see another container's cgroup, and Postgres reports no OS metrics
@@ -120,9 +126,8 @@ services:
       # burst of connection-refused/backoff logging while postgres and the
       # migration one-shot come up. `just db-migrate` remains the way to see
       # migration failures directly.
-      # otel-lgtm is intentionally NOT in depends_on.
-      # The OTLP BatchSpanProcessor retries silently if otel-lgtm is slow to start,
-      # so a hard dependency would break `docker compose up discord-music-bot redis`.
+      # otel-lgtm is not here for the same profile reason, and needs no ordering:
+      # the OTLP batch processors retry until the collector is up.
       # bgutil-pot-provider is intentionally NOT in depends_on either: the bot is
       # fully functional without it (the fallback client degrades to token-less, the primary
       # is untouched).
@@ -376,6 +381,12 @@ services:
 
   otel-lgtm:
     <<: *logging
+    # Grafana + Tempo + Loki + Prometheus, ~1 GB. OPT-IN like the archive tier:
+    # resolve_observability_profile derives `observability` from
+    # OBSERVABILITY_ENABLED on every deploy path, so a default deployment runs
+    # only the bot, Redis and the PO-token sidecar. Also on `metrics`, because
+    # otelcol-metrics pushes here. See docs/ARCHITECTURE.md#the-observability-profile.
+    profiles: ["observability", "metrics"]
     # Pinned (was :latest): the two grafana/ bind mounts below reach into
     # image-internal paths (/otel-lgtm/grafana/conf/provisioning/...), so an
     # unwatched image bump could move them out from under us. On every bump,
@@ -454,7 +465,8 @@ services:
     # process that can talk to that socket can create a privileged container and
     # own the host. That is not a cost to add to every deploy silently, so it is a
     # choice the operator makes. Without it the stack still runs; the dashboard's
-    # container panels and `-debug`'s postgres cpu/mem row read `n/a`.
+    # container panels and `-debug`'s postgres cpu/mem row read `n/a`. The profile
+    # deploys otel-lgtm too, so it works whether or not OBSERVABILITY_ENABLED is set.
     #
     # The hardening below is defence in depth, NOT the mitigation — nothing the
     # container drops takes away what the socket grants. Keep this collector free

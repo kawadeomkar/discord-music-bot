@@ -8,10 +8,11 @@ structlog's configuration), so every test restores it.
 """
 
 import logging
+import sys
 import logging.handlers
 import multiprocessing
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -60,6 +61,18 @@ def clean_setup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(telemetry, "_setup_done", False)
     monkeypatch.setattr(telemetry, "_tracer_provider", None)
     monkeypatch.setattr(telemetry, "_log_provider", None)
+    monkeypatch.setattr(telemetry, "_exporting", False)
+
+
+def _setup_writes_stdout() -> bool:
+    """Run setup_telemetry() on a root logger with no handlers, and report whether
+    it attached one that writes to stdout. pytest's own capture handlers subclass
+    StreamHandler, so they are cleared first or any isinstance check passes."""
+    with patch.object(logging.root, "handlers", []):
+        telemetry.setup_telemetry()
+        return any(
+            getattr(h, "stream", None) is sys.stdout for h in logging.root.handlers
+        )
 
 
 class TestDiscordGatewayFilter:
@@ -109,17 +122,57 @@ class TestDiscordGatewayFilter:
 
 
 class TestSetupTelemetry:
+    def test_default_keeps_trace_ids_but_exports_nothing(
+        self, clean_setup: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A default deployment runs no collector, so an unset
+        OBSERVABILITY_ENABLED attaches no exporter (each failed export logs a
+        WARNING and an ERROR). The provider is still built: log lines, embed
+        footers and play_history rows carry its trace ids."""
+        monkeypatch.delenv("OBSERVABILITY_ENABLED", raising=False)
+        monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+        with (
+            patch(
+                "opentelemetry.exporter.otlp.proto.grpc.trace_exporter.OTLPSpanExporter"
+            ) as span_exporter,
+            patch.object(trace, "set_tracer_provider"),
+            patch.object(telemetry, "_setup_logs") as logs,
+            patch.object(telemetry, "_setup_auto_instrumentation") as instr,
+        ):
+            assert _setup_writes_stdout()
+
+        span_exporter.assert_not_called()
+        logs.assert_not_called()
+        instr.assert_not_called()
+        assert telemetry._exporting is False
+        provider = telemetry._tracer_provider
+        assert provider is not None
+        with provider.get_tracer(__name__).start_as_current_span("cmd") as span:
+            assert span.get_span_context().is_valid
+            event = telemetry._add_otel_context(None, "info", {"event": "x"})
+        assert len(event["trace_id"]) == 32
+
+    def test_garbage_flag_aborts_startup(
+        self, clean_setup: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The deploy refuses the same value, so the two cannot disagree.
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", "on")
+        with pytest.raises(ValueError, match="OBSERVABILITY_ENABLED"):
+            telemetry.setup_telemetry()
+
     def test_disabled_sdk_configures_logging_but_no_providers(
         self, clean_setup: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # OTEL_SDK_DISABLED=true turns export off even with the flag on.
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", "true")
         monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
-        telemetry.setup_telemetry()
+        # Logs must still reach stdout — otherwise disabling tracing silently
+        # disables `docker logs`.
+        assert _setup_writes_stdout()
 
         assert telemetry._tracer_provider is None
         assert telemetry._log_provider is None
-        # Logs must still reach stdout — otherwise disabling tracing silently
-        # disables `docker logs`.
-        assert any(isinstance(h, logging.StreamHandler) for h in logging.root.handlers)
+        assert telemetry._exporting is False
 
     def test_second_call_is_a_noop_when_sdk_is_disabled(
         self, clean_setup: None, monkeypatch: pytest.MonkeyPatch
@@ -138,6 +191,7 @@ class TestSetupTelemetry:
     ) -> None:
         """A second full setup would add a second LoggingHandler (duplicate Loki
         records) and orphan the first TracerProvider's exporter."""
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", "true")
         monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
         with (
             patch.object(telemetry, "_setup_traces") as traces,
@@ -151,10 +205,18 @@ class TestSetupTelemetry:
         logs.assert_called_once()
         instr.assert_called_once()
 
-    def test_enabled_sdk_runs_the_full_setup(
-        self, clean_setup: None, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("sdk_disabled", ["false", None])
+    def test_enabled_flag_runs_the_full_setup(
+        self,
+        clean_setup: None,
+        monkeypatch: pytest.MonkeyPatch,
+        sdk_disabled: Optional[str],
     ) -> None:
-        monkeypatch.setenv("OTEL_SDK_DISABLED", "false")
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", "true")
+        if sdk_disabled is None:
+            monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+        else:
+            monkeypatch.setenv("OTEL_SDK_DISABLED", sdk_disabled)
         with (
             patch.object(telemetry, "_setup_traces") as traces,
             patch.object(telemetry, "_setup_logs") as logs,
@@ -162,14 +224,16 @@ class TestSetupTelemetry:
         ):
             telemetry.setup_telemetry()
 
-        traces.assert_called_once()
+        traces.assert_called_once_with(export=True)
         logs.assert_called_once()
         instr.assert_called_once()
+        assert telemetry._exporting is True
 
     @pytest.mark.parametrize("value", ["TRUE", "True", "true"])
     def test_disabled_flag_is_case_insensitive(
         self, clean_setup: None, monkeypatch: pytest.MonkeyPatch, value: str
     ) -> None:
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", "true")
         monkeypatch.setenv("OTEL_SDK_DISABLED", value)
         with patch.object(telemetry, "_setup_traces") as traces:
             telemetry.setup_telemetry()
@@ -197,7 +261,7 @@ class TestSetupTraces:
             patch("opentelemetry.sdk.trace.export.BatchSpanProcessor"),
             patch.object(trace, "set_tracer_provider"),
         ):
-            telemetry._setup_traces()
+            telemetry._setup_traces(export=True)
 
         provider = telemetry._tracer_provider
         assert provider is not None
@@ -211,7 +275,7 @@ class TestSetupTraces:
             ),
             patch.object(trace, "set_tracer_provider"),
         ):
-            telemetry._setup_traces()
+            telemetry._setup_traces(export=True)
 
         provider = telemetry._tracer_provider
         assert provider is not None
@@ -229,7 +293,7 @@ class TestSetupTraces:
             ),
             patch.object(trace, "set_tracer_provider"),
         ):
-            telemetry._setup_traces()
+            telemetry._setup_traces(export=True)
 
         provider = telemetry._tracer_provider
         assert provider is not None

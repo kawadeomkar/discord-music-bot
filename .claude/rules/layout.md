@@ -107,8 +107,9 @@ tests/                # one test_<module>.py per src module, commands/ mirroring
 justfile              # every dev command; build_common.sh / build_docker.sh / deploy_docker.sh
                       # compose them, and scripts/deploy.sh is `just deploy`'s no-`just` twin
 Dockerfile            # 3 stages: builder (deps) → test (adds test+lint groups) → runtime (ffmpeg, no poetry)
-docker-compose.yml    # bot (host network) + redis + postgres + db-migrate (one-shot,
-                      # `archive` profile) + db-backfill (one-shot, `ops` profile, run by
-                      # hand) + bgutil-pot-provider + otel-lgtm
+docker-compose.yml    # bot (host network) + redis + bgutil-pot-provider by default;
+                      # postgres + db-migrate (one-shot, `archive` profile), db-backfill
+                      # (one-shot, `ops` profile, run by hand), otel-lgtm (`observability`
+                      # and `metrics` profiles), otelcol-metrics (`metrics` profile)
 .github/workflows/    # ci.yml, security.yml (pip-audit), todo-to-issue.yml
 ```
