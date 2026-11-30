@@ -1112,8 +1112,8 @@ class HistoryEntry:
         counterpart to from_song, for an interjection-interrupted entry destroyed
         before its tail could play. played_secs comes from `ts`, the ABSOLUTE
         resume offset, capped at duration. The host ids come off the tail's
-        card: the cleanup that deletes that card fires only when a tail STARTS,
-        and a flushed tail never does."""
+        card: provenance, not a live link — every exit that flushes a tail also
+        disposes of that card."""
         card = item.np_card
         played = item.ts or 0
         duration = item.duration or 0
