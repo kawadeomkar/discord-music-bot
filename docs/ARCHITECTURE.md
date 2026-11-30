@@ -18,6 +18,7 @@ _Durable-tier update: 2026-08-02 — history, Redis eviction, deployment topolog
    - [-play Command Pipeline](#-play-command-pipeline)
    - [-play --now Interjection](#-play---now-interjection)
    - [Source Resolution](#source-resolution)
+   - [The music search fallback](#the-music-search-fallback)
    - [yt-dlp Pipeline](#yt-dlp-pipeline)
    - [Playback Loop](#playback-loop)
    - [Queue Operations](#queue-operations)
@@ -48,6 +49,7 @@ _Durable-tier update: 2026-08-02 — history, Redis eviction, deployment topolog
     - [Stream-retry ladder](#stream-retry-ladder)
     - [yt-dlp process boundary](#yt-dlp-process-boundary)
     - [Stream probe session](#stream-probe-session)
+    - [Voice teardown](#voice-teardown)
     - [Queue invariant](#queue-invariant)
     - [One queue item](#one-queue-item)
     - [The ask a playing song holds](#the-ask-a-playing-song-holds)
@@ -100,7 +102,7 @@ graph TD
 | Discord client | `discord.py` 2.7.1 | Gateway, voice, commands framework |
 | Audio extraction | `yt-dlp` 2026.8.18.122307.dev0 (pinned to a **nightly**; `[default, deno]` extras) | YouTube / SoundCloud metadata and stream URLs; extras ship `yt-dlp-ejs` (JS challenge solver) + the Deno runtime so yt-dlp's fallback client stays available |
 | PO token provider | `bgutil-ytdlp-pot-provider` 1.3.1 (pip plugin, pinned to the sidecar image tag) | Mints GVS Proof-of-Origin tokens via the `discord-pot-provider` sidecar so the fallback client's formats are served at all |
-| Codec | FFmpeg (system, installed in the runtime image) | Remux Opus straight through (`-c:a copy`) when the serve already is 20 ms stereo Opus and volume is 1.0; decode + re-encode to Opus otherwise |
+| Codec | FFmpeg (system, installed in the runtime image) | Remux Opus straight through (`-c:a copy`) when the serve already is 20 ms mono or stereo Opus and volume is 1.0; decode + re-encode to Opus otherwise |
 | State / cache | `redis` 8.x (`redis.asyncio` client; constraint `>=5.0.0`) | Runtime queue/state, yt-dlp URL cache, Spotify cache, `history:outbox` buffer |
 | Durable tier | `asyncpg` (Postgres 18) | `play_history` archive: outbox drain writes, `-leaderboard` reads, in-app SQL migration runner (`src/db_migrate.py`) |
 | Serialization | `orjson` | Fast JSON serialization for Redis payloads |
@@ -337,7 +339,7 @@ Every command that touches playback is gated by `@commands.before_invoke(validat
 2. The author is in a voice channel
 3. For non-`play` commands: the bot is in the same voice channel as the author
 
-`-help` (and the `--help` flag on any command) is exempt from the voice-channel gate: the help command carries no `before_invoke(validate_commands)`, and `--help` short-circuits in `invoke()` ahead of it — so help is always reachable, even from outside a voice channel. `-play --now` and `-play --next` are gated MORE strictly than a plain `-play`: the same-channel exemption is lifted for both, since one stops what another channel is hearing and the other decides what it hears next. Appending is what the exemption was for, and neither appends.
+`-help` (and the `--help` flag on any command) is exempt from the voice-channel gate: the help command carries no `before_invoke(validate_commands)`, and `--help` short-circuits in `invoke()` ahead of it — so help is always reachable, even from outside a voice channel. `-play --now` and `-play --next` are gated MORE strictly than a plain `-play`: the same-channel exemption is lifted for both, since one stops what another channel is hearing and the other decides what it hears next. Appending is what the exemption was for, and neither appends. `-join` is exempt only while no human is in the bot's channel: the rule protects listeners, so an empty channel gives the bot up and `-join` moves it, queue and song included.
 
 **Who counts as the bot's operator** is discord.py's `Bot.is_owner`, asked through `util.is_operator`. discord.py calls `application_info()` once: the application's owner, or, for a team-owned application, every member whose role is Admin or Developer. A successful lookup is cached until restart, so a developer removed from the team keeps the operator's reach until then. A lookup that raises caches nothing, and discord.py retries its 5xx for up to ~25 s, so `is_operator` remembers the failure for 60 s (`OWNER_LOOKUP_RETRY_SECS`) and answers False without asking. It fails closed and never raises: an unreachable owner is not an owner.
 
@@ -463,17 +465,35 @@ sequenceDiagram
     participant VC as Discord VoiceClient
 
     User->>Bot: -join
+    Bot->>MP: cog_before_invoke: get_mp(ctx) → MusicPlayer.from_context()
+    MP->>MP: start() → create_task(_restore_state()), create_task(loop());<br/>gate opens only for a CONNECTED client
     Bot->>Bot: validate_commands()
-    Bot->>VC: channel.connect(timeout=10.0)
+    Bot->>VC: leave_voice(parked client) — only when one is registered but unconnected
+    Bot->>VC: channel.connect(timeout=10.0) — skipped if a client is registered
     VC-->>Bot: VoiceClient connected
+    Bot->>Bot: join_succeeded(ctx) — else report and return
+    Bot->>VC: move_to(channel) — only when connected elsewhere
     Bot->>VC: guild.change_voice_state(self_deaf=True)
-    Bot->>MP: get_mp(ctx) → MusicPlayer.from_context()
-    MP->>MP: start() → create_task(_restore_state()), create_task(loop())
     Bot->>Redis: store.set_connection(voice_channel_id, text_channel_id)
+    Bot->>MP: open_playback_gate()
     Bot->>User: 👋 reaction + ping embed
 ```
 
-`self_deaf=True` is always set — the bot does not listen to voice, only transmit. `MusicPlayer.start()` sets `_restore_complete` immediately when there is no Redis store; otherwise `_restore_state()` sets it when done, and `loop()` blocks on it before its first dequeue.
+`self_deaf=True` is always set — the bot does not listen to voice, only transmit. A
+PARKED client — registered, its handshake never landed — answers `ctx.voice_client` as
+truthy, so `-join` unregisters it first (`disconnect`, forced only while Discord still has
+the bot in a channel, see [Voice teardown](#voice-teardown)) and connects a fresh one: one
+`-join` is the remedy for a bot that looks connected and is not. `MusicPlayer.start()`
+runs in `cog_before_invoke`, before the command body, and opens the gate only for a
+CONNECTED client, so the loop cannot consume the queue onto the parked one in between —
+its own check is only an `isinstance`, and an open gate there costs a song per iteration.
+If the fresh handshake still does not land, `join_succeeded(ctx)` refuses and the reply
+says to `-join` again, which replaces the client once more. The move, the deafen,
+`set_connection` and the playback gate are held behind it: `move_to` on an unconnected
+client sends op 4 and then waits 30s for a state nothing drives, and persisting a
+channel the bot is not in makes `on_ready` recover a guild that never connected. A
+teardown that cancels the join mid-connect is answered by the join itself, which forces
+the clear on its way out — see [Voice teardown](#voice-teardown). `MusicPlayer.start()` sets `_restore_complete` immediately when there is no Redis store; otherwise `_restore_state()` sets it when done, and `loop()` blocks on it before its first dequeue.
 
 ---
 
@@ -754,11 +774,145 @@ Where the ISRC comes from, and where it does not:
 
 The length Spotify reports is the second half of the rule: `select_search_entry` prefers
 the entry closest to it, with everything inside `_DURATION_TIE_SECS` of the best treated
-as a tie and settled by YouTube's own ranking. That widening rides the FLAT path only. One
-search POST costs the same for one result as for five (0.51 s measured, either way), where
-a processed search extracts every entry it answers with — 3.69 s for three against 1.22 s
-for one, and three times the player requests, which is not a cost worth paying at the
-dequeue resolve for a re-upload instead of a music video.
+as a tie and settled by YouTube's own ranking.
+
+The widening is asked for on the FLAT path, and the flat fallback re-uses the same term, so
+a resolve whose flat entry is too thin to play extracts three entries processed rather than
+one. A flat POST costs the same for one result as for five (0.51 s measured, either way); a
+processed extraction reads every entry it answers with — 3.69 s for three against 1.22 s
+for one, and three times the player requests. That is the cost of the fallback choosing the
+right recording instead of YouTube's top result, and it is paid only when the flat entry was
+unusable. The **dequeue** resolve is not widened at all: `_search_terms` returns the bare
+term when `flat` is false, so there is nothing for the length to choose between there.
+
+### The music search fallback
+
+A signed-out `ytsearch` can come back EMPTY for a query that has results. When the top
+of the result set holds age-restricted content, YouTube withholds the whole page from an
+anonymous client: `estimatedResults: "0"`, no `videoRenderer`, and a
+`backgroundPromoRenderer` reading **"Confirm your age" / "These results may be
+inappropriate for some users."** with a `Sign in` call to action. Measured, `xvi akiaura`
+is walled while `akiaura xvi` answers with results in the tens of thousands — the two orderings rank
+differently and only one surfaces a restricted item. It is not a rule about word order or
+leading tokens: `xvi drake`, `xiv drake`, `xv drake` and `xvii drake` are all walled
+while `xvi sace`, `xvi song`, `xvi lonown` and `xvi taylor swift` answer normally, and
+`xvi drake` returning zero against `drake`'s 64.6 million is what proves the zero is not
+semantic.
+
+**Nothing in what yt-dlp returns says so.** The result is `entries: []`,
+`playlist_count: 0`, no warning and no error — identical, but for the query string, to a
+query with no matches (compared field by field on 2026-10-05, walled and genuine). The
+raw page does differ — a genuine miss carries a "No results found" promo where the wall
+carries "Confirm your age" — but yt-dlp's search extractor drops both, and reading it
+would mean patching a private yt-dlp method inside the pool worker, against a localized
+string. So the bot cannot tell the two apart, and `-play` answered both with "Couldn't
+find anything playable for that." for a song that exists and plays.
+
+`music.youtube.com` is not subject to it, and yt-dlp reaches it natively through
+`youtube:music:search_url`. So once every term `_search_terms` returned has missed,
+`yt_source` makes one more ask, outside the ladder and only for a search:
+`_ytmusic_candidate_url` asks music search for the same query and hands back the watch
+URL of the first track that passes the gates below, which then resolves through the
+ordinary LINK path — one round that fills both the source and stream caches. Measured:
+0.41–0.49 s for the flat music ask plus 1.06–1.13 s for the resolve, on a path that
+previously just failed.
+
+Four properties are load-bearing:
+
+- **FLAT, always.** A processed extraction walks the whole result set, and the set
+  legitimately contains age-restricted tracks — with `ignoreerrors=False` one of them
+  raises for the entire search. Measured: the processed form dies on `rQvsCP38DJk` for
+  both orderings, including the one plain search answers fine.
+- **The entries are filtered by KIND and id length.** Music search interleaves album
+  (`MPREb_…`) and channel (`UC…`) pages with the tracks as `YoutubeTab` entries carrying
+  no title. They are not `_type` `"playlist"`, so `select_search_entry` would take one,
+  and queueing it plays nothing.
+- **A LINK never reaches it.** It named one video; a second opinion from another
+  corpus would play something the user did not ask for.
+- **The candidate has to be the ask.** Music search NEVER answers with nothing — asked
+  for something with no matches it returns its loosest associations, so a candidate
+  existing is no evidence the ask was found. Measured, before any gate existed:
+  `zzzzqqqq no such song anywhere 98765` resolved to an unrelated devotional track and the
+  bot played it, which is worse than the failure being fixed. A first gate, one shared
+  word of three characters, still let that query through on a live title that contains
+  the word *song*. `_music_candidate_matches` now asks three things of a title:
+  - It shares **at least half** of the ask's identifying words — words of
+    `_MIN_MATCH_WORD` (3) characters or more that are not in `_MATCH_STOPWORDS` (`the`,
+    `you`, `song`, `official`…). Half rather than all because a music title carries no
+    artist: "XVI" answers `xvi akiaura`, "Just Your Doll" answers
+    `just your doll snow strippers`. Three characters because "xvi" is a real ask and a
+    two-letter word (`u2`) is shared by too much to mean anything.
+  - It is not a rendition the ask did not name: `_MATCH_VARIANT_WORDS` (`karaoke`,
+    `nightcore`, `live`, `remix`, `cover`…). Measured on 2026-10-06, music search ranked
+    "Snow Strippers - Just Your Doll (karaoke)" ahead of the original for that ask, and
+    the ranking moves between calls, so the gate cannot lean on order.
+  - A Spotify ask carries its own length, and music search's flat entries carry none, so
+    the candidate's duration is read once it has resolved (`_music_duration_fits`):
+    more than `_MUSIC_DURATION_TOLERANCE_SECS` (10 s) away and it is declined, setting
+    `ytdl.music_duration_mismatch`. The tolerance is a judgment rather than a
+    measurement: a re-upload lands within seconds, an edit or an extended cut well
+    outside it.
+
+  Live, against the queries that broke the first gate: `zzzzqqqq no such song anywhere
+  98765` and `the zzzqqq nonexistent track 999` are declined, and `just your doll snow
+  strippers` resolves to the official upload rather than the karaoke one. A declined
+  candidate leaves the ask with the answer it already had, and sets `ytdl.music_no_match`
+  on the span. Every attempt sets `ytdl.music_fallback`; `ytdl.search_kind` becomes
+  `music` only when the candidate is the answer, so a declined or failed attempt keeps
+  the ladder's kind.
+
+The queued song keeps the ask's `user_input`, never the candidate's watch URL — that is
+the needle `-remove` matches, and nobody typed the watch URL.
+
+**Both legs are best-effort**, under one guard: a failure of either is logged and the ask
+keeps the answer it earned. Each has its own way of taking it — an age-restricted candidate
+raises yt-dlp's `--cookies-from-browser` boilerplate, which `user_message` shows verbatim
+for an `expected` error, and the music ask's own `unsupported` branch names the internal
+`music.youtube.com/search?q=…` URL in text a user reads.
+
+Cookies would fix the wall at its source and are what yt-dlp's own wiki recommends for
+age-restricted content, but the same wiki warns that using an account "run[s] the risk of
+it being banned (temporarily or permanently)" — and the account is the one the bot's
+playback then depends on, a worse outcome than the bug. PO tokens do not help: they buy
+format access, not age verification. The official Data API's `safeSearch=none` does not
+filter results, but `search.list` draws on a bucket of its own, 100 calls a day, so
+~100 searches a day.
+
+The song music search found is cached twice: under the candidate's watch URL, by the
+link path that resolves it, and under the ask's first term, by `yt_source`. The second is
+what a repeat reads first, so a repeat of a walled query is one Redis GET (~2 ms) rather
+than the walled search, the music ask and the candidate's hit (~0.85 s and two pool slots,
+measured, before this was cached). It is an ordinary `ytdl:source` entry: 24 h TTL, and
+past the freshness window it is revalidated behind the reply like any search — a
+revalidation that finds the search still walled writes nothing, so the entry stands until
+its TTL. A search that genuinely has no matches pays the flat music ask and then
+declines, on a path that was already failing; nothing is cached for it.
+
+#### What the fallback costs
+
+Measured live on 2026-10-05, per leg: a failing `ytsearch` 0.25–0.49 s, the flat music
+ask 0.41–0.49 s (one outlier at 0.83 s), the candidate's resolve 1.06–1.13 s.
+
+- **A genuine miss** pays the music ask on top of what it always paid, because no
+  evidence of the wall reaches the bot (above): a full-path miss goes from ~0.25–0.5 s to
+  ~0.65–1.0 s before its error embed. A FLAT (`TAIL`/`NEXT`) miss does not: an empty flat
+  page is final for its term, because the processed re-search behind it re-sent the same
+  search POST and got the same empty page (measured on two walled and two genuine
+  queries). So a flat miss is one search POST plus the music ask, where it was two
+  search POSTs — about the same. The guild's resolve permits are held per extraction, so
+  a burst of failing searches holds them for the music asks too; on the flat path that
+  is what the dropped re-search already cost.
+- **A walled `TAIL` enqueue** answers in ~1.8–2.1 s, not the ~0.6 s flat budget: the
+  candidate resolves processed, because music search's flat entries carry only `id`,
+  `title` and `url` — no duration, uploader or thumbnail — and the flat path refuses an
+  entry without a duration. A walled song is one that previously did not queue at all,
+  and its repeats are a source-cache hit.
+- **At dequeue**, an unresolved collection item whose ISRC and title terms both miss
+  pays up to four extractions — both terms, the music ask, and a candidate declined on
+  length — ~2.0–2.6 s at worst, inside `_IN_BAND_RESOLVE_TIMEOUT_SECS` (300 s) with two
+  orders of magnitude to spare. The loop's one-ahead prefetch resolves the item while the
+  song before it plays, so this is dead air only when the item reaches the loop
+  unprefetched.
 
 ---
 
@@ -787,7 +941,7 @@ flowchart LR
 
 **Phase 1** (`YTDL.yt_source`): Checks the `ytdl:source:{normalized query}` Redis cache (TTL 24 h, see [Source-cache freshness](#source-cache-freshness)) before running yt-dlp — repeat plays of the same input skip the 3–4 s lookup. On a miss it takes one of two paths, chosen by the caller through `ResolveMode` (see [Resolve mode](#resolve-mode)):
 
-- **Flat** (`flat=True`, `_YTDL_FLAT_SEARCH_OPTS`) for a search or a Spotify track under an ordinary placement: one search POST yields id, title, duration, uploader and thumbnail — enough for the card and the queue entry — and **no stream URL**, so only `ytdl:source` is written. Measured at 0.65 s against the full path's 2.46 s. An entry the mapper cannot describe as a plain song (live, upcoming, or duration-less) returns `None` and the query falls through to the full path, which produces exactly what it produced before the flat path existed — at the cost of both rounds. `ytsearch:` returns a single entry, so the full path re-fetches the same declined video: `-play lofi hip hop radio`, whose top hit is a live stream, pays ~0.65 s + ~2.46 s and two pool jobs where it used to pay one.
+- **Flat** (`flat=True`, `_YTDL_FLAT_SEARCH_OPTS`) for a search or a Spotify track under an ordinary placement: one search POST yields id, title, duration, uploader and thumbnail — enough for the card and the queue entry — and **no stream URL**, so only `ytdl:source` is written. Measured at 0.65 s against the full path's 2.46 s. An entry the mapper cannot describe as a plain song (live, upcoming, or duration-less) returns `None` and the query falls through to the full path, which produces exactly what it produced before the flat path existed — at the cost of both rounds. `ytsearch:` returns a single entry, so the full path re-fetches the same declined video: `-play lofi hip hop radio`, whose top hit is a live stream, pays ~0.65 s + ~2.46 s and two pool jobs where it used to pay one. A search that answers with no entries at all is the exception: the full path would re-send the same search POST and get the same empty page, so the flat miss is final for that term (see [What the fallback costs](#what-the-fallback-costs)).
 - **Full** (`_YTDL_STREAM_SEARCH_OPTS`, hardcoded `process=True` — unprocessed extraction would do no format selection and leave nothing to cache) for every link, every interjection head, every **cold start** (its song plays immediately, so the stream extraction is on the path to audio either way and a flat resolve would only move the failure past the join), and every unresolved item resolving at dequeue: identity plus a selected stream URL, with `_probe_and_cache` writing the `ytdl:stream` entry alongside the `ytdl:source` one. A failed probe skips only the stream write — the song still enqueues on identity.
 
 Returns a `QueueObject`.
@@ -1206,12 +1360,12 @@ readers use, built by `_parked_song`:
   parked song either: that song is not recovered, the rest of the hash still is, and the
   warning names the guild.
 - **Thirteen `current_song_*` fields are scrubbed, and neither read nor written.** Builds
-  from 2.53.3 through 2.55.0 spelled the song a second time under them, and builds before
+  from 2.53.3 through 2.58.4 spelled the song a second time under them, and builds before
   2.53.3 spelled it only there (`_RETIRED_SONG_FIELDS`). Every start transaction and both
   clear paths HDEL them beside the blob. Left behind in a hash one of those builds parked
   a song in, they outlive that song, and a rollback to such a build recovers it in place
   of whatever is playing.
-- **A rollback past 2.56.0 does not resume the playing song.** Every earlier build reads
+- **A rollback past 2.59.0 does not resume the playing song.** Every earlier build reads
   `current_song_url` first and takes its absence for nothing parked, so the song playing
   when the rollback restarts the bot is dropped and the queue behind it plays on. The
   hash keeps the blob until that build starts its next song over it.
@@ -1257,10 +1411,14 @@ sequenceDiagram
     Trigger->>MusicBot: cleanup(guild)
     MusicBot->>MusicBot: cancel alone-timer; atomic mps.pop(guild.id)
     Note over MusicBot: pop-first gate — a concurrent cleanup call gets None and returns
-    MusicBot->>MP: gather-cancel: _prefetch_task, _progress_task,<br/>_heartbeat_task, _pause_debounce_task, _player, _restore_task
+    MusicBot->>MusicBot: cancel_join(guild.id) — awaited alone, on cleanup's own task
+    Note over MusicBot: it is the one task that can put the bot back<br/>in the channel after the disconnect below
+    MusicBot->>MP: gather-cancel: _prefetch_task, _progress_task, _heartbeat_task,<br/>_pause_debounce_task, _player, _restore_task
+    Note over MusicBot: all settle before the disconnect; one that raises<br/>is logged and the teardown carries on
     MusicBot->>MP: retire_np_host_on_stop()
     Note over MP: no task can race this; dedicated NP msg deleted,<br/>command-response host strip-edited
-    MusicBot->>VC: voice_client.disconnect(force=False)
+    MusicBot->>VC: leave_voice(voice_client, force=bot still in a channel?)
+    Note over VC: forced only when there is a voice state to clear,<br/>its confirmation wait capped — see Voice teardown below
     MusicBot->>Redis: store.clear_connection() + refresh_ttl()
 ```
 
@@ -1308,12 +1466,13 @@ All guild keys are prefixed `guild:{guild_id}:`. `GUILD_TTL = 86400` (24 h idle 
 | `guild:{id}:queue` | List | JSON entries discriminated by `"type"`: `"qobj"` → `SongQueueEntry` (`webpage_url`, `title`, `requester_id`, `ts`, `user_input`, `duration`, `uploader`, `thumbnail`, `persisted`, `interjected`, `is_resume`, `start_paused`, `queued_at`, `queue_position`, `query_source`, `played_at`, `np_message_id`, `np_channel_id`, `np_dedicated`, and `ytsearch` only while the item has not resolved). An entry whose `"type"` is not `"qobj"`, or missing `webpage_url`, `title` or `requester_id`, is dropped as corrupt. RPUSH on enqueue (LPUSH to the front for interjection resume entries); LPOP inside the atomic start transaction | 24 h |
 | `guild:{id}:history` | List | JSON `HistoryEntry` objects (most recently RECORDED first), LTRIMmed to `HISTORY_CACHE_LIMIT` (50) and PERSISTed on every push. The **only** source `-history` reads, in both archive modes | **none, ever** |
 | `bot:{application_id}:config` | Hash | One field per `-settings bot` knob, named as its env var in lower case (`Knob.field`); absent runs the knob on its environment value. Written only by `BotSettings.write`/`write_reset`, applied at startup by `BotSettings.hydrate`, skipped while `BOT_SETTINGS_OVERRIDES=ignore`. One per application, so bots sharing a Redis cannot retune each other; `debug-default` is never stored | **none, ever** |
-| `guild:{id}:config` | Hash | 8 fields → `GuildConfig`, a guild's DURABLE choices: `debug_mode` (`"1"`/`"0"`), `volume`, `timezone` (an IANA name, resolved by `GuildConfig.tzinfo()` at read time), `idle_timeout_secs`, `alone_timeout_secs`, `np_refresh_secs`, `slow_notice_secs` (`0.0` is off), `queue_progress_delay_secs`. Every field is `Optional` and **absent means "no choice made"** — distinct from an explicit `0`/`false`, which is why it cannot be a plain `bool`. Deliberately NOT fields on `:state`: that hash expires in 24 h, so a choice stored there reverts on any guild idle for a day. A numeric value outside `CONFIG_DOMAIN` reads as unset. Beside the settings, `writer_app_id` records the application that last wrote one (not a setting; reads ignore it). Written only by an explicit command, PERSISTed, deleted on `on_guild_remove` and by the startup orphan sweep ([Settings resolution](#settings-resolution)) | **none, ever** |
+| `guild:{id}:config` | Hash | 9 fields → `GuildConfig`, a guild's DURABLE choices: `debug_mode` (`"1"`/`"0"`), `volume`, `timezone` (an IANA name, resolved by `GuildConfig.tzinfo()` at read time), `loudness` (`off`/`peak`/`normalize`, resolved by `GuildConfig.loudness_mode()` at read time, which reads a mode it does not know as unset), `idle_timeout_secs`, `alone_timeout_secs`, `np_refresh_secs`, `slow_notice_secs` (`0.0` is off), `queue_progress_delay_secs`. Every field is `Optional` and **absent means "no choice made"** — distinct from an explicit `0`/`false`, which is why it cannot be a plain `bool`. Deliberately NOT fields on `:state`: that hash expires in 24 h, so a choice stored there reverts on any guild idle for a day. A numeric value outside `CONFIG_DOMAIN` reads as unset. Beside the settings, `writer_app_id` records the application that last wrote one (not a setting; reads ignore it). Written only by an explicit command, PERSISTed, deleted on `on_guild_remove` and by the startup orphan sweep ([Settings resolution](#settings-resolution)) | **none, ever** |
 | `history:outbox` | Stream | Global (all guilds) write-ahead buffer for the Postgres archive, drained by the `drainers` consumer group — same `HistoryEntry` wire bytes under field `e`, each carrying `guild_id`. Near-empty in steady state; grows only while Postgres is down. Written only while `HISTORY_ARCHIVE_ENABLED` is true | **None — deliberately persistent** (holds not-yet-durable entries; never an eviction candidate under `volatile-lru`) |
 | `leaderboard:v{n}:{guild_id}:{days}:{top_n}` | String | orjson aggregate cache for `-leaderboard` — one entry per requested window (`:0` = all-time). TTL'd, so it is a legitimate `volatile-lru` eviction candidate: losing it costs one re-query | 60 s |
 | `analytics:agg:v{n}:{guild_id}:{days}` | String | orjson aggregate for `-analytics`, one entry per allowlisted window. The authoritative half: every text field on the card is built from it, so a PNG hit with this evicted still runs the SQL | to the next UTC midnight |
 | `analytics:png:v{n}:{guild_id}:{days}:{digest}` | Bytes | the rendered chart, keyed by a digest of the aggregate it was drawn from so a stale entry MISSES rather than pairing an old chart with fresh numbers. Raw bytes, not orjson — that would base64 it for a 33% penalty | to the next UTC midnight |
 | `lock:guild:{id}:recovery` | String | random token (SET NX EX — one restore per guild) | 60 s |
+| `ytdl:loudness:v1:{webpage_url}` | String | `{i, peak}` — one song's integrated loudness and SAMPLE peak, in LUFS and dBFS, written only by a server running `loudness normalize`. `{unmeasured: true}` instead when the scan produced no level. Evictable: losing it costs one re-scan ([Loudness normalization](#loudness-normalization)) | 30 days; 1 hour for `unmeasured` |
 | `ytdl:stream:{webpage_url}` | String | JSON dict stripped to `_STREAM_CACHE_FIELDS`: identity and display (`url`, `webpage_url`, `title`, `uploader`, `uploader_url`, `upload_date`, `thumbnail`, `description`, `duration`, `tags`, `view_count`, `like_count`, `dislike_count`), audio shape (`abr`, `asr`, `acodec`), serve attribution (`format_id`, `protocol`, `vcodec`), and `audio_candidates` — the mined fallback ladder, 1.28 KB/rung measured, taking an entry from 4.66 KB to 8.49 KB of payload and 5.22 KB to 10.34 KB resident (it crosses jemalloc's 8192 size class) | `expire − now − 1800s`; not written if < 60 s |
 | `ytdl:source:{normalized search}` | String | `(webpage_url, title)` resolution of a search query | 24 h |
 | `spotify:track:{id}` | String | `"Title Artist"` search string | 24 h |
@@ -1326,7 +1485,7 @@ All guild keys are prefixed `guild:{guild_id}:`. `GUILD_TTL = 86400` (24 h idle 
 
 Applied by the in-app migration runner (`src/db_migrate.py`; files in `migrations/`, `schema_migrations` ledger, `pg_advisory_xact_lock` around each run):
 
-- **`play_history`** — one row per played song: `id` (identity PK), `guild_id`, `title`, `webpage_url`, `duration_secs`, `played_secs`, `requester_id`, `requester_name`, `thumbnail`, `uploader`, `played_at timestamptz` (when the audio started — stamped once per play, so an interrupted song files under the moment it first began, not the moment its resume tail ended), `inserted_at timestamptz` (server default; not on the wire), `message_id` and `channel_id` (the NP host at song end and the channel it was in — resolvable only as a pair, via `channel.get_partial_message(message_id)`, and both captured off the same message so they are both real or both `0`. They identify the host and do not promise it still exists: a dedicated card the bot retires is deleted after its id is recorded — at a `-replay`, a teardown, a stream that never opened, and a parked tail flushed by `-clear`/`-remove`. A reader that fetches the message must expect a 404), `queued_at timestamptz` (read at **ask** time — when the user's command message was sent) and `queue_position` (read at the **insert** — how many songs were ahead of it when it took its slot, counting the one playing; 0 = played immediately, and also what a row predating the fields carries. Rows written before the insert-time mint carry the dispatch-time depth, which differs only when two requests resolved together. `queued_at` comes from the message snowflake, so it counts the 1–4s yt-dlp resolve and gateway delivery as the wait they are — but it is Discord's clock while `played_at` is the host's, so under host drift `played_at − queued_at` can come out slightly negative: that is skew, not corruption.), and `query_source` (how the song was asked for: the literal `search`, or the host of the pasted link — `''` = unknown). **No NULLs** — the wire format's zero-value convention carries over (epoch-0 `played_at`/`queued_at` = unknown), because NULLs would break dedup-index semantics. Named `CHECK` constraints are the schema lock, held up by `HistoryEntry.__post_init__` clamping every value into the column domain before an insert is attempted.
+- **`play_history`** — one row per played song: `id` (identity PK), `guild_id`, `title`, `webpage_url`, `duration_secs`, `played_secs`, `requester_id`, `requester_name`, `thumbnail`, `uploader`, `played_at timestamptz` (when the audio started — stamped once per play, so an interrupted song files under the moment it first began, not the moment its resume tail ended), `inserted_at timestamptz` (server default; not on the wire), `message_id` and `channel_id` (the NP host at song end and the channel it was in — resolvable only as a pair, via `channel.get_partial_message(message_id)`, and both captured off the same message so they are both real or both `0`. They identify the host and do not promise it still exists: a dedicated card the bot retires is deleted after its id is recorded — at a `-replay`, a teardown, a stream that never opened, and a parked tail leaving the queue by `-clear`, by `-remove`, or by a dequeue that failed before it could play. A reader that fetches the message must expect a 404), `queued_at timestamptz` (read at **ask** time — when the user's command message was sent) and `queue_position` (read at the **insert** — how many songs were ahead of it when it took its slot, counting the one playing; 0 = played immediately, and also what a row predating the fields carries. Rows written before the insert-time mint carry the dispatch-time depth, which differs only when two requests resolved together. `queued_at` comes from the message snowflake, so it counts the 1–4s yt-dlp resolve and gateway delivery as the wait they are — but it is Discord's clock while `played_at` is the host's, so under host drift `played_at − queued_at` can come out slightly negative: that is skew, not corruption.), and `query_source` (how the song was asked for: the literal `search`, or the host of the pasted link — `''` = unknown). **No NULLs** — the wire format's zero-value convention carries over (epoch-0 `played_at`/`queued_at` = unknown), because NULLs would break dedup-index semantics. Named `CHECK` constraints are the schema lock, held up by `HistoryEntry.__post_init__` clamping every value into the column domain before an insert is attempted.
 - **`play_history_dedup`** — unique on `(guild_id, played_at, webpage_url)`: the at-least-once drain's dedup key. Uniqueness only; `play_history_recent` `(guild_id, played_at DESC, id DESC)` serves the reads. It bounds row *selection* for both `-leaderboard` aggregates via its `guild_id` prefix, and their `LATERAL` legs seek on it directly; it cannot bound the aggregation itself, which visits every matching row for that guild by definition.
 - **`play_history_rejected`** — rows the server refused, payload preserved verbatim as `bytea`. Expected to stay empty forever; inspect with `just db-rejects`.
 
@@ -1393,6 +1552,24 @@ flowchart TD
     PREF -->|via yt_stream| YTDLP
     PLAYER -->|via yt_stream| YTDLP
 ```
+
+**Send pacing.** discord.py's `AudioPlayer` is a plain Python thread sleeping to a
+20 ms deadline, so it competes for the GIL with everything the event loop runs. Measured
+once against a stub voice client, 8 s of sends per row. The harness is not in the tree, so
+these are a recorded reading rather than something a reader can reproduce from it — treat
+them as the shape of the effect, not as a threshold to test against:
+
+| Load on the interpreter | p99 send gap | Gaps over 30 ms |
+|---|---|---|
+| idle process | 24.7 ms | none |
+| one busy Python thread | 24.6 ms | none |
+| three busy Python threads | 42.9 ms | 39 |
+
+The bot's own CPU-heavy work — extraction, chart rendering — lives in process pools, which
+is why the realistic row is the middle one and why the pools are not a convenience. A
+stutter report starts here: three busy *threads* in this process would be the regression,
+and the harness is a `FFmpegOpusAudio` driven by `AudioPlayer` against a client whose
+`send_audio_packet` only timestamps.
 
 **Synchronization primitives:**
 
@@ -1737,7 +1914,7 @@ Span conventions worth knowing:
 ```mermaid
 flowchart LR
     YT["YouTube CDN\n(signed HTTPS stream)"]
-    FFmpeg["FFmpeg process\n- Input: HTTP stream\n- Reconnect flags\n- Seek: -ss N before -i, -ss 0 after\n- Output: Opus frames (remuxed when eligible)\n- Volume filter (encoder path only)"]
+    FFmpeg["FFmpeg process\n- Input: HTTP stream\n- Reconnect flags\n- Seek: -ss N before -i, -ss 0 after\n- Output: Opus frames (remuxed when eligible)\n- Filter chain: volume, loudness (encoder path only)"]
     Reader["discord.py reader thread\n(reads Opus frames from FFmpeg stdout\n→ YTDL.read() counts frames)"]
     VC["Discord Voice UDP\n(Opus + NaCl encryption)"]
     User["Discord Client\n(decodes Opus)"]
@@ -1749,22 +1926,464 @@ flowchart LR
 ```
 
 **FFmpeg flags:**
-- `before_options`: `-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5` — reconnects to the stream URL on drop; extended with `-ss {ts}` (**input side**) when the song carries a start offset
-- `options`: `-vn` (audio only); extended with `-ss 0` whenever the input-side seek is present, and with `-filter:a volume={v}` for non-unity volume — but never both that filter and the copy codec (see below)
+- `before_options`: `-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -reconnect_on_http_error 5xx` — reconnects to the stream URL on drop, including when the drop is answered with a 5xx ([Mid-song reconnects](#mid-song-reconnects)); extended with `-ss {ts}` (**input side**) when the song carries a start offset
+- `options`: `-vn -fec false -packet_loss 0` (audio only; the encoder stays in CELT — see [Encoder mode](#encoder-mode)); extended with `-ss 0` whenever the input-side seek is present, and with a `-filter:a` chain for a non-unity volume or a loudness mode ([Loudness normalization](#loudness-normalization)) — but never both a filtergraph and the copy codec (see below)
 
 **Volume** takes effect on the **next** song — the FFmpeg process for the current song is already running.
 
-**Opus passthrough.** Discord speaks Opus and most of what YouTube serves already is Opus, so `YTDL` passes `codec="copy"` to `FFmpegOpusAudio` and the stream is remuxed rather than decoded and re-encoded — saving a full lossy generation and ~3.9 s of CPU per 213 s song. `_passthrough_codec` (src/youtube.py) is the gate, and every clause of it is load-bearing, because `-c:a copy` also discards the `-ac 2 -ar 48000 -b:a 128k` discord.py always emits:
+**Opus passthrough.** Discord speaks Opus and most of what YouTube serves already is Opus, so `YTDL` passes `codec="copy"` to `FFmpegOpusAudio` and the stream is remuxed rather than decoded and re-encoded — saving a full lossy generation and the encode's CPU (re-measure after the CELT change; the 3.9 s per 213 s figure was taken with the encoder in hybrid mode, which costs 2.5× a CELT encode). `_passthrough_codec` (src/youtube.py) is the gate, and every clause of it is load-bearing, because `-c:a copy` also discards the `-ac 2 -ar 48000 -b:a 128k -fec -packet_loss` discord.py always emits:
 
 | Clause | Why |
 |---|---|
-| no filtergraph | ffmpeg **refuses** `-c:a copy` alongside any filtergraph (exit 234, zero bytes — which the player reports as a refused stream and spends the whole retry budget on). The gate reads what `_audio_filters` actually produced rather than re-deriving why, so a filter added there disables the remux path by construction. Volume is the only source today. |
+| no filtergraph | ffmpeg **refuses** `-c:a copy` alongside any filtergraph (exit 234, zero bytes — which the player reports as a refused stream and spends the whole retry budget on). The gate reads what `_audio_filters` actually produced rather than re-deriving why, so a filter added there disables the remux path by construction. Two sources today: a non-unity volume, and any loudness mode but `off`. |
 | `audio_channels in (1, 2)` | a 5.1 serve copied verbatim reaches Discord as 6-channel multistream Opus and clients decode only the front pair, silently losing centre-channel vocals. yt-dlp ranks `channels` **above** `acodec` when sorting, so `bestaudio` does select itag 338 where it exists. Absent means re-encode. |
-| `format_id` in `{249, 250, 251}` | packet duration. `read()` counts packets and every position surface is frames × 20 ms, but Opus may legally be 60 ms-framed — which plays at 3× speed and reads a third of its true position. The info-dict reports no frame duration, so the known-20 ms itags are named explicitly; SoundCloud's `http_opus` is exactly the case this excludes. |
+| `format_id` is itag `249`, `250` or `251`, bare or with a `-N` track number | packet duration. `read()` counts packets and every position surface is frames × 20 ms, but Opus may legally be 60 ms-framed — which plays at 3× speed and reads a third of its true position. The info-dict reports no frame duration, so the known-20 ms itags are named explicitly — measured for 251: 601/601 packets CELT / fullband / 20 ms / stereo off a live googlevideo stream. SoundCloud's `http_opus` is exactly the case this excludes, and its exclusion is right on quality as well: that rung is 64 kbps, below SoundCloud's own 128 kbps mp3. A video with several audio tracks (dubs) numbers them, and yt-dlp's id for the one served is the itag plus that number — `251-23`. `_passthrough_itag` reads the itag out of it, because the encode is the itag's own: measured on four such videos, every packet of `251-N`, `250-N` and `249-N` is 20 ms, one frame, stereo (249 mixes hybrid and CELT frames, which the frame count does not care about). `251-drc` is a different encode whose framing has not been measured, so any other suffix is refused. |
 
 Measured: copy and libopus produce identical packet counts for YouTube's Opus (213.10 s of packets for a 213 s song, both), so the position math is unaffected on the passthrough path.
 
-Three differences are accepted, and ffmpeg warns about none of them, since no encoder is instantiated to ignore them: a mono source stays mono rather than being upmixed; the source's own bitrate is kept instead of being capped at 128k (~30% more egress on a 251); and discord.py's `-fec true -packet_loss 15` no longer embeds in-band forward error correction, so packet loss on the voice path produces dropouts libopus used to conceal. YouTube's files carry no FEC of their own, which makes that last one a real regression for lossy listeners and the reason to keep the gate narrow rather than widen it.
+Two differences from the encode path are accepted, and ffmpeg warns about neither, since no encoder is instantiated to read the options: a mono source stays mono rather than being upmixed, and the source's own bitrate is kept instead of being capped at 128k (~30% more egress on a 251). The bitrate is not a quality lever in either direction: on the one 251 these figures were taken from, a 128k CELT re-encode measured about 3 dB below the copy and raising the target to 256k recovered 0.1 dB of it. Treat the 3 dB as that sample rather than as a constant — nothing in the tree re-derives it. Neither path carries in-band FEC — see [Encoder mode](#encoder-mode) for why the encode path turns it off — so the two differ by one lossy generation and nothing else.
+
+#### Encoder mode
+
+discord.py emits `-fec true -packet_loss 15` on every `FFmpegOpusAudio` spawn. In-band FEC exists only as LBRR inside SILK frames, so libopus answers a request for it at more than `(128 - voice_est) >> 4` percent expected loss — 8, for music — by leaving CELT for SILK/hybrid on every frame (`opus_encoder.c`, the `useInBandFEC` mode override). On music that is 8.7 dB against 39.6 dB at the same 128k target, the delivered stream is smaller (119 vs 153 kbps), and no bitrate recovers it: 510k hybrid measures 4.8 dB. The native `Encoder` discord.py uses for PCM sources carries the same defaults and lands in the same mode.
+
+`YTDL.FFMPEG_OPTS["options"]` therefore ends with `-fec false -packet_loss 0`. They trail discord.py's fixed arguments, and ffmpeg keeps the last value of a repeated option, so they win; on the copy path there is no encoder to read them, and the packets are byte-identical with or without them (603/603, both ffmpeg 9.0 and the image's 7.1.5). The ffmpeg tier pins both facts: the shipped options yield CELT, discord.py's bare defaults yield hybrid.
+
+Measured against the alternatives, concealment-only decode, three seeds: `-application lowdelay` ties at zero loss and loses 1.9–2.7 dB at 1–2 % loss while dropping the lookahead to 120 samples; `-packet_loss 5` with FEC off gains 1–3.4 dB under loss and costs 2.2 dB at zero loss on a 251 through the volume filter, the common re-encode. Real voice-path loss is under 1 %, so 0 stands; 5 is the knob if loss ever shows in telemetry. Turning FEC off is also what removes the last in-band-FEC argument for keeping the passthrough gate narrow: the no-FEC CELT stream is ahead at every loss rate tested, by 19 dB at 1 % and 6 dB at 20 %.
+
+The 20 ms framing the itag allowlist stands in for is measured for 251: 601/601 packets CELT / fullband / 20 ms / stereo off a live googlevideo stream.
+
+Where the hybrid encode fails, by octave band (SDR against the lossless source, 40 s):
+
+| Band | Hybrid (discord.py defaults) | CELT (shipped options) |
+|---|---|---|
+| 0–500 Hz | 8.81 dB | 34.68 dB |
+| 500–1k | 8.79 | 42.93 |
+| 1k–2k | 8.71 | 41.85 |
+| 2k–4k | 7.18 | 35.45 |
+| 4k–8k | 2.35 | 26.49 |
+| 8k–12k | −0.06 | 17.84 |
+| 12k–16k | 0.53 | 12.43 |
+| 16k+ | −0.54 | 5.05 |
+
+Encode CPU for the same 40 s, user+sys: hybrid 0.70 s, CELT 0.28 s.
+
+ffmpeg negotiates the decoder's `fltp` into libopus's `flt`, so there is no 16-bit stage on the encode path, and a source peaking at +4.5 dBFS in float round-trips at +4.5: the chain adds and removes no clipping on either path.
+
+**Encode bitrate.** discord.py asks for 128k and the copy path discards it unread. The one
+case where asking for more is worth anything is a source that has something left to give:
+raising the target for a ~130 kbps Opus serve buys 0.0–0.3 dB, because the encode
+saturates on what the source already threw away, while a lossless source gains 2 dB at
+256k (39.6 → 41.5 measured). AAC sits between: measured against the original through
+original → AAC 128k → Opus, raising 128k to 256k bought 1.1, 0.6 and 2.0 dB on three
+tracks, against 0.1, 0.1 and 0.0 for the same chain through Opus 130k — AAC's own
+artefacts leave the re-encode more to approximate. That is not raised either: AAC reaches
+the bot as YouTube's itag 140 only when the Opus serves are gone, and from SoundCloud,
+whose `hls_aac_160k` would double its voice traffic for a gain below the hybrid-mode loss
+this file opens with. So `_encode_bitrate_kbps` raises it only for a lossless source, bounded by
+the voice channel's own ceiling and capped at 384k — Discord's limit, where a 20 ms packet
+reaches libopus's own 1276-byte per-packet ceiling. DAVE, Discord's end-to-end encryption,
+wraps every Opus frame before transport encryption (`dave_session.encrypt_opus` in
+discord.py 2.7.1, with `davey` installed): an 8-byte truncated AES-GCM tag, a 1–5 byte
+ULEB128 nonce, a size byte and the 2-byte `0xFAFA` marker, 12–16 bytes in all. With
+discord.py's 12-byte RTP header, 16-byte Poly1305 tag and 4-byte nonce on top, that is a
+1320–1324-byte UDP payload — inside a 1500-byte path, and past the 1280-byte IPv6 minimum,
+where `voice_state`'s `sendall` failure surfaces only as a discord.py DEBUG line.
+
+"Lossless" is read from `acodec` **and** `ext`, because yt-dlp infers `acodec` from the
+extension only for aac/opus/mp3/flac/vorbis: a direct WAV arrives with `acodec` None and
+`ext` `wav`. `m4a` is deliberately not on the list — AAC and ALAC share it, and guessing
+lossless there would triple the egress of every AAC file. `ext` is in
+`_STREAM_CACHE_FIELDS` for the same reason `audio_channels` is: a cache hit that lost it
+would silently drop those sources back to 128k. Like volume, the value is baked into the
+argv, so it applies from the next song the player builds — the one after next while a
+prefetch holds a built one, and the very next after an empty queue.
+
+#### An unknown Opus itag
+
+The passthrough allowlist names three itags, so a fourth one YouTube starts serving is
+re-encoded: a lossy generation spent on a source that could have been copied, and a step
+**down** from the 251 it replaced. Nothing about that is visible from the outside — the
+song plays, the span carries `ytdl.opus_passthrough=false`, and no error is raised — so
+`_warn_unknown_opus_itag` says so once per format id per process, for an id that leads with
+an itag, whose `acodec` is Opus and which the gate refused: `774`, `774-3`, and `251-drc`
+alike. A covered itag's own track forms (`251-23`) are copied and never reach it.
+SoundCloud's `http_opus` rungs are Opus and excluded too, but their ids are named rather
+than numeric, and their exclusion is correct on quality as well: that rung is 64 kbps,
+below SoundCloud's own 128 kbps mp3.
+
+itag 774 (Opus 256k) is the one to expect. It was absent on seven clients probed
+anonymously, including `web_music` and `ios_music`; only the `android` client carries it,
+and that client refuses cookies. When the warning names it:
+
+1. Fetch one such stream and remux it with `-c:a copy` to Ogg, then read the TOC byte of
+   every packet — the allowlist stands in for the frame duration the info-dict does not
+   report, and 60 ms framing would play at 3× speed and read a third of its true position.
+2. All 20 ms → add the itag to `_PASSTHROUGH_FORMAT_IDS` in the same commit as the line
+   recording the measurement. Anything else → leave it out and deprioritize it in the
+   fallback ladder instead.
+
+When it names a suffix instead (`251-drc`), the measurement is the same and the change is
+to the suffixes `_ITAG_FORMAT_ID` accepts, not to the itag set.
+
+No speculative selector change: the allowlist is a claim about measured framing, and
+widening it on anything less is how the position math silently breaks.
+
+#### Mid-song reconnects
+
+A song's connection can die after it has been playing for a while, and what happens next
+depends on how the **reconnect** is answered rather than on the death itself. `-reconnect`
+and `-reconnect_streamed` retry a stream that simply stopped, but not one whose retry comes
+back as a well-formed HTTP error — so a transient 503 ended the song wherever it died, with
+exit 0, no stored error and nothing in the logs tied to the audio stopping.
+`-reconnect_on_http_error 5xx` is what closes that, measured against a local server that
+dies halfway, refuses two retries and honours the third as a Range request:
+
+| `before_options` | Packets delivered | Exit | Stored error | Wall time |
+|---|---|---|---|---|
+| a healthy stream, for reference | 153 | 0 | none | 0.05 s |
+| without the flag | **77** | 0 | none | 0.04 s |
+| with it | **153**, byte-identical to the healthy stream | 0 | none | 1.05 s |
+
+Byte-identical matters more than the count: the reconnect resumes by `Range`, and a range
+that overlapped or skipped would still deliver 153 packets. The ffmpeg tier pins both rows.
+
+What the flag deliberately does not change is failure detection. A death nothing will
+answer — the retry returning 403 — measures identically with and without it (77 packets,
+exit 0, no error), so it still falls to `_drop_unplayable_stream_cache` rather than the
+retry ladder, and a 403 on the *first* request still exits 8 with an `FFmpegProcessError`
+either way. ffmpeg never retries a 403 when the list is `5xx`. The cost is bounded by
+`-reconnect_delay_max 5`: a 5xx that never clears is retried after 0, 1 and 3 seconds and
+then refused, so an unrecoverable song ends about 4 seconds later than it used to.
+
+A 5xx on the FIRST request is changed, and the stream probe reaches this path: `_probe_stream_url`
+maps 429 and 5xx to `UNCONFIRMED` and plays anyway. Measured against a server that answers
+503 forever, one spawn goes from `exit 8, 1 GET, 0.02 s` to `exit 8, 4 GETs, 4.03 s`. A
+transient 5xx on open therefore recovers instead of burning a rung of
+`_STREAM_PLAY_ATTEMPTS`; a persistent one costs about 4 seconds per attempt, so roughly 12
+before the failure embed where it used to fail at once.
+
+**Required ffmpeg.** `-reconnect_on_http_error` post-dates the three `-reconnect*` flags
+beside it; the `4xx,5xx` list form was added upstream around late 2020. An ffmpeg without it
+fails at argv parse — `Error splitting the argument list: Option not found`, exit 8, on every
+song and on every one of its attempts — so the floor is an ffmpeg no older than that. The
+runtime image installs Debian's, unpinned; `-ping` reports the version a deployment actually
+has.
+
+**The timings above are ffmpeg 7.1's**, the image's, and also hold on 9.0. Ubuntu 24.04's
+6.1 behaves differently on both rows, measured by CI's first run of the tier against it: it
+retries a mid-song 503 *without* the flag (all 153 packets), and with the flag it keeps
+retrying a death answered with 403 for about 12 seconds before ending the song. A `just
+run` on 6.1 therefore recovers the same songs but gives up on an unrecoverable one about
+12 seconds late rather than 4. This is why the ffmpeg tier runs in the test image, whose
+ffmpeg is the runtime stage's own package, in CI and in `just container-test-ffmpeg`.
+
+`-reconnect_on_network_error` was measured alongside and is **not** set: every network-level
+death in these cases was already retried by `-reconnect`, so it changed nothing.
+
+#### Loudness normalization
+
+`-settings loudness` chooses how much of the level difference between songs the bot takes
+out. The target is **−14 LUFS** — YouTube's own reference, so most tracks move a decibel or
+two rather than being rebuilt, and a song lands where a listener already hears it.
+
+| Mode | Filters it contributes | What it measures |
+|---|---|---|
+| `off` (the default, and what an unset field resolves to) | none — the filtergraph stays empty | nothing |
+| `peak` | `alimiter=limit=0.891:level=disabled:latency=1` | nothing; a −1 dBFS ceiling, with everything below it untouched |
+| `normalize` | `volume={gain}dB`, then that same limiter | the song's integrated loudness: YouTube's own figure when the extraction carried one, otherwise an `ebur128` scan, once per song |
+
+`_audio_filters` (src/youtube.py) is the only place a filter enters the argv, and it orders
+them volume → measured gain → ceiling: a limiter has to cap the signal the listener
+receives, so a guild playing at 200 % is capped after its gain rather than before it.
+`level=disabled` is required because alimiter auto-levels its output by default, which
+would RAISE a quiet song. **`latency=1` is load-bearing**: alimiter reports its 5 ms
+lookahead as latency, which ffmpeg answers by delaying the stream, so without that option
+every sample moves — worst difference 3324 of 32768 against the unfiltered decode on
+ffmpeg 9.0.2. With it the filter is transparent below the ceiling: 7.5e-09 in float, which
+is four thousand times under one 16-bit step (3.05e-05), so nothing survives quantisation.
+Both figures are build-dependent — an earlier reading on 7.1.5 gave 834 and 1.9e-09 — so
+the tier asserts the two thresholds rather than the numbers,
+and inserting the filtergraph itself is bit-exact. The ffmpeg tier measures all three.
+
+Only `off` emits no filtergraph, so only `off` keeps the remux — the passthrough gate above
+refuses `-c:a copy` alongside any filter — and `peak` and `normalize` each cost the one
+lossy generation that path avoids, about 3 dB against the copy on the one sample it was
+taken from ([Encoder mode](#encoder-mode)). Gain is −14 LUFS minus the
+measured `I`, clamped to (−20, +12) dB: past that a track is a field recording or a
+mastering error, and moving it 30 dB amplifies its noise floor into the room. A scan that
+fails, times out or prints no summary yields no gain at all — the song takes the ceiling and
+plays at its own level.
+
+**YouTube's own figure comes first.** The player response yt-dlp fetches for every YouTube
+video carries `playerConfig.audioConfig.trackAbsoluteLoudnessLkfs`, the loudness YouTube's
+own player normalizes that track against (beside `loudnessTargetLkfs: -14`). Measured
+against the `ebur128` scan on twenty-six videos from 3½ minutes to 3 hours, it agreed within
+0.05 dB on every one — the scan's own print resolution — so for those songs the scan
+computes a number the extraction already holds. Reading it costs no wait, no second fetch
+of the audio, and has no length limit.
+
+yt-dlp does not put it in the info-dict, so it is read at a private seam:
+
+1. `capture_player_loudness` wraps `YoutubeIE._extract_player_responses`, whose result is
+   `(player_responses, player_url)`. `_ytdlp_extract` calls it at the top of every
+   extraction, in the pool worker; it is idempotent, and the parent process never imports
+   the extractor.
+2. `_note_player_loudness` records the figure per video in `_PLAYER_LOUDNESS`, keyed by the
+   response's own `videoDetails.videoId` rather than by any argument position, first client
+   to answer winning. It is total over any shape — nothing yt-dlp or YouTube changes there
+   may cost an extraction. `_ytdlp_extract` empties the dict before each extraction; a
+   worker runs one at a time.
+3. `_lift_player_loudness`, in `_slim_info`'s loop, puts it on the info-dict as
+   `loudness_lkfs` when the served format is one the figure describes: a bare itag (the
+   video's only audio track, whatever the encode), or `itag-N` whose `format_note` carries
+   yt-dlp's `(default)` — measured on three multi-track videos, the figure is the default
+   track's level (−11.64 against a scanned −11.6, −7.40 against −7.4). A dub is a
+   different recording and `-drc` changes the very thing measured, so those get nothing.
+4. `loudness_lkfs` is in `_STREAM_CACHE_FIELDS`, so a cache hit carries it, and
+   `_player_loudness` re-validates it on the way out of the cache: a number, finite, not a
+   bool.
+
+Everything without a figure takes the scan below, unchanged: every non-YouTube source, the
+serves step 3 declines, a stream-cache entry written before the field existed, and — the
+case that matters — a yt-dlp whose seam has moved. That last one fails soft by design:
+`capture_player_loudness` answers `False`, songs still normalize, and each first play waits
+for its scan again. Three things make it visible rather than silent:
+`ytdl.loudness_source` on the song's span reads `youtube` or `scan`; a unit test pins that
+the pinned yt-dlp has the method and that its source still returns `prs, player_url`; and
+`just ytdl-formats <url>`, which the yt-dlp bump recipe already runs, prints the figure or
+says the seam is missing.
+
+Why a static gain rather than a normalizing filter, measured on the same loud/quiet pair:
+
+| Approach | On the target | What it costs |
+|---|---|---|
+| `dynaudnorm` | no — **7 LU** still between the loud and the quiet track | — |
+| single-pass `loudnorm` | no — asked for −16 and both tracks landed on −13.2 LUFS, though they landed on the SAME loudness, which is the half that matters | squeezes the loudness range, LRA 21.4 → 16.5 LU, and 55 ms on first byte |
+| `volume=<gain>dB` + limiter (shipped) | yes, exactly, and LRA untouched | needs the track's loudness before the argv is assembled |
+
+`ebur128` reads SAMPLE peak, which is the one `alimiter` holds the ceiling on, and asking
+for it costs what asking for no peak costs, and well under half of `peak=true`: 0.35 s against
+0.82 s (9.0.2) and 0.35 s against 0.68 s (7.1.5) on a 3½-minute 251. What a scan decodes,
+local file, best of three, user+sys CPU across ffmpeg's threads:
+
+| Input | ffmpeg 7.1.5 (the image) | ffmpeg 9.0.2 |
+|---|---|---|
+| itag 251, 3½ min | 0.33 s wall, 0.69 s CPU — about 650× realtime | 0.35 s, 0.61 s |
+| itag 249, 3¼ min | 0.23 s wall, 0.53 s CPU — about 850× | — |
+| itag 251, the 20-minute cap | 1.71 s wall, 3.75 s CPU — 700× | — |
+| itag 249, the 20-minute cap | 1.09 s wall, 2.94 s CPU — 1,100× | — |
+| itag 251, a whole hour (no longer scanned) | 5.3 s wall, 11.8 s CPU | 5.5 s, 9.9 s |
+
+A scan therefore keeps two to three cores busy while it decodes, and a 249 scan of a long
+YouTube fallback is about a second of it. Network aside, the decode is not free; what decides
+whether a long song can be measured at all is still how its fetch is made.
+
+**A song over 10 MB is fetched in ranges.** googlevideo serves a single request spanning
+more than about 10 MB at ~33 KB/s — twice realtime — from its first byte, and that is the
+request ffmpeg makes (`Range: bytes=0-`). Measured live: a 6.0 MB and a 9.0 MB file arrive
+whole in 0.2 s, while a 16.2 MB one delivers 279 KB in 8 s, so a fifteen-minute song needs
+about 450 s and no value of the knob reaches it. The same file asked for as
+`Range: bytes=a-b` in 10 MB spans is served at 20–45 MB/s. yt-dlp downloads in the same
+spans for the same reason (`CHUNK_SIZE = 10 << 20` in its YouTube extractor, surfaced as
+`downloader_options.http_chunk_size`). So for a googlevideo URL whose `clen` is over
+`_SCAN_RANGE_BYTES`, `_feed_ranges` fetches the spans over the
+[stream probe session](#stream-probe-session) and writes them to ffmpeg's stdin, and ffmpeg
+reads `pipe:0`. Everything else — a shorter song, another host, the HLS rung, which carries
+no `clen` — is ffmpeg's own single request with the play path's reconnect flags. Measured
+through `measure_loudness` on live streams: 37 min in 3.5 s, 42 min in 4.0 s, 61 min in
+5.8 s, each within 0.05 dB of the `trackAbsoluteLoudnessLkfs` YouTube's own player response
+carries for the track. The play path is untouched by the throttle: it reads at 1× and is
+served at 2×.
+
+**SoundCloud is HLS, and paced by its segments.** Its serves are `hls_aac_160k` and
+`hls_aac_96k` playlists of ~10 s fMP4 segments, which ffmpeg's HLS demuxer fetches one at a
+time, and none is large enough to be throttled the way a googlevideo file is. Measured live:
+a 3–9 minute song scans in 1.1–2.1 s (median 1.2 s over 24 runs), and a one-hour mix in
+10.8–11.3 s; past 20 minutes a song is measured from its start ([Long songs](#long-songs)).
+Individual scans occasionally stall on a slow segment — 5.6 s and 7.1 s for songs that
+otherwise take 1.2 — which the scan's deadline absorbs. `-http_multiple 1`,
+which fetches the next segment alongside the current one, was measured against that and
+left out: across 24 interleaved runs both forms had the same median, p90 and maximum, and
+the option is fatal on every other demuxer (`Option http_multiple not found`, exit 8), so
+it would need its own HLS gate for no measured gain. The ffmpeg tier pins that an HLS
+playlist scans through the same argv as everything else.
+
+The feed owns what the reconnect flags own on the other path. A connection that dies, or a
+5xx, resumes at the byte it reached, at most `_SCAN_FETCH_RETRIES` (2) times a scan; any
+other status ends it at once — a 403 is a revoked URL, and a 200 is a server that ignored
+the range and is sending the file from byte 0. A feed that fails is a failed scan even
+though ffmpeg exits 0 and prints a summary of the audio that did reach it: the feed's
+exception is what `measure_loudness` reads, not the summary. The ffmpeg tier pins the seam
+— real aiohttp ranges into a real ffmpeg's stdin, a range that dies and is resumed with
+every byte delivered once, and ranges that keep dying yielding no level.
+
+Two ways of keeping the fetch inside ffmpeg were measured and are not used. Its `concat:`
+protocol over `&range=` URLs refuses the http reconnect options (`Option reconnect not
+found`, exit 8), and against a local server whose last piece died mid-body it re-requested
+the pieces in a tight loop — about 50,000 requests in 6 s — until killed. `-request_size`,
+which makes ffmpeg issue bounded ranges itself, exists on 9.0 and not on the image's 7.1.5,
+where an unknown option fails every scan at argv parse.
+
+One observation from the measuring, a single address on a single evening: after one
+video's audio had been fetched in full about five times inside two hours, fresh URLs for it
+answered 403 to any range past the first megabyte. A scan is one extra fetch per song per
+30 days, which is the distance the cache keeps from that, and a YouTube song with a figure
+of its own is not fetched twice at all.
+`measure_loudness` caches the result under `ytdl:loudness:v1:{webpage_url}` for 30 days —
+what a song measures does not change, so the TTL is there because the entry is cheap to
+lose, not because it goes stale. A scan that measured nothing is cached too, under the same
+key for an hour (`_LOUDNESS_UNMEASURED_TTL`), so a failing song costs it once an hour
+instead of on every play. Both are TTL'd and evictable, so they carry none of the
+non-evictable-key obligations in
+[`volatile-lru` eviction policy](#volatile-lru-eviction-policy).
+Livestreams are never scanned: the scan would read until its deadline and measure whatever
+it caught. yt-dlp says which those are (`is_live`, or a `live_status` of `is_live`,
+`is_upcoming` or `post_live`, both kept in the stream cache). It also reports no duration for
+a direct file — its generic extractor gives a SoundHelix MP3 and an Icecast stream the same
+`duration: None, is_live: None` — so a source with no duration is scanned behind a check
+of its own: `_read_scan_output` reads ffmpeg's input header first, and `Duration: N/A`
+ends the scan before any audio is read (`_EndlessInput`, cached as unmeasured for an hour).
+Measured: the MP3 prints `Duration: 00:06:12.72` (estimated from its bitrate), the stream
+`Duration: N/A`, 0.25 s after the spawn; the ffmpeg tier pins both against a local server.
+
+##### Long songs
+
+A song longer than `_SCAN_MAX_AUDIO_SECS` (20 minutes) is measured from its first twenty
+minutes: ffmpeg's own `-t` on anything it fetches itself, and on the ranged path the same
+share of the file's bytes as of its length — the serves are near-constant bitrate, and `-t`
+there would end ffmpeg mid-feed, which the feed would read as a broken pipe. Closing stdin is
+ffmpeg's end of input, so it prints the summary of the prefix it was fed. The reading is
+cached for 30 days like a whole song's, with `covered` beside `i` and `peak`: every re-scan
+would read the same prefix.
+
+The cap is measured, not assumed: integrated loudness over the first N minutes against the
+whole file, on nine 43–150 minute recordings (two DJ sets, a lo-fi mix, a full album, a
+classical compilation, two concerts, a podcast and a 150-minute mix), itag 249:
+
+| Prefix | Worst error | Median error |
+|---|---|---|
+| 5 min | 2.9 LU | 1.5 LU |
+| 10 min | 2.5 LU | 1.0 LU |
+| 15 min | 1.4 LU | 0.7 LU |
+| **20 min** | **1.1 LU** | 0.7 LU |
+| 30 min | 1.5 LU | 0.3 LU |
+| 45 min (8 long enough) | 2.4 LU | 0.35 LU |
+| 60 min (7) | 1.6 LU | 0.2 LU |
+
+The error is not monotonic — a quiet movement or a loud drop later in a recording moves the
+whole — and the alternative is no gain at all, which left those nine between 0.6 and 9.8 LU
+off the target. Twenty minutes is the shortest prefix with the smallest worst case, and it is
+bounded work: about 20 MB of a 251, or 8 MB of a 249, and two seconds of decode.
+
+**A scan's deadline, and what it keeps.** Once it holds a slot a scan has
+`_SCAN_DEADLINE_SECS` (30 s). Past it the ranged feed is ended (stdin closed) or, for ffmpeg's
+own fetch, ffmpeg is sent SIGINT — twice: it reads the first only between packets, so one
+stalled inside a network read never sees it, which the ffmpeg tier pins on the real binary
+(one signal leaves it blocked; the second interrupts the read, and ffmpeg prints its summary
+and the closing `time=` line in about 0.2 s on both 7.1.5 and 9.0.2). A third would abort it
+without the summary. The reading is kept when that line says it covered at least
+`_PARTIAL_MIN_SECS` (ten minutes, within 2.5 LU above), and cached for an hour, not a month: it
+is a slow fetch's reading, and a faster one would read more. Shorter, or with no `time=`
+line, it is not a level. A child that does not stop within `_SCAN_STOP_GRACE_SECS` is killed.
+`ytdl.loudness_covered_secs` and `ytdl.loudness_scan_stopped` on the scan's span say which
+case a reading was.
+
+So the hour-long negative cache no longer meets the songs it was written for: a long song
+measures its prefix inside the deadline instead of failing at it every hour. What it still
+holds is a scan that failed — a refused URL, no summary, or a stop short of ten minutes.
+
+##### When a song is measured
+
+**One scan per song, shared.** `measure_loudness` reads the cache and otherwise joins the
+scan already running for that cache key (`_INFLIGHT_SCANS`), or starts it. The scan is its
+own task under its own `ytdl.loudness_scan` span, and every caller awaits it through
+`asyncio.shield`: two guilds missing the cache together fetch the song once, and a caller
+that is cancelled — the prefetch, which every bulk queue mutation cancels — returns at once
+without stopping a scan another caller, or the song's next play, is waiting for. The child is
+spawned with asyncio rather than in an executor, so the one cancellation that reaches the
+scan itself, at shutdown, kills it; a caller whose scan was cancelled under it is answered
+"no level" rather than a `CancelledError` it would read as its own.
+
+**A queued song is measured before its turn.** The one-ahead prefetch builds song N+1 only
+if it was queued before song N started, so a song added while another plays — one `-play` at
+a time, or `-p --next`, which hands the prefetch slot back without re-spawning it — used to
+reach its turn unmeasured and scan at the song boundary. Every enqueue already spawns a
+stream warm (`MusicPlayer._warm_stream`); in a normalizing guild it now goes on, after
+releasing `prefetch_warm_slot()`, to `YTDL.prefetch_loudness` with the stream the warm
+resolved (`YTDL.warm_stream`) and joins or starts the song's scan. That is the cached entry,
+or the extraction itself for a source the stream cache never holds — SoundCloud and direct
+files carry no `expire` — withheld only when the probe found the URL dead, since a scan of
+it would cache "unmeasured" for an hour. It waits for the whole scan, since nobody is
+listening there, and skips a song YouTube already measured, a livestream, a song that left
+the queue while it warmed, and a stopped player. The scan holds no yt-dlp worker, which is
+why it runs outside the warm's slot. The play that reaches the song then reads Redis, or
+joins the scan still running. Bulk enqueues spawn no warm, so a playlist's songs are
+measured one ahead by the prefetch, as before.
+
+**A YouTube fallback is scanned on its itag 249.** A YouTube song reaches the scan only
+without a figure of its own — a moved capture seam, a non-default track, a `-drc` serve, a
+stream-cache entry older than the field — and `_scan_target` then reads the served track's
+itag 249 (`251-23` → `249-23`) instead of the 251 that plays. The retry ladder keeps three
+rungs, and on a typical video they are 251, 140 and 250 (both videos checked live), so the
+worker lifts the 249's URL on its own (`_lift_scan_url`, `scan_url` in the stream cache:
+one more signed URL, about 1.2 KB, on every YouTube entry without a figure, whatever the
+mode). A song without one scans what plays, as does any other serve (`-drc`
+is a different encode of the very thing measured; SoundCloud's rungs are not itags). Measured on eleven videos, 249
+against 251:
+
+| | 249 against 251 |
+|---|---|
+| integrated loudness | within 0.1 LU on all eleven (the summary prints one decimal), and within 0.07 of YouTube's own figure |
+| bytes fetched | 35–42 % |
+| decode | 1.6× faster (3.4 s against 5.3 s for an hour, on 7.1.5) |
+| sample peak | 0.5 dB lower to 2.9 dB higher — which only `ytdl.normalize_headroom_db` on the span reads |
+
+The ffmpeg tier pins the codec half on a synthesized signal: a 50 kbps and a 160 kbps Opus
+encode of it measure within 0.2 LU of each other. The 249 URL comes from the same extraction
+as the one that plays and is not probed; one that answers 403 is a failed scan, cached as
+unmeasured for an hour.
+
+**At most two scans run at once** (`_SCAN_CONCURRENCY`, `_scan_slot()`, process-wide).
+A scan of audio that arrives faster than it decodes — any long googlevideo file — is
+CPU-bound, and one keeps about two cores busy (ffmpeg's demux, decode and filter threads):
+one 60-minute itag-251 file scanned locally on the image's ffmpeg 7.1.5, 12 vCPUs:
+
+| Scans at once | Wall per scan | Cores busy |
+|---|---|---|
+| 1 | 5.3 s | 2.2 |
+| 2 | 6.6 s | 4.5 |
+| 4 | 6.1 s | 8.5 |
+| 8 | 7.9 s | 10.9 (saturated) |
+
+Eight at once on an 18-core laptop each took 9.2 s, so every one of them missed an 8 s bound,
+and each such miss was a song cached as unmeasured. Two keep most of a small host for the
+per-song encoders, at the price of a queue: a scan's own deadline starts once it holds a
+slot, and `ytdl.loudness_scan_queued_secs` on its span says how long it waited. A play
+waiting on a queued scan is still bounded by the knob below.
+
+**`LOUDNESS_SCAN_TIMEOUT_SECS` (8.0) bounds the wait, not the scan.** A play waits at most
+that long and then starts at its own level under the ceiling (`ytdl.loudness_source =
+pending`); the scan carries on to its own deadline (`_SCAN_DEADLINE_SECS`, under Long
+songs), and what it measures is cached for the song's next play.
+
+A track whose peaks leave less headroom than its gain lands short of the target: the
+limiter holds back the difference rather than clipping, so a 20 dB-crest recording measured
+at −23.3 LUFS comes out at −20.4 rather than −14. The span carries
+`ytdl.normalize_headroom_db` beside `ytdl.normalize_gain_db` so the two can be read against
+each other. Capping the gain at the headroom instead was measured and is worse — the same
+track lands at −21.3 — because the limiter does deliver real loudness, so the gain is asked
+for in full.
+A changed mode applies from the next song the player BUILDS, because the gain is baked into
+the argv: the song after next while a prefetch holds one already assembled, and the very
+next song when the queue was empty and nothing was prefetched.
+
+Considered and left out:
+
+- **Measuring during the first play** — needs a filter or an in-process decoder, and leaves that first play unnormalized.
+- **The per-format `loudnessDb`** in `streamingData.adaptiveFormats` — relative to the target rather than absolute, and using it means matching the served format back to its entry by itag, track and DRC flag. The track figure is the same number for the serves it is trusted for, and the scan covers the rest.
+- **Per-listener gain** — Discord has no such control.
+- **Album normalization** — AES TD1008 prefers one gain for a whole album when it plays in order, so its quiet tracks stay quiet against its loud ones. That gain is the loudest track's, which needs every track's loudness before the first one plays, and the queue resolves one song ahead: a Spotify album is queued as unresolved entries, and the YouTube video each becomes is not known until it is next. It would also have to give way the moment the album stops playing in order — a `-p --now` interjection, a shuffle, a removal — which the queue does not track as a property of its entries. Track normalization is what every major service does by default.
 
 **Position tracking**: the reader thread calls `YTDL.read()` once per 20 ms Opus frame; the subclass counts frames, giving `elapsed_secs` (frozen automatically during any pause or stall) and `position_secs = start_offset + elapsed_secs` — the single source of truth for the progress bar, presence timestamps, and the paused card.
 
@@ -2249,7 +2868,9 @@ rewriting the ladder on **every** promotion (see below). Three filters are load-
 rather than cosmetic: storyboards also carry `vcodec: none` (the `acodec` test is what
 removes them, and yt-dlp writes the string `"none"` there, not `None`), and `-drc`
 variants and foreign-language dubs would make a fallback quietly change what the song
-*sounds* like. A muxed selection gets a one-rung ladder — itself — since that rung
+*sounds* like. yt-dlp scores the `-drc` rungs `quality − 0.5`
+(`extractor/youtube/_video.py`, the DRC branch of the format loop), so `bestaudio` never
+selects one and the filter here is the fallback path's half of the same rule. A muxed selection gets a one-rung ladder — itself — since that rung
 already means the audio-only path is degraded, and walking sideways across muxed
 formats is not a recovery worth having.
 
@@ -2325,9 +2946,11 @@ deliberately **reset** by `interject()`'s resume tail (that song is producing au
 which ends the chain, and a format blacklisted at 0:00 may be healthy again by the time
 a deeply-stacked tail resolves).
 
-Mid-song death stays out of scope: it produced audio and earned its history entry, and
-retrying it means resuming at the death position — a different feature this machinery
-makes cheap to add later.
+Mid-song death stays out of scope for the LADDER: it produced audio and earned its history
+entry, and retrying it means resuming at the death position — a different feature this
+machinery makes cheap to add later. ffmpeg's own reconnect is the first line of defence and
+recovers the transient case before the loop hears about it
+([Mid-song reconnects](#mid-song-reconnects)).
 
 ### yt-dlp process boundary
 
@@ -2353,7 +2976,10 @@ Four things cross into the worker processes, each with its own contract:
 
 `_probe_stream_url` runs before every song and holds one process-wide
 `ClientSession`. What that buys is narrower than it looks, and the two properties
-below are the reason the shape is what it is.
+below are the reason the shape is what it is. The ranged loudness scan
+([Loudness normalization](#loudness-normalization)) borrows the session for the cookie
+jar below; its requests read their bodies and pass `ClientTimeout(total=None)`, since
+the scan's own timeout bounds them and the 5 s backstop would cut a long fetch short.
 
 **It does not pool connections, and cannot.** The probe passes `read_bufsize=0` and
 calls `response.close()` on an unread body, because a revoked URL still answers 206
@@ -2390,6 +3016,110 @@ cache entry and burns the one re-extraction, for every guild, until restart. Not
 recovers from it: `probe_path_looks_broken()` watches `UNCONFIRMED` streaks, and a
 `DEAD` verdict resets that counter. A per-call session was immune only because its
 jar died with it.
+
+### Voice teardown
+
+`cleanup()` is an unconditional teardown, so its disconnect is forced whenever Discord
+still has the bot in a channel. `VoiceClient.disconnect` defaults to `force=False` and
+hands the flag to the state machine below, where an unforced disconnect short of
+`ConnectionFlowState.connected` is silently a no-op:
+
+```python
+# discord/voice_state.py — VoiceConnectionState
+async def disconnect(
+    self, *, force: bool = True, cleanup: bool = True, wait: bool = False
+):
+    if not force and not self.is_connected():  # is_connected() is `state is connected`
+        return
+```
+
+`_voice_disconnect()` sits past that return, and it is the only caller of
+`change_voice_state(channel=None)` — the only thing that tells Discord the bot left.
+Its own caller, `VoiceClient.disconnect`, does **not** sit past it: it runs
+`self.cleanup()` either way, unregistering the client from
+`ConnectionState._voice_clients`. So a `force=False` disconnect on a handshake that
+never reached `connected` splits the two views — no voice client locally, still in the
+channel Discord-side — and nothing afterwards can close the gap, because the object
+that would have sent the clear is gone.
+
+**A cancelled cold-start join is how a handshake gets there.** `-play` runs the join
+concurrently with the resolve and cancels it when the resolve raises
+(`_resolve_and_place`'s `except BaseException`). discord.py's `_wrap_connect` catches
+that `CancelledError` and calls `soft_disconnect()`, which closes the websocket and
+parks the state at `got_both_voice_updates` without sending the clear — it leaves that
+to the abandon path.
+
+The next `-play` then cannot join at all: it sends an op 4 naming the channel the bot
+is already in, Discord has no state change to report, no `VOICE_SERVER_UPDATE` arrives,
+and `_inner_connect` waits out the whole `channel.connect(timeout=10.0)`. The stall a
+user sees is twice that. `_wrap_connect` force-disconnects and unregisters the client,
+then `abc.connect` force-disconnects again with `wait=True`, and the `channel=None`
+confirmation that second wait blocks on can no longer be routed to a client that is no
+longer registered — so it also runs to its timeout. The play lands as
+`play.dropped_by = join_failed`.
+
+**The force is conditional, on `discord_holds_voice_state(guild)`.** Forcing costs a
+wait: `VoiceClient.disconnect` pins `wait=True`, and the state machine blocks on the
+`channel=None` VOICE_STATE_UPDATE for the whole of `VoiceConnectionState.timeout` —
+10s once a connect has run, 30s before one — then unregisters the client. With a voice
+state to clear that confirmation arrives in a gateway round trip. With none it never
+comes, because Discord has nothing to report, and `soft_disconnect` cannot tell the two
+apart: its `with_state` defaults to `got_both_voice_updates` whatever the handshake
+actually reached, so the state is no evidence. The bot member's own voice state is,
+which is what the predicate reads.
+
+That wait is not free to get wrong. `cleanup()` pops the guild out of `mps` before any
+of this, so for its whole duration the guild has a registered-but-dead voice client and
+no player — and a `-play` landing there reads
+`cold_start = not ctx.voice_client or in_flight_join` as False (the teardown has
+already cancelled the join), takes the warm path, never joins, and hands its song to a
+loop whose `vc.play()` raises. With the force off the disconnect returns at once; the
+forced case costs one gateway round trip.
+
+**`leave_voice` caps the wait at `VOICE_CLEAR_WAIT_SECS` (3s)**, so a voice state that
+is stale — the member mirror says the bot is in a channel Discord no longer has it in —
+cannot hold that window open for the 10s or 30s above. Every disconnect `-join` and
+`cleanup()` make goes through it. The cap lands inside discord.py's wait, which
+swallows the cancellation and still runs `voice_client.cleanup()`, so the client is
+unregistered either way. The price is the race that wait exists for: a confirmation
+arriving after the cap reaches whichever client the guild registers next, and
+discord.py reads an unexpected `channel=None` update as an external disconnect.
+
+**The predicate has one blind window, and the join closes it.** Between the join's op 4
+and Discord's `VOICE_STATE_UPDATE` (about one round trip) the bot member has no voice
+state yet, so a teardown cancelling the join there would disconnect unforced, send no
+clear, and unregister the client — the leak, with nothing left to reconcile it. The
+join's own cancellation path is the one place that knows the connect started: when
+`channel.connect` raises `CancelledError`, `-join` forces the clear through
+`leave_voice` before re-raising. A cancel that lands before the connector's first step
+has sent nothing, and its forced clear goes unanswered until the cap.
+
+**The teardown also cancels the guild's cold join**, through
+`PlayRegistry.cancel_join`. A join left running outlives the teardown that was supposed
+to end it: `_voice_connect()` sends op 4 naming the channel `cleanup()` has just
+cleared, so the bot rejoins a session already declared over and after
+`clear_connection()` fired. Worse, that connector's own timeout ends in
+`voice_client.cleanup()` → `ConnectionState._remove_voice_client(guild_id)`, which is
+`self._voice_clients.pop(guild_id, None)` — no identity check. A `-play` that registered
+a fresh, connected client in the meantime loses it to that pop, which is the same
+bot-gone-locally/still-in-channel split described above. The cancel runs first, awaited
+on `cleanup()`'s own task rather than inside the gather of the other cancels, and never
+cancels the task that called it — a check that reads `current_task()`, which inside
+`asyncio.gather` is the gather's child. The join task runs a whole command, so an
+exception other than `CancelledError` on its way out is logged and the teardown carries
+on, as it does for any of the gathered cancels (`return_exceptions=True`): the
+disconnect and `clear_connection()` are what end the session. The await itself is
+bounded by what the join's cancellation path awaits — discord.py's `soft_disconnect`,
+whose websocket close aiohttp times out, and the capped `leave_voice` above. A `-play` waiting on the cancelled join gets
+the cancellation out of its `asyncio.shield`; it tells that apart from its own by
+`cancelling()`, and reports the drop (``-stop` ran while it was resolving``) instead of
+letting the error reach discord.py's dispatcher, which would discard it silently.
+
+**Reading it from the logs:** `_voice_disconnect()` logs `The voice handshake is being
+terminated for Channel ID …` at INFO every time it sends the clear, so that line's
+ABSENCE around an abandoned join is the leak itself. `soft_disconnect` logs at DEBUG
+and says nothing at the deployed level. A timed-out bot member looks similar from
+chat and is not this: that one carries 50013 on every send.
 
 ### Queue invariant
 
@@ -2547,7 +3277,10 @@ right for a song that ended, but an interrupted fragment leaves a bar frozen
 at its interrupt position — and a stack leaves one per interjection. So the resume tail
 inherits that card as `np_card` — its ids, which are what the wire carries, plus a
 runtime-only host ref — and disposes of it when the tail starts,
-strictly *after* its own card is up. Three constraints shape this:
+strictly *after* its own card is up. A tail that never starts disposes at the exit that
+destroys it instead: all three queue exits — `-clear`, `-remove` and a failed dequeue —
+flush the play and dispose of the card (`MusicPlayer._dispose_orphaned_cards`). Three
+constraints shape this:
 
 - **Never a re-adopt.** `_adopt_np_host` refuses a message older than the current host
   by design — the live bar belongs at the channel bottom. The stored ids exist to

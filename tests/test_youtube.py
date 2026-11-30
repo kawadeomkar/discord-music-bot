@@ -1,6 +1,8 @@
 """Tests for src/youtube.py — YTDL config, yt_source, yt_stream, and stream cache."""
 
 import asyncio
+import math
+import signal
 import copy
 import pathlib
 import contextlib
@@ -13,8 +15,8 @@ import time
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
 from typing import Any, Optional, cast
-from collections.abc import Callable, Iterator
-from unittest.mock import AsyncMock, MagicMock, patch
+from collections.abc import Awaitable, Callable, Iterator
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import aiohttp
 import discord
@@ -28,13 +30,26 @@ import pytest
 from redis.asyncio import Redis
 from yt_dlp.utils import DownloadError, UnsupportedError
 
+from src import config
+from src.redis_client import cache_set
 from src import ytdlp_pool as ytdlp_pool_module
 from src.telemetry import configure_worker_logging
 from src.queue_item import NpCard, NpHostRef, QueueObject
 from src import youtube
 from src.play_placement import ResolveWaitExpired
+from src.guild_state import LoudnessMode
 from src.youtube import (
     YTDL,
+    Loudness,
+    _audio_filters,
+    _LOUDNESS_GAIN_CLAMP_DB,
+    _LOUDNESS_TARGET_LUFS,
+    _PEAK_LIMITER,
+    _encode_bitrate_kbps,
+    _loudness_cache_key,
+    measure_loudness,
+    normalize_gain_db,
+    parse_ebur128_summary,
     YTDL_OPTS,
     _CANDIDATE_FIELDS,
     _DEGRADED_FORMAT_WARNED,
@@ -50,7 +65,10 @@ from src.youtube import (
     _source_entry_is_stale,
     _YTDL_FLAT_SEARCH_OPTS,
     _mine_audio_candidates,
+    ExtractionError,
+    _music_candidate_matches,
     _search_terms,
+    _ytmusic_candidate_url,
     select_search_entry,
     _YTDL_PLAYLIST_OPTS,
     _YTDL_STREAM_OPTS,
@@ -661,6 +679,19 @@ class TestYTDLFfmpegOpts:
 
     def test_options_strips_video(self) -> None:
         assert "-vn" in YTDL.FFMPEG_OPTS["options"]
+
+    def test_options_override_discord_py_fec_pair(self) -> None:
+        """discord.py's own `-fec true -packet_loss 15` precede `options` in the
+        argv and ffmpeg keeps the last value, so both must trail, with these values."""
+        options = YTDL.FFMPEG_OPTS["options"].split()
+        assert options[options.index("-fec") + 1] == "false"
+        assert options[options.index("-packet_loss") + 1] == "0"
+
+    def test_before_options_retries_a_well_formed_5xx(self) -> None:
+        """A plain `-reconnect` retries a truncated stream but not an HTTP error, so
+        the ladder's own tier is the only thing that notices this flag going missing
+        — and `just check` does not run it."""
+        assert "-reconnect_on_http_error 5xx" in YTDL.FFMPEG_OPTS["before_options"]
 
 
 class TestYTSource:
@@ -1517,6 +1548,719 @@ class TestYTSourceTermLadder:
         # re-asked, and the title term is not.
         assert calls.count("ytsearch:Shape of You Ed Sheeran") == 1
 
+    async def test_a_term_nothing_is_indexed_under_costs_one_call(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """An empty search does not become a result by being asked a second time
+        processed, and the ISRC rung misses by design. Checked against the live
+        service: a code nothing is indexed under answers with a playlist of no
+        entries, where a real one answers with exactly one."""
+        asked: list[str] = []
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            asked.append(search)
+            if search.startswith('ytsearch:"'):
+                return {"_type": "playlist", "entries": []}
+            return self._FOUND
+
+        with patch("src.youtube._extract_for_source", new=extract):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "Shape of You Ed Sheeran",
+                query_source="spotify",
+                **_ANALYTICS,
+                user_input=None,
+                isrc="GBAHS1600463",
+                flat=True,
+                expected_duration=233,
+            )
+
+        assert asked.count('ytsearch:"GBAHS1600463"') == 1
+        assert result.duration == 234
+
+    async def test_the_flat_fallback_keeps_the_length_its_choice(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """A flat entry too thin to play falls through to a processed extraction of
+        the SAME widened term, so the length still chooses there. One result would
+        hand that resolve YouTube's top-ranked video instead."""
+        asked: list[tuple[str, str]] = []
+        live = {"_type": "playlist", "entries": [{"id": "x", "title": "L", "url": "u"}]}
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            flat = request.opts is youtube._YTDL_FLAT_SEARCH_OPTS
+            asked.append(("flat" if flat else "processed", search))
+            return live if flat else self._FOUND
+
+        with patch("src.youtube._extract_for_source", new=extract):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "Shape of You Ed Sheeran",
+                query_source="spotify",
+                **_ANALYTICS,
+                user_input=None,
+                flat=True,
+                expected_duration=233,
+            )
+
+        widened = f"ytsearch{youtube._DURATION_MATCH_RESULTS}:Shape of You Ed Sheeran"
+        assert asked == [("flat", widened), ("processed", widened)]
+
+
+class TestMusicSearchFallback:
+    """A signed-out `ytsearch` whose top results hold age-restricted content comes
+    back EMPTY — `estimatedResults: 0` and a "Confirm your age" card — and yt-dlp
+    hands the caller no way to tell that from a query with no matches. Music search
+    answers the same query normally, so an exhausted ladder asks it once.
+    See docs/ARCHITECTURE.md#the-music-search-fallback."""
+
+    _MUSIC_URL = "https://music.youtube.com/search?q=xvi+akiaura"
+    _FOUND = {
+        "webpage_url": "https://www.youtube.com/watch?v=kSAEcjWWuew",
+        "title": "XVI",
+        "url": "https://cdn/xvi",
+        "duration": 244,
+    }
+    # The shape music search answers with: album and channel pages interleaved with
+    # the tracks, ahead of them.
+    _MUSIC_RESULT = {
+        "entries": [
+            {"ie_key": "YoutubeTab", "id": "MPREb_2Kryrn9iVK0", "title": None},
+            {"ie_key": "YoutubeTab", "id": "UCTuxLS8YPPDUn8xtwItOt_g", "title": None},
+            # A titled album page with an eleven-character id: the relevance gate
+            # and the length check both admit it, so the kind is the only thing
+            # that rejects it. Music search titles album results like this.
+            {"ie_key": "YoutubeTab", "id": "OLAK5uy_abc", "title": "XVI"},
+            # Right kind and a matching title, wrong id: only the length check
+            # rejects it, and watch?v=short resolves to nothing.
+            {"ie_key": "Youtube", "id": "short", "title": "XVI akiaura"},
+            {"ie_key": "Youtube", "id": "kSAEcjWWuew", "title": "XVI"},
+            {"ie_key": "Youtube", "id": "UH8OV1D091Q", "title": "also playable"},
+        ]
+    }
+
+    def _extract(
+        self,
+        answers: dict[str, Any],
+        asked: list[str],
+        requests: Optional[list[tuple[str, Any]]] = None,
+    ) -> Any:
+        """The extraction double: answers by search string, records what was asked,
+        and, given `requests`, the single-flight key and request of every call."""
+
+        async def extract(key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            asked.append(search)
+            if requests is not None:
+                requests.append((key, request))
+            return answers.get(search)
+
+        return extract
+
+    @pytest.mark.parametrize("flat", [False, True], ids=["dequeue", "fast-ack"])
+    async def test_the_music_ask_is_flat_and_the_candidate_is_not(
+        self, mock_ctx: MagicMock, flat: bool
+    ) -> None:
+        """FLAT is what keeps one age-restricted track in the result set from
+        raising for the whole search; the candidate is a link and resolves
+        processed. Both hold from the fast-ack shape (flat=True) too."""
+        asked: list[str] = []
+        requests: list[tuple[str, Any]] = []
+        answers = {
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,
+        }
+        with patch(
+            "src.youtube._extract_for_source",
+            new=self._extract(answers, asked, requests),
+        ):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+                flat=flat,
+            )
+
+        assert result.title == "XVI"
+        music = [(k, r) for k, r in requests if r.url == self._MUSIC_URL]
+        assert len(music) == 1
+        key, request = music[0]
+        assert request.opts is youtube._YTDL_FLAT_SEARCH_OPTS
+        assert key.endswith("|music")
+        candidate = [r for _k, r in requests if "kSAEcjWWuew" in r.url]
+        assert len(candidate) == 1
+        assert candidate[0].opts is youtube._YTDL_STREAM_SEARCH_OPTS
+
+    async def test_a_song_music_search_found_is_cached_under_the_ask(
+        self, mock_ctx: MagicMock, fake_redis: Any
+    ) -> None:
+        """The candidate's own entry is keyed by its watch URL, which a repeat of
+        the same ask never reads: without this every repeat pays the walled
+        search and music search again, for exactly the songs people replay."""
+        asked: list[str] = []
+        answers = {
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,
+        }
+        with patch(
+            "src.youtube._extract_for_source", new=self._extract(answers, asked)
+        ):
+            first = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+                redis=fake_redis,
+            )
+            asked.clear()
+            again = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+                redis=fake_redis,
+            )
+
+        assert asked == []
+        assert again.webpage_url == first.webpage_url
+        assert again.title == "XVI"
+        ttl = await fake_redis.ttl(youtube._source_cache_key("ytsearch:xvi akiaura"))
+        assert 0 < ttl <= youtube._YT_SOURCE_TTL
+
+    async def test_an_exhausted_ladder_resolves_what_music_search_found(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        asked: list[str] = []
+        answers = {
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,
+        }
+
+        with patch(
+            "src.youtube._extract_for_source", new=self._extract(answers, asked)
+        ):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+            )
+
+        assert result.title == "XVI"
+        assert result.duration == 244
+        # The ytsearch term first, then music search, then the candidate as a LINK.
+        assert asked == [
+            "ytsearch:xvi akiaura",
+            self._MUSIC_URL,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew",
+        ]
+
+    async def test_the_album_and_channel_entries_are_never_chosen(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """They are not `_type` "playlist", so select_search_entry would take one,
+        and queueing it plays nothing. The two tracks sit BEHIND them in the
+        fixture, so a filter that only skipped `_type` would return an album."""
+        asked: list[str] = []
+        with patch(
+            "src.youtube._extract_for_source",
+            new=self._extract({self._MUSIC_URL: self._MUSIC_RESULT}, asked),
+        ):
+            got = await _ytmusic_candidate_url("ytsearch:xvi akiaura")
+        assert got == "https://www.youtube.com/watch?v=kSAEcjWWuew"
+
+    async def test_a_result_holding_no_track_is_no_candidate(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        asked: list[str] = []
+        only_albums = {
+            "entries": [{"ie_key": "YoutubeTab", "id": "MPREb_x", "title": None}]
+        }
+        with patch(
+            "src.youtube._extract_for_source",
+            new=self._extract({self._MUSIC_URL: only_albums}, asked),
+        ):
+            assert await _ytmusic_candidate_url("ytsearch:xvi akiaura") is None
+
+    @pytest.mark.parametrize(
+        ("query", "title", "wanted"),
+        [
+            ("xvi akiaura", "XVI", True),
+            ("xvi drake", "Reflections - Drake's Head", True),
+            ("ytsearch:akiaura xvi", "akiaura, LONOWN, Sace - XVI", True),
+            # Live, 2026-10-06: the original is titled without its artist.
+            ("just your doll snow strippers", "Just Your Doll", True),
+            # Every title below is one music search really answered these with.
+            # The old one-shared-word gate took the first three: "song", "favorite"
+            # adjacent, and "999".
+            (
+                "zzzzqqqq no such song anywhere 98765",
+                "Listen from https://audiomack.com/ugobueze/song/ijere-mmanwu",
+                False,
+            ),
+            (
+                "my favourite song that does not exist",
+                "This Is Not The Song I Wrote (feat. Joey Dosik & Jacob Jeffries)",
+                False,
+            ),
+            ("the zzzqqq nonexistent track 999", "999 (feat. K9rdz21)", False),
+            # Three of four words shared, and every one of them a stopword: counted,
+            # they would carry the half on their own.
+            ("you and the night", "You And The Song", False),
+            ("zzzzqqqq no such song anywhere 98765", "Nursery Songs ", False),
+            ("u2", "Beautiful Day", False),  # no word long enough to carry a match
+            # What the floor is FOR: a two-letter word is shared by too much to
+            # mean anything, and matching on it plays the wrong artist entirely.
+            ("u2 akiaura", "U2 - With Or Without You", False),
+            ("xvi akiaura", None, False),  # an album page, were one to get this far
+            # Renditions the ask did not name: music search ranked these first.
+            (
+                "just your doll snow strippers",
+                "Snow Strippers  - Just Your Doll (karaoke)",
+                False,
+            ),
+            (
+                "just your doll snow strippers",
+                "NIGHTCORE - Snow Strippers - Just Your Doll",
+                False,
+            ),
+            (
+                "just your doll snow strippers",
+                "Snow Strippers - Live at Washington D.C [FULL SET | 1/8/26]",
+                False,
+            ),
+            # ...and one the ask did name.
+            (
+                "just your doll karaoke",
+                "Snow Strippers - Just Your Doll (karaoke)",
+                True,
+            ),
+        ],
+        ids=[
+            "short-word",
+            "across-punctuation",
+            "prefixed",
+            "title-without-artist",
+            "stopword-in-a-url",
+            "stopwords-only",
+            "one-of-three",
+            "only-stopwords-shared",
+            "plural-of-a-stopword",
+            "no-usable-word",
+            "short-word-is-not-a-match",
+            "titleless",
+            "karaoke",
+            "nightcore",
+            "live-set",
+            "rendition-asked-for",
+        ],
+    )
+    def test_a_candidate_has_to_share_a_word_with_the_ask(
+        self, query: str, title: Any, wanted: bool
+    ) -> None:
+        assert _music_candidate_matches(query, title) is wanted
+
+    async def test_an_unrelated_candidate_is_declined(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """Music search never answers with nothing, so "a candidate exists" cannot be
+        the test — the ask keeps the answer it earned instead of playing a stranger."""
+        asked: list[str] = []
+        # The title music search really answered this nonsense with. It shares
+        # "song" with the ask, which the one-shared-word gate accepted.
+        unrelated = {
+            "entries": [
+                {
+                    "ie_key": "Youtube",
+                    "id": "NHmXV8GXN4a",
+                    "title": "Listen from https://audiomack.com/ugobueze/song/ijere-mmanwu",
+                }
+            ]
+        }
+        with (
+            patch(
+                "src.youtube._extract_for_source",
+                new=self._extract(
+                    {
+                        "https://music.youtube.com/search?q=zzzzqqqq+no+such+song+anywhere+98765": unrelated
+                    },
+                    asked,
+                ),
+            ),
+            pytest.raises(Exception, match="Could not find song"),
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:zzzzqqqq no such song anywhere 98765",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+            )
+
+        # The candidate was never resolved — only the ytsearch term and the music ask.
+        assert asked == [
+            "ytsearch:zzzzqqqq no such song anywhere 98765",
+            "https://music.youtube.com/search?q=zzzzqqqq+no+such+song+anywhere+98765",
+        ]
+
+    @pytest.mark.parametrize(
+        ("expected", "kept"),
+        [
+            (244, True),
+            (244 + 10, True),
+            (244 + 11, False),
+            (244 - 11, False),
+            (None, True),
+        ],
+        ids=["exact", "at-tolerance", "too-long", "too-short", "no-length-known"],
+    )
+    async def test_a_candidate_of_the_wrong_length_is_declined(
+        self, mock_ctx: MagicMock, expected: Optional[int], kept: bool
+    ) -> None:
+        """Music search's flat entries carry no duration, so a Spotify ask's own
+        length is checked once the candidate has resolved. One that runs far from
+        it is a different recording, and the ask keeps the answer it earned."""
+        asked: list[str] = []
+        answers = {
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,  # 244 s
+        }
+        with patch(
+            "src.youtube._extract_for_source", new=self._extract(answers, asked)
+        ):
+            ask = YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+                expected_duration=expected,
+            )
+            if kept:
+                assert (await ask).title == "XVI"
+            else:
+                with pytest.raises(Exception, match="Couldn't find|Could not find"):
+                    await ask
+
+    async def test_a_link_that_finds_nothing_does_not_ask_music_search(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """A link named one video. A second opinion on another corpus would play
+        something the user did not ask for."""
+        asked: list[str] = []
+        with (
+            patch("src.youtube._extract_for_source", new=self._extract({}, asked)),
+            pytest.raises(Exception, match="Could not find song"),
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "https://www.youtube.com/watch?v=gone1234567",
+                query_source="link",
+                **_ANALYTICS,
+                user_input=None,
+            )
+
+        assert asked == ["https://www.youtube.com/watch?v=gone1234567"]
+
+    async def test_a_failing_fallback_raises_the_original_answer(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """An age-restricted candidate raises yt-dlp's cookies boilerplate, which
+        user_message shows verbatim for an `expected` error. The ask keeps the
+        answer it earned."""
+        asked: list[str] = []
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            asked.append(search)
+            if search == self._MUSIC_URL:
+                return self._MUSIC_RESULT
+            if search.startswith("https://www.youtube.com/watch"):
+                raise ExtractionError(
+                    "ERROR: [youtube] kSAEcjWWuew: Sign in to confirm your age. "
+                    "Use --cookies-from-browser",
+                    expected=True,
+                )
+            return None
+
+        with (
+            patch("src.youtube._extract_for_source", new=extract),
+            pytest.raises(Exception, match="Could not find song") as raised,
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+            )
+
+        assert "cookies" not in str(raised.value)
+
+    @pytest.mark.parametrize(
+        ("raised", "must_not_leak"),
+        [
+            (
+                ExtractionError(
+                    "ERROR: [youtube:music:search_url] Sign in to confirm you're not "
+                    "a bot. Use --cookies-from-browser",
+                    expected=True,
+                ),
+                "cookies",
+            ),
+            (
+                Exception(
+                    "This link isn't from a site I can play: "
+                    "https://music.youtube.com/search?q=xvi+akiaura"
+                ),
+                "music.youtube.com",
+            ),
+        ],
+        ids=["expected-extraction-error", "unsupported-url"],
+    )
+    async def test_a_failing_music_ask_keeps_the_original_answer(
+        self, mock_ctx: MagicMock, raised: Exception, must_not_leak: str
+    ) -> None:
+        """The music ask is a second extraction on an already-failing path, so it owns
+        a way to replace the answer the ask earned: an `expected` ExtractionError
+        reaches the user through user_message verbatim, and _extract_for_source's
+        unsupported branch names the internal search URL. Neither may be what a user
+        who typed a song name reads."""
+        asked: list[str] = []
+
+        async def extract(_key: Any, request: Any, search: str, **_kw: Any) -> Any:
+            asked.append(search)
+            if search == self._MUSIC_URL:
+                raise raised
+            return None
+
+        with (
+            patch("src.youtube._extract_for_source", new=extract),
+            pytest.raises(Exception, match="Could not find song") as caught,
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+            )
+
+        assert must_not_leak not in str(caught.value)
+        # The candidate was never reached, so the ask ends on its own miss.
+        assert asked == ["ytsearch:xvi akiaura", self._MUSIC_URL]
+
+    async def test_the_span_names_the_music_kind(self, mock_ctx: MagicMock) -> None:
+        asked: list[str] = []
+        answers = {
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,
+        }
+        span = MagicMock()
+        with (
+            patch("src.youtube._extract_for_source", new=self._extract(answers, asked)),
+            patch("src.youtube.trace.get_current_span", return_value=span),
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=None,
+            )
+
+        kinds = [
+            c.args[1]
+            for c in span.set_attribute.call_args_list
+            if c.args and c.args[0] == "ytdl.search_kind"
+        ]
+        assert kinds[-1] == "music"
+
+    @staticmethod
+    def _attributes(span: MagicMock, name: str) -> list[Any]:
+        return [
+            c.args[1]
+            for c in span.set_attribute.call_args_list
+            if c.args and c.args[0] == name
+        ]
+
+    @pytest.mark.parametrize(
+        "answers",
+        [
+            # The candidate is declined on length (a Spotify ask, 244 s vs 300 s).
+            {
+                _MUSIC_URL: _MUSIC_RESULT,
+                "https://www.youtube.com/watch?v=kSAEcjWWuew": _FOUND,
+            },
+            # Music search offered nothing that passes the gate.
+            {_MUSIC_URL: {"entries": []}},
+        ],
+        ids=["duration-declined", "no-candidate"],
+    )
+    async def test_a_fallback_that_finds_nothing_keeps_the_ladders_kind(
+        self, mock_ctx: MagicMock, answers: dict[str, Any]
+    ) -> None:
+        """`ytdl.search_kind` names the rung that answered. A fallback that did not
+        answer is recorded as an attempt, and the kind stays the ladder's."""
+        span = MagicMock()
+        with (
+            patch("src.youtube._extract_for_source", new=self._extract(answers, [])),
+            patch("src.youtube.trace.get_current_span", return_value=span),
+            pytest.raises(Exception, match="Could not find song"),
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input="xvi akiaura",
+                expected_duration=300,
+            )
+
+        assert self._attributes(span, "ytdl.search_kind")[-1] != "music"
+        assert self._attributes(span, "ytdl.music_fallback") == [True]
+
+    async def test_a_declined_music_answer_is_recorded_on_the_span(self) -> None:
+        span = MagicMock()
+        unrelated = {
+            "entries": [
+                {"ie_key": "Youtube", "id": "NHmXV8GXN4a", "title": "Unrelated"}
+            ]
+        }
+        with (
+            patch(
+                "src.youtube._extract_for_source",
+                new=self._extract({self._MUSIC_URL: unrelated}, []),
+            ),
+            patch("src.youtube.trace.get_current_span", return_value=span),
+        ):
+            assert await _ytmusic_candidate_url("ytsearch:xvi akiaura") is None
+
+        assert self._attributes(span, "ytdl.music_no_match") == [True]
+
+    @pytest.mark.parametrize(
+        "result",
+        [None, {"title": "a result with no entries"}, {"entries": None}],
+        ids=["no-result", "no-entries-key", "null-entries"],
+    )
+    async def test_a_music_answer_holding_nothing_is_no_candidate(
+        self, result: Optional[dict[str, Any]]
+    ) -> None:
+        with patch(
+            "src.youtube._extract_for_source",
+            new=self._extract({self._MUSIC_URL: result}, []),
+        ):
+            assert await _ytmusic_candidate_url("ytsearch:xvi akiaura") is None
+
+    async def test_a_null_entry_is_skipped_not_fatal(self) -> None:
+        """yt-dlp can emit a null entry; the track behind it is still the answer."""
+        result = {
+            "entries": [
+                None,
+                {"ie_key": "Youtube", "id": "kSAEcjWWuew", "title": "XVI"},
+            ]
+        }
+        with patch(
+            "src.youtube._extract_for_source",
+            new=self._extract({self._MUSIC_URL: result}, []),
+        ):
+            got = await _ytmusic_candidate_url("ytsearch:xvi akiaura")
+        assert got == "https://www.youtube.com/watch?v=kSAEcjWWuew"
+
+    @pytest.mark.parametrize("search", ["ytsearch:", "ytsearch5:   ", "  "])
+    async def test_an_empty_query_asks_nothing(self, search: str) -> None:
+        """`music.youtube.com/search?q=` with nothing after it is not a question."""
+        asked: list[str] = []
+        with patch("src.youtube._extract_for_source", new=self._extract({}, asked)):
+            assert await _ytmusic_candidate_url(search) is None
+        assert asked == []
+
+    async def test_an_empty_ladder_is_a_bug_not_a_miss(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        with (
+            patch("src.youtube._search_terms", return_value=[]),
+            pytest.raises(AssertionError, match="empty ladder"),
+        ):
+            await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input="xvi akiaura",
+            )
+
+    @pytest.mark.parametrize(
+        ("user_input", "needle"),
+        [
+            ("xvi akiaura", "xvi akiaura"),
+            # A Spotify collection item carries its link, never the generated term.
+            (
+                "https://open.spotify.com/playlist/37i9dQZF1DX0XUsuxWHRQd",
+                "https://open.spotify.com/playlist/37i9dQZF1DX0XUsuxWHRQd",
+            ),
+            (None, "ytsearch:xvi akiaura"),
+        ],
+        ids=["typed", "collection-link", "none-falls-back-to-the-ask"],
+    )
+    async def test_the_fallback_keeps_the_needle_remove_matches_on(
+        self, mock_ctx: MagicMock, user_input: Optional[str], needle: str
+    ) -> None:
+        """The candidate resolves as a watch URL, which nobody typed: `-remove`
+        matches `user_input`, so the queued song has to carry the ask's."""
+        answers = {
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,
+        }
+        with patch("src.youtube._extract_for_source", new=self._extract(answers, [])):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="search",
+                **_ANALYTICS,
+                user_input=user_input,
+            )
+
+        assert result.webpage_url == "https://www.youtube.com/watch?v=kSAEcjWWuew"
+        assert result.user_input == needle
+
+    async def test_an_empty_flat_search_is_not_asked_again_processed(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """An empty page is the search's whole answer, walled or genuine; the
+        processed path would re-send the same search POST and get it again."""
+        asked: list[str] = []
+        answers = {
+            'ytsearch:"GBAHS1600463"': {"entries": []},
+            "ytsearch3:xvi akiaura": {"entries": []},
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,
+        }
+        with patch(
+            "src.youtube._extract_for_source", new=self._extract(answers, asked)
+        ):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="spotify",
+                **_ANALYTICS,
+                user_input="xvi akiaura",
+                flat=True,
+                isrc="GBAHS1600463",
+                expected_duration=244,
+            )
+
+        assert result.title == "XVI"
+        assert asked == [
+            'ytsearch:"GBAHS1600463"',
+            "ytsearch3:xvi akiaura",
+            self._MUSIC_URL,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew",
+        ]
+
 
 class TestYTSourceUnifiedExtraction:
     """The unified single-extraction play path: one stream-opts yt-dlp call
@@ -1817,6 +2561,7 @@ class TestYTStream:
             before_options: str,
             options: str,
             codec: Optional[str] = None,
+            bitrate: Optional[int] = None,
         ) -> None:
             noop_ffmpeg_init(self)
             captured_options["options"] = options
@@ -1857,6 +2602,7 @@ class TestYTStream:
             before_options: str,
             options: str,
             codec: Optional[str] = None,
+            bitrate: Optional[int] = None,
         ) -> None:
             noop_ffmpeg_init(self)
             captured_options["options"] = options
@@ -3355,6 +4101,59 @@ class TestPrefetchStream:
         assert cached is None
 
 
+async def _stream_args(
+    *,
+    volume: float = 1.0,
+    loudness: LoudnessMode = LoudnessMode.OFF,
+    stderr: bytes = b"",
+    spawn: Optional[Callable[..., Awaitable[Any]]] = None,
+    **served: Any,
+) -> tuple[Optional[str], str]:
+    """The codec AND the output options yt_stream hands FFmpegOpusAudio for one
+    serve, with a loudness scan that prints `stderr` unless `spawn` answers.
+
+    Both, together, because they encode one invariant across two code paths:
+    ffmpeg REFUSES `-c:a copy` alongside any filtergraph. Capturing only the
+    codec is what let a mutation that always appends the volume filter survive
+    the whole suite.
+    """
+    captured: dict[str, Any] = {}
+
+    def capture_init(
+        self: Any,
+        url: str,
+        *,
+        codec: Optional[str] = None,
+        options: Optional[str] = None,
+        bitrate: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
+        noop_ffmpeg_init(self)
+        captured["codec"] = codec
+        captured["options"] = options or ""
+
+    _, default_spawn = TestMeasureLoudness._child(stderr=stderr)
+    # A remuxable YouTube serve, spelled out: opus, stereo, and one of the itags
+    # known to be 20ms-framed. Every clause of the gate is defeatable per test.
+    data = _fake_ytdl_data(
+        **{"acodec": "opus", "audio_channels": 2, "format_id": "251", **served}
+    )
+    with (
+        patch("src.youtube._ytdlp_extract", return_value=data),
+        patch("asyncio.create_subprocess_exec", new=spawn or default_spawn),
+        patch.object(discord.FFmpegOpusAudio, "__init__", new=capture_init),
+    ):
+        await YTDL.yt_stream(
+            QueueObject(
+                webpage_url="https://yt.com/v=x", title="Song", requester=MagicMock()
+            ),
+            AsyncMock(spec=discord.TextChannel),
+            volume=volume,
+            loudness=loudness,
+        )
+    return captured["codec"], captured["options"]
+
+
 class TestOpusPassthrough:
     """Discord speaks Opus and ~90% of what YouTube serves here already IS Opus, so
     the encoder was spending a full lossy generation to arrive at the same thing.
@@ -3362,55 +4161,9 @@ class TestOpusPassthrough:
     ('opus', 'libopus', 'copy') and to 'libopus' for everything else, INCLUDING None
     — so the gate is a plain codec string, and None is today's behavior."""
 
-    async def _ffmpeg_args(self, **data_overrides: Any) -> tuple[Optional[str], str]:
-        """The codec AND the output options yt_stream hands FFmpegOpusAudio.
-
-        Both, together, because they encode one invariant across two code paths:
-        ffmpeg REFUSES `-c:a copy` alongside any filtergraph. Capturing only the
-        codec is what let a mutation that always appends the volume filter survive
-        the whole suite.
-        """
-        captured: dict[str, Any] = {}
-
-        def capture_init(
-            self: Any,
-            url: str,
-            *,
-            codec: Optional[str] = None,
-            options: Optional[str] = None,
-            **kwargs: Any,
-        ) -> None:
-            noop_ffmpeg_init(self)
-            captured["codec"] = codec
-            captured["options"] = options or ""
-
-        volume = data_overrides.pop("volume", 1.0)
-        # A remuxable YouTube serve, spelled out: opus, stereo, and one of the itags
-        # known to be 20ms-framed. Every clause of the gate is defeatable per test.
-        data: dict[str, Any] = {
-            "acodec": "opus",
-            "audio_channels": 2,
-            "format_id": "251",
-        }
-        data.update(data_overrides)
-        with (
-            patch("src.youtube._ytdlp_extract", return_value=_fake_ytdl_data(**data)),
-            patch.object(discord.FFmpegOpusAudio, "__init__", new=capture_init),
-        ):
-            await YTDL.yt_stream(
-                QueueObject(
-                    webpage_url="https://yt.com/v=x",
-                    title="Song",
-                    requester=MagicMock(),
-                ),
-                AsyncMock(spec=discord.TextChannel),
-                volume=volume,
-            )
-        return captured["codec"], captured["options"]
-
     async def _codec(self, **data_overrides: Any) -> Optional[str]:
         """The codec yt_stream hands FFmpegOpusAudio for this serve."""
-        codec, _ = await self._ffmpeg_args(**data_overrides)
+        codec, _ = await _stream_args(**data_overrides)
         return codec
 
     async def test_an_opus_serve_is_remuxed(self) -> None:
@@ -3433,7 +4186,7 @@ class TestOpusPassthrough:
         ffmpeg exits 234 with zero bytes and the player reports a refused stream.
         """
         with patch("src.youtube._audio_filters", return_value=["dynaudnorm"]):
-            codec, options = await self._ffmpeg_args()
+            codec, options = await _stream_args()
         assert codec is None
         assert "-filter:a dynaudnorm" in options
 
@@ -3441,7 +4194,7 @@ class TestOpusPassthrough:
         """One -filter:a, comma-separated — a second flag would silently replace
         the first rather than adding to it."""
         with patch("src.youtube._audio_filters", return_value=["volume=0.5", "anull"]):
-            _, options = await self._ffmpeg_args()
+            _, options = await _stream_args()
         assert options.count("-filter:a") == 1
         assert "-filter:a volume=0.5,anull" in options
 
@@ -3477,6 +4230,38 @@ class TestOpusPassthrough:
         """
         assert await self._codec(format_id="http_opus_0_0") is None
 
+    @pytest.mark.parametrize("format_id", ["251-23", "250-0", "249-7", "251-104"])
+    async def test_one_track_of_a_multi_track_video_is_remuxed(
+        self, format_id: str
+    ) -> None:
+        """A video with dubbed audio numbers its tracks, and the format id of the
+        one served is the itag plus that number. The encode is the itag's own:
+        measured 20 ms on every packet of 249-N, 250-N and 251-N across four videos.
+        See docs/ARCHITECTURE.md#audio-pipeline."""
+        assert await self._codec(format_id=format_id) == "copy"
+
+    @pytest.mark.parametrize(
+        "format_id",
+        [
+            # A different encode of the itag, whose framing nobody has measured.
+            "251-drc",
+            "251-drc-3",
+            "251-3-drc",
+            # Not an itag and a track number.
+            "251-",
+            "-251",
+            "251-x",
+            "251 ",
+            "2510",
+            "774-3",
+            # Decimal digits str.isdigit() admits and no itag is.
+            "251-\u0663",
+            "\u0662\u0665\u0661",
+        ],
+    )
+    async def test_any_other_suffix_is_encoded(self, format_id: str) -> None:
+        assert await self._codec(format_id=format_id) is None
+
     async def test_the_volume_filter_and_the_copy_codec_are_mutually_exclusive(
         self,
     ) -> None:
@@ -3485,7 +4270,7 @@ class TestOpusPassthrough:
         the player would blame YouTube and burn the whole retry budget for it.
         """
         for volume in (1.0, 0.5, 2.0):
-            codec, options = await self._ffmpeg_args(volume=volume)
+            codec, options = await _stream_args(volume=volume)
             assert codec != "copy" or "-filter:a" not in options, (
                 f"volume={volume} produced codec={codec!r} options={options!r}"
             )
@@ -3600,6 +4385,7 @@ class TestYTStreamInterjectionFlags:
             before_options: Optional[str],
             options: Optional[str],
             codec: Optional[str] = None,
+            bitrate: Optional[int] = None,
         ) -> None:
             noop_ffmpeg_init(self)
             captured_options["before_options"] = before_options
@@ -3974,6 +4760,20 @@ class TestSearchEntryPicker:
         ]
         chosen = select_search_entry(cast(Any, entries), expected_duration=233)
         assert chosen is not None and chosen.get("id") == "a"
+
+    def test_the_tie_window_leaves_the_ranking_in_charge_of_a_near_miss(self) -> None:
+        """What `_DURATION_TIE_SECS` is FOR: a few seconds of arithmetic must not
+        override YouTube's own ranking, because a master and its remaster differ by
+        more than the ranking does. Here the ranked entry is 4 s out and the one
+        behind it is exact, and the ranked one still wins — narrowing the window to
+        an exact match would silently change which recording plays."""
+        entries = [
+            {"_type": "video", "id": "ranked", "duration": 237, "url": "https://r"},
+            {"_type": "video", "id": "exact", "duration": 233, "url": "https://e"},
+        ]
+        assert youtube._DURATION_TIE_SECS == 5
+        chosen = select_search_entry(cast(Any, entries), expected_duration=233)
+        assert chosen is not None and chosen.get("id") == "ranked"
 
 
 class TestSearchTerms:
@@ -4444,7 +5244,7 @@ class TestTheStreamWarmIsSharedNotAwaited:
                     fake_redis, "ytdl:stream:https://yt.com/v=spanned", data
                 )
             release.set()
-            assert await warm is True
+            assert await warm is StreamProbe.PLAYABLE
 
         spans = {span.name: span for span in exporter.get_finished_spans()}
         assert "ytdl.stream_probe" not in (spans["ytdl.yt_source"].attributes or {})
@@ -6639,3 +7439,2080 @@ class TestYtPlaylistProgress:
 
         assert seen == [(0, 1671), (25, None)]
         assert youtube._PROGRESS_SUBSCRIBERS == {}
+
+
+class TestEbur128Summary:
+    """ffmpeg prints the summary once, at info level, after the stream ends."""
+
+    _CAPTURED = (
+        "[Parsed_ebur128_0 @ 0x14f6069b0] Summary:\n"
+        "\n"
+        "  Integrated loudness:\n"
+        "    I:         -19.7 LUFS\n"
+        "    Threshold: -30.4 LUFS\n"
+        "\n"
+        "  Loudness range:\n"
+        "    LRA:         8.2 LU\n"
+        "    Threshold: -34.6 LUFS\n"
+        "    LRA low:   -25.1 LUFS\n"
+        "    LRA high:  -16.9 LUFS\n"
+        "\n"
+        "  True peak:\n"
+        "    Peak:       -3.8 dBFS\n"
+    )
+
+    def test_the_captured_block_parses(self) -> None:
+        assert parse_ebur128_summary(self._CAPTURED) == Loudness(i=-19.7, peak=-3.8)
+
+    def test_nothing_printed_is_not_a_level(self) -> None:
+        assert parse_ebur128_summary("") is None
+
+    def test_a_half_written_summary_is_not_a_level(self) -> None:
+        """What a scan killed mid-stream leaves behind."""
+        assert parse_ebur128_summary("    I:         -19.7 LUFS\n") is None
+
+    def test_a_number_the_pattern_accepts_and_float_refuses_is_not_a_level(
+        self,
+    ) -> None:
+        """`[\\d.]+` admits `-.` and `1.2.3`, which float() refuses. A level is an
+        improvement to a play, so an unreadable one plays at its own."""
+        for value in ("-.", "1.2.3", ".."):
+            summary = f"  I:  {value} LUFS\n  Peak:  -3.0 dBFS\n"
+            assert youtube._LOUDNESS_LINE.findall(summary)[0] == ("I", value)
+            assert parse_ebur128_summary(summary) is None
+
+    def test_the_last_match_wins_so_the_summary_beats_the_frames(self) -> None:
+        """`framelog=info` prints the same two words per frame and the summary LAST.
+        The pick is a dict comprehension, which keeps the last of a repeated key."""
+        summary = (
+            "  I:  -30.0 LUFS\n  Peak:  -20.0 dBFS\n"
+            "  I:  -14.1 LUFS\n  Peak:   -0.9 dBFS\n"
+        )
+        assert parse_ebur128_summary(summary) == Loudness(i=-14.1, peak=-0.9)
+
+    def test_the_per_frame_log_is_not_mistaken_for_the_summary(self) -> None:
+        """`framelog=quiet` suppresses it, but the words are the same, and a
+        per-frame M/I line is an instantaneous reading rather than the whole song."""
+        frame = "[Parsed_ebur128_0 @ 0x1] t: 1.9 TARGET:-23 M: -22.0 S: -22.5 I: -21.9 LUFS  LRA: 0.9 LU"
+        assert parse_ebur128_summary(frame) is None
+
+
+# What ffmpeg prints for one measured song: TestEbur128Summary's captured summary.
+_SUMMARY = TestEbur128Summary._CAPTURED.encode()
+
+
+def _refusing(why: str) -> Callable[..., Awaitable[Any]]:
+    """A stand-in that fails the test if called: `why` it must not run."""
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(why)
+
+    return refuse
+
+
+class TestNormalizeGain:
+    """The gain that puts a song on the target, and the clamp that keeps a field
+    recording from being amplified into the room."""
+
+    def test_a_song_on_the_target_is_not_moved(self) -> None:
+        assert normalize_gain_db(_LOUDNESS_TARGET_LUFS) == 0.0
+
+    def test_a_quiet_song_is_raised(self) -> None:
+        assert normalize_gain_db(-19.7) == pytest.approx(5.7)
+
+    def test_a_loud_song_is_lowered(self) -> None:
+        assert normalize_gain_db(-8.0) == pytest.approx(-6.0)
+
+    def test_the_clamp_is_twenty_down_and_twelve_up(self) -> None:
+        """Asserting against the constant itself passes for any value, and these two
+        bound how far a mastering error can move a room."""
+        assert _LOUDNESS_GAIN_CLAMP_DB == (-20.0, 12.0)
+
+    def test_a_silent_recording_is_clamped(self) -> None:
+        assert normalize_gain_db(-60.0) == (_LOUDNESS_GAIN_CLAMP_DB[1])
+
+    def test_a_mastering_error_is_clamped_the_other_way(self) -> None:
+        assert normalize_gain_db(6.0) == (_LOUDNESS_GAIN_CLAMP_DB[0])
+
+
+class TestLoudnessFilters:
+    """What each mode contributes to the chain, and in what order. The order is the
+    invariant: a ceiling has to apply to the signal the listener receives."""
+
+    def test_off_emits_nothing_so_the_copy_path_survives(self) -> None:
+        """The only mode that can stay bit-exact: any filtergraph refuses
+        `-c:a copy`, so OFF has to produce an EMPTY list, not a no-op filter."""
+        assert _audio_filters(1.0, LoudnessMode.OFF, None) == []
+
+    def test_peak_is_the_limiter_alone(self) -> None:
+        assert _audio_filters(1.0, LoudnessMode.PEAK, None) == [_PEAK_LIMITER]
+
+    def test_peak_ignores_a_gain_it_was_handed(self) -> None:
+        """A measured gain belongs to NORMALIZE. PEAK caps peaks and moves nothing."""
+        assert _audio_filters(1.0, LoudnessMode.PEAK, -6.0) == [_PEAK_LIMITER]
+
+    def test_normalize_is_the_gain_then_the_ceiling(self) -> None:
+        assert _audio_filters(1.0, LoudnessMode.NORMALIZE, -6.0) == [
+            "volume=-6.0dB",
+            _PEAK_LIMITER,
+        ]
+
+    def test_volume_leads_the_chain(self) -> None:
+        """A guild at 200% is capped AFTER its gain, or the ceiling describes a
+        signal nobody receives."""
+        assert _audio_filters(2.0, LoudnessMode.NORMALIZE, 3.0) == [
+            "volume=2.0",
+            "volume=3.0dB",
+            _PEAK_LIMITER,
+        ]
+
+    def test_normalize_without_a_measurement_still_takes_the_ceiling(self) -> None:
+        """A scan that failed or timed out leaves the song at its own level rather
+        than unplayed."""
+        assert _audio_filters(1.0, LoudnessMode.NORMALIZE, None) == [_PEAK_LIMITER]
+
+    def test_the_limiter_disables_auto_levelling(self) -> None:
+        """alimiter auto-levels its output by default, which would RAISE a quiet
+        song — the opposite of the setting's purpose. `latency=1` is what keeps it
+        transparent below the ceiling instead of shifting every sample by its 5 ms
+        lookahead; the ffmpeg tier measures both halves."""
+        assert "level=disabled" in _PEAK_LIMITER
+        assert "latency=1" in _PEAK_LIMITER
+
+
+class _ScanChild:
+    """ffmpeg as a scan drives it: stderr that reaches EOF when the child ends, a
+    SIGINT that ends it having printed `on_stop` (or is ignored when that is None),
+    and a kill that ends it having printed nothing. A `piped` child reads stdin and
+    ends when that closes, as the real one does; `hangs` never ends on its own."""
+
+    def __init__(
+        self,
+        stderr: bytes = b"",
+        *,
+        hangs: bool = False,
+        piped: bool = False,
+        on_stop: Optional[bytes] = None,
+        signals_to_stop: int = 1,
+    ) -> None:
+        self.returncode: Optional[int] = None
+        self.printed = stderr
+        self.on_stop = on_stop
+        self.signals_to_stop = signals_to_stop
+        self.ended = asyncio.Event()
+        if not hangs and not piped:
+            self.ended.set()
+        self.stdin: Any = (
+            _Stdin(on_close=None if hangs else self.ended.set) if piped else None
+        )
+        # (argv, kwargs) of every spawn that answered with this child.
+        self.spawns: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self.stderr = MagicMock()
+        self.stderr.read = self._read
+        self.stderr.readline = self._readline
+        self.kill = MagicMock(side_effect=self._killed)
+        self.send_signal = MagicMock(side_effect=self._signalled)
+        # What readline() has handed out; read() returns the rest.
+        self.consumed = 0
+
+    async def _read(self) -> bytes:
+        await self.ended.wait()
+        return self.printed[self.consumed :]
+
+    async def _readline(self) -> bytes:
+        """The input header is printed before any audio is read, so a line that is
+        there already is handed out before the child ends."""
+        if b"\n" not in self.printed[self.consumed :]:
+            await self.ended.wait()
+        end = self.printed.find(b"\n", self.consumed)
+        end = len(self.printed) if end < 0 else end + 1
+        line = self.printed[self.consumed : end]
+        self.consumed = end
+        return line
+
+    async def wait(self) -> int:
+        await self.ended.wait()
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def _killed(self) -> None:
+        self.returncode = -9
+        self.printed = b""
+        self.ended.set()
+
+    def _signalled(self, _signal: int) -> None:
+        self.signals_to_stop -= 1
+        if self.on_stop is not None and self.signals_to_stop <= 0:
+            self.printed = self.on_stop
+            self.returncode = 255
+            self.ended.set()
+
+    def spawner(self) -> Callable[..., Awaitable[_ScanChild]]:
+        """The create_subprocess_exec that answers with this child."""
+
+        async def spawn(*args: Any, **kwargs: Any) -> _ScanChild:
+            self.spawns.append((args, kwargs))
+            return self
+
+        return spawn
+
+    @property
+    def argv(self) -> list[Any]:
+        """What the last spawn asked ffmpeg to run."""
+        return list(self.spawns[-1][0])
+
+
+class TestMeasureLoudness:
+    """The one thing between a normalizing guild's first play of a song and its
+    audio. Bounded, cached for a month, and killed by a cancellation — the prefetch
+    this runs inside is cancelled by every bulk queue mutation."""
+
+    _URL = "https://yt.com/watch?v=loud"
+
+    @staticmethod
+    def _child(
+        *,
+        stderr: bytes = b"",
+        hangs: bool = False,
+        on_stop: Optional[bytes] = None,
+        signals_to_stop: int = 1,
+    ) -> tuple[Any, Callable[..., Awaitable[Any]]]:
+        """A stand-in for the ffmpeg child, and the create_subprocess_exec that
+        answers with it."""
+        process = _ScanChild(
+            stderr, hangs=hangs, on_stop=on_stop, signals_to_stop=signals_to_stop
+        )
+        return process, process.spawner()
+
+    async def test_a_scan_measures_and_caches(self, fake_redis: Any) -> None:
+        _, spawn = self._child(stderr=_SUMMARY)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            measured = await measure_loudness("https://cdn/a", self._URL, fake_redis)
+
+        assert measured == Loudness(i=-19.7, peak=-3.8)
+        assert await fake_redis.get(_loudness_cache_key(self._URL)) is not None
+
+    async def test_a_measured_level_lives_a_month(self, fake_redis: Any) -> None:
+        """Documented as "remembers the answer for a month". A regression to a day
+        turns a normalizing guild's cached play into a daily re-scan and a daily
+        extra fetch of the song."""
+        _, spawn = self._child(stderr=_SUMMARY)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            await measure_loudness("https://cdn/a", self._URL, fake_redis)
+
+        ttl = await fake_redis.ttl(_loudness_cache_key(self._URL))
+        assert youtube._LOUDNESS_TTL == 30 * 86400
+        assert youtube._LOUDNESS_TTL - 10 <= ttl <= youtube._LOUDNESS_TTL
+
+    async def test_a_cache_hit_spawns_nothing(self, fake_redis: Any) -> None:
+        """The whole point of the cache: a song measured once never pays again, so a
+        replay and a second guild both start immediately."""
+        await cache_set(
+            fake_redis, _loudness_cache_key(self._URL), {"i": -12.5, "peak": -1.2}, 60
+        )
+
+        refuse = _refusing("spawned ffmpeg for a song already measured")
+
+        with patch("asyncio.create_subprocess_exec", new=refuse):
+            measured = await measure_loudness("https://cdn/a", self._URL, fake_redis)
+
+        assert measured == Loudness(i=-12.5, peak=-1.2)
+
+    async def test_an_unreadable_cache_entry_is_re_measured(
+        self, fake_redis: Any
+    ) -> None:
+        await cache_set(
+            fake_redis, _loudness_cache_key(self._URL), {"i": "loud", "peak": -1.0}, 60
+        )
+        _, spawn = self._child(stderr=_SUMMARY)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            measured = await measure_loudness("https://cdn/a", self._URL, fake_redis)
+
+        assert measured == Loudness(i=-19.7, peak=-3.8)
+
+    async def test_a_child_that_ignores_the_stop_is_killed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A dead child left behind holds a CDN connection open for the life of the
+        process."""
+        monkeypatch.setattr(youtube, "_SCAN_DEADLINE_SECS", 0.01)
+        monkeypatch.setattr(youtube, "_SCAN_STOP_GRACE_SECS", 0.01)
+        process, spawn = self._child(hangs=True)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            measured = await asyncio.wait_for(
+                measure_loudness("https://cdn/a", self._URL, None), 5
+            )
+
+        assert measured is None
+        assert process.send_signal.call_args_list == [call(signal.SIGINT)] * 2
+        process.kill.assert_called_once()
+
+    async def test_a_cancelled_caller_leaves_the_scan_to_finish_and_cache(
+        self, fake_redis: Any
+    ) -> None:
+        """Every bulk queue mutation cancels the prefetch this runs inside. The scan
+        it started is the one the next play, or another guild, is waiting on."""
+        process, spawn = self._child(stderr=_SUMMARY, hangs=True)
+        release = process.ended
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            task = asyncio.ensure_future(
+                measure_loudness("https://cdn/a", self._URL, fake_redis)
+            )
+            await settle()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            job = youtube._INFLIGHT_SCANS[_loudness_cache_key(self._URL)]
+            release.set()
+            assert await job == Loudness(i=-19.7, peak=-3.8)
+
+        process.kill.assert_not_called()
+        assert await fake_redis.get(_loudness_cache_key(self._URL)) is not None
+        assert not youtube._INFLIGHT_SCANS
+
+    async def test_callers_of_one_song_share_one_scan(self, fake_redis: Any) -> None:
+        """Two guilds missing the cache together, or a warm and the play it ran
+        ahead of: one fetch of the song, one answer for both."""
+        process, spawn = self._child(stderr=_SUMMARY, hangs=True)
+        release = process.ended
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            first = asyncio.ensure_future(
+                measure_loudness("https://cdn/a", self._URL, fake_redis)
+            )
+            second = asyncio.ensure_future(
+                measure_loudness("https://cdn/b", self._URL, fake_redis)
+            )
+            await settle()
+            release.set()
+            results = await asyncio.gather(first, second)
+
+        assert len(process.spawns) == 1
+        assert results == [Loudness(i=-19.7, peak=-3.8)] * 2
+
+    async def test_a_caller_that_stops_waiting_plays_without_and_the_scan_caches(
+        self, fake_redis: Any
+    ) -> None:
+        """`wait` bounds the silence before a play, not the scan: what the scan
+        measures after the song started is there for its next play."""
+        process, spawn = self._child(stderr=_SUMMARY, hangs=True)
+        release = process.ended
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            assert (
+                await measure_loudness(
+                    "https://cdn/a", self._URL, fake_redis, wait=0.01
+                )
+                is None
+            )
+            release.set()
+            await youtube._INFLIGHT_SCANS[_loudness_cache_key(self._URL)]
+
+        assert orjson.loads(await fake_redis.get(_loudness_cache_key(self._URL))) == {
+            "i": -19.7,
+            "peak": -3.8,
+        }
+
+    async def test_a_scan_cancelled_at_shutdown_kills_its_child(self) -> None:
+        """The one cancellation that reaches the scan itself. Its caller was not
+        cancelled, so it is answered "no level" rather than a CancelledError it
+        would read as its own."""
+        process, spawn = self._child(hangs=True)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            caller = asyncio.ensure_future(
+                measure_loudness("https://cdn/a", self._URL, None)
+            )
+            await settle()
+            youtube._INFLIGHT_SCANS[_loudness_cache_key(self._URL)].cancel()
+            assert await caller is None
+
+        process.kill.assert_called_once()
+
+    async def test_no_more_than_two_scans_run_at_once(self) -> None:
+        """A long scan keeps about two cores busy; eight at once saturated a
+        twelve-core host and every one of them missed its bound."""
+        assert youtube._SCAN_CONCURRENCY == 2
+        process, spawn = self._child(stderr=_SUMMARY, hangs=True)
+        release = process.ended
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            songs = [
+                asyncio.ensure_future(
+                    measure_loudness(
+                        "https://cdn/a", f"{self._URL}{n}", None, duration=240
+                    )
+                )
+                for n in range(3)
+            ]
+            await settle()
+            assert len(process.spawns) == 2
+            release.set()
+            results = await asyncio.gather(*songs)
+
+        assert len(process.spawns) == 3
+        assert all(r == Loudness(i=-19.7, peak=-3.8) for r in results)
+
+    def test_the_bound_is_rebuilt_for_a_new_loop(self) -> None:
+        """A Semaphore binds to the first loop that waits on it, and the bot's loop
+        is not the first one a process (or a test run) creates."""
+
+        async def grab() -> asyncio.Semaphore:
+            return youtube._scan_slot()
+
+        first, second = asyncio.run(grab()), asyncio.run(grab())
+        assert first is not second
+
+    async def test_a_cancelled_scan_gives_its_slot_back(self) -> None:
+        process, spawn = self._child(hangs=True)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            for n in range(youtube._SCAN_CONCURRENCY):
+                asyncio.ensure_future(
+                    measure_loudness("https://cdn/a", f"{self._URL}{n}", None)
+                )
+            await settle()
+            for job in list(youtube._INFLIGHT_SCANS.values()):
+                job.cancel()
+            await settle()
+            assert not youtube._scan_slot().locked()
+
+        assert len(process.spawns) == youtube._SCAN_CONCURRENCY
+
+    @staticmethod
+    def _printed(covered: str) -> bytes:
+        """A summary and the closing progress line that says how much was read."""
+        return (
+            TestEbur128Summary._CAPTURED + f"size=N/A time={covered} bitrate=N/A\n"
+        ).encode()
+
+    async def test_a_scan_reads_at_most_twenty_minutes(self) -> None:
+        """Measured on nine 43-150 minute recordings, a 20-minute prefix landed
+        within 1.1 LU of the whole; reading more is bytes and CPU for nothing."""
+        assert youtube._SCAN_MAX_AUDIO_SECS == 1200.0
+        process, spawn = self._child(stderr=self._printed("00:04:00.00"))
+
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            await measure_loudness("https://cdn/a", self._URL, None, duration=240)
+
+        argv = process.argv
+        assert argv[argv.index("-t") + 1] == "1200"
+        assert argv.index("-t") < argv.index("-i")
+
+    async def test_a_song_within_the_cap_is_a_whole_reading(
+        self, fake_redis: Any
+    ) -> None:
+        _, spawn = self._child(stderr=self._printed("00:04:00.00"))
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            measured = await measure_loudness(
+                "https://cdn/a", self._URL, fake_redis, duration=240
+            )
+
+        assert measured == Loudness(i=-19.7, peak=-3.8)
+        stored = orjson.loads(await fake_redis.get(_loudness_cache_key(self._URL)))
+        assert stored == {"i": -19.7, "peak": -3.8}
+
+    async def test_a_long_song_is_cached_as_its_prefix_for_a_month(
+        self, fake_redis: Any
+    ) -> None:
+        """Every re-scan would read the same twenty minutes, so the prefix is the
+        song's level, not a reading to retry."""
+        _, spawn = self._child(stderr=self._printed("00:20:00.02"))
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            measured = await measure_loudness(
+                "https://cdn/a", self._URL, fake_redis, duration=5400
+            )
+
+        assert measured == Loudness(i=-19.7, peak=-3.8, covered_secs=1200.02)
+        key = _loudness_cache_key(self._URL)
+        assert orjson.loads(await fake_redis.get(key)) == {
+            "i": -19.7,
+            "peak": -3.8,
+            "covered": 1200.02,
+        }
+        assert await fake_redis.ttl(key) > youtube._LOUDNESS_UNMEASURED_TTL
+
+    async def test_a_cached_prefix_reads_back_with_its_coverage(
+        self, fake_redis: Any
+    ) -> None:
+        await cache_set(
+            fake_redis,
+            _loudness_cache_key(self._URL),
+            {"i": -12.5, "peak": -1.2, "covered": 1200.0},
+            60,
+        )
+        assert await measure_loudness(
+            "https://cdn/a", self._URL, fake_redis
+        ) == Loudness(i=-12.5, peak=-1.2, covered_secs=1200.0)
+
+    async def test_a_scan_stopped_at_its_deadline_keeps_ten_minutes_for_an_hour(
+        self, fake_redis: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A slow fetch: SIGINT makes ffmpeg print the summary of what it read.
+        Ten minutes of a long recording landed within 2.5 LU of the whole, against
+        up to 9.8 off target unmeasured — but a faster fetch would read more, so
+        it is retried within the hour."""
+        assert youtube._PARTIAL_MIN_SECS == 600.0
+        monkeypatch.setattr(youtube, "_SCAN_DEADLINE_SECS", 0.01)
+        process, spawn = self._child(hangs=True, on_stop=self._printed("00:12:00.00"))
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            measured = await measure_loudness(
+                "https://cdn/a", self._URL, fake_redis, duration=5400
+            )
+
+        assert measured == Loudness(i=-19.7, peak=-3.8, covered_secs=720.0)
+        process.send_signal.assert_called_once_with(signal.SIGINT)
+        process.kill.assert_not_called()
+        key = _loudness_cache_key(self._URL)
+        assert orjson.loads(await fake_redis.get(key))["covered"] == 720.0
+        assert await fake_redis.ttl(key) == youtube._LOUDNESS_UNMEASURED_TTL
+
+    async def test_a_fetch_blocked_on_the_network_takes_a_second_signal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ffmpeg reads the first SIGINT between packets, and one stalled inside a
+        read never gets there; the ffmpeg tier measures it on the real binary."""
+        monkeypatch.setattr(youtube, "_SCAN_DEADLINE_SECS", 0.01)
+        process, spawn = self._child(
+            hangs=True, on_stop=self._printed("00:12:00.00"), signals_to_stop=2
+        )
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            measured = await measure_loudness(
+                "https://cdn/a", self._URL, None, duration=5400
+            )
+
+        assert measured is not None and measured.covered_secs == 720.0
+        assert process.send_signal.call_count == 2
+        process.kill.assert_not_called()
+
+    async def test_a_source_ffmpeg_finds_endless_is_stopped_before_its_audio(
+        self, fake_redis: Any
+    ) -> None:
+        """No duration from yt-dlp: the header decides, and `Duration: N/A` is a
+        radio stream the scan would otherwise read for its whole deadline."""
+        process, spawn = self._child(
+            stderr=b"Input #0, mp3\n  Duration: N/A, start: 0.000000\n", hangs=True
+        )
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            assert (
+                await asyncio.wait_for(
+                    measure_loudness("https://cdn/a", self._URL, fake_redis), 1
+                )
+                is None
+            )
+
+        process.kill.assert_called_once()
+        assert orjson.loads(await fake_redis.get(_loudness_cache_key(self._URL))) == {
+            "unmeasured": True
+        }
+
+    async def test_a_song_with_a_known_duration_is_not_held_to_the_header(
+        self,
+    ) -> None:
+        """The check costs nothing, but a source yt-dlp gave a duration has
+        already said it ends."""
+        _, spawn = self._child(stderr=b"  Duration: N/A\n" + _SUMMARY)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            assert await measure_loudness(
+                "https://cdn/a", self._URL, None, duration=240
+            ) == Loudness(i=-19.7, peak=-3.8)
+
+    @pytest.mark.parametrize("covered", ["00:09:59.00", None])
+    async def test_a_stopped_scan_short_of_ten_minutes_is_not_a_level(
+        self,
+        fake_redis: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        covered: Optional[str],
+    ) -> None:
+        """Five minutes of a long recording sat up to 2.9 LU off the whole, and a
+        reading that does not say how much it covered covers nothing provable."""
+        monkeypatch.setattr(youtube, "_SCAN_DEADLINE_SECS", 0.01)
+        printed = self._printed(covered) if covered else _SUMMARY
+        _, spawn = self._child(hangs=True, on_stop=printed)
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            assert (
+                await measure_loudness(
+                    "https://cdn/a", self._URL, fake_redis, duration=5400
+                )
+                is None
+            )
+
+        key = _loudness_cache_key(self._URL)
+        assert orjson.loads(await fake_redis.get(key)) == {"unmeasured": True}
+
+    async def test_a_scan_that_printed_no_summary_is_not_a_level(self) -> None:
+        _, spawn = self._child(stderr=b"ffmpeg: Server returned 403 Forbidden\n")
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            assert await measure_loudness("https://cdn/a", self._URL, None) is None
+
+    async def test_the_scan_suppresses_the_progress_line(self) -> None:
+        """ffmpeg's progress line is carriage-returned, and the summary pattern is
+        anchored per line. `-nostats` is what keeps the two from meeting."""
+        process, spawn = self._child(stderr=_SUMMARY)
+
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            await measure_loudness("https://cdn/a", self._URL, None)
+
+        assert "-nostats" in process.argv
+        assert "-reconnect_on_http_error" in process.argv
+
+    async def test_the_scan_reads_sample_peak(self) -> None:
+        """Sample peak is the one alimiter holds the ceiling on, and asking for it
+        costs what asking for no peak costs — `peak=true` is four times the scan."""
+        process, spawn = self._child(stderr=_SUMMARY)
+
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            await measure_loudness("https://cdn/a", self._URL, None)
+
+        assert "ebur128=framelog=quiet:peak=sample" in process.argv
+
+    @pytest.mark.parametrize(
+        ("kind", "kwargs"),
+        [("no summary", {"stderr": b"nothing useful\n"}), ("timeout", {"hangs": True})],
+    )
+    async def test_a_scan_that_measured_nothing_is_remembered_briefly(
+        self, fake_redis: Any, kind: str, kwargs: dict[str, Any]
+    ) -> None:
+        """Otherwise the whole timeout is spent again on every play of a song the
+        knob cannot cover, and it never yields a level."""
+        _, spawn = self._child(**kwargs)
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch.object(youtube, "_SCAN_DEADLINE_SECS", 0.01),
+            patch.object(youtube, "_SCAN_STOP_GRACE_SECS", 0.01),
+        ):
+            assert (
+                await measure_loudness("https://cdn/a", self._URL, fake_redis) is None
+            )
+
+        key = _loudness_cache_key(self._URL)
+        assert orjson.loads(await fake_redis.get(key)) == {"unmeasured": True}
+        assert await fake_redis.ttl(key) == youtube._LOUDNESS_UNMEASURED_TTL
+
+    async def test_a_remembered_failure_spawns_nothing(self, fake_redis: Any) -> None:
+        await cache_set(
+            fake_redis, _loudness_cache_key(self._URL), {"unmeasured": True}, 60
+        )
+
+        refuse = _refusing("re-scanned a song that already measured nothing")
+
+        with patch("asyncio.create_subprocess_exec", new=refuse):
+            assert (
+                await measure_loudness("https://cdn/a", self._URL, fake_redis) is None
+            )
+
+    async def test_a_missing_ffmpeg_is_not_a_failed_play(self) -> None:
+        """A level is an improvement to a play, not a precondition for one."""
+
+        async def missing(*_args: Any, **_kwargs: Any) -> Any:
+            raise FileNotFoundError(2, "No such file or directory: 'ffmpeg'")
+
+        with patch("asyncio.create_subprocess_exec", new=missing):
+            assert await measure_loudness("https://cdn/a", self._URL, None) is None
+
+
+class TestScanCoveredSecs:
+    """How much audio a scan read, which decides whether a cut-short one counts."""
+
+    def test_the_closing_line_is_read(self) -> None:
+        assert (
+            youtube._scan_covered_secs("size=N/A time=01:02:03.50 bitrate=N/A")
+            == 3723.5
+        )
+
+    def test_the_last_line_wins(self) -> None:
+        printed = "time=00:00:01.00\nsize=N/A time=00:20:00.00 bitrate=N/A\n"
+        assert youtube._scan_covered_secs(printed) == 1200.0
+
+    def test_nothing_printed_is_nothing_known(self) -> None:
+        assert youtube._scan_covered_secs("I: -14.0 LUFS") is None
+
+
+def _googlevideo(clen: object, host: str = "rr1---sn-abc.googlevideo.com") -> str:
+    return f"https://{host}/videoplayback?expire=1&itag=251&clen={clen}&sig=SECRET"
+
+
+class _RangeServer:
+    """What `_feed_ranges` sees of a session: `get()` answering each request from a
+    script, and the Range header every request carried. A script entry is a status,
+    or `("dies", n)` for a 206 whose connection dies n bytes in."""
+
+    def __init__(self, payload: bytes, script: Optional[list[Any]] = None) -> None:
+        self.payload = payload
+        self.script = list(script or [])
+        self.asked: list[tuple[int, int]] = []
+
+    def get(self, _url: object, *, headers: dict[str, str], **_kwargs: Any) -> Any:
+        first, last = (
+            int(n) for n in headers["Range"].removeprefix("bytes=").split("-")
+        )
+        self.asked.append((first, last))
+        step = self.script.pop(0) if self.script else 206
+        body = self.payload[first : last + 1]
+
+        async def chunks() -> Any:
+            if step == 206:
+                # Two chunks, so a cursor that counts requests rather than bytes
+                # shows up as a wrong Range.
+                yield body[: len(body) // 2]
+                yield body[len(body) // 2 :]
+                return
+            yield body[: step[1]]
+            raise aiohttp.ClientPayloadError("connection died")
+
+        response = MagicMock()
+        response.status = step if isinstance(step, int) else 206
+        response.content.iter_any = chunks
+        entered = MagicMock()
+        entered.__aenter__ = AsyncMock(return_value=response)
+        entered.__aexit__ = AsyncMock(return_value=False)
+        return entered
+
+
+class _Stdin:
+    """The scan's stdin: what was written to it, and whether it was closed."""
+
+    def __init__(self, on_close: Optional[Callable[[], None]] = None) -> None:
+        self.written = bytearray()
+        self.closed = False
+        self.on_close = on_close
+
+    def write(self, data: bytes) -> None:
+        assert not self.closed
+        self.written += data
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+        if self.on_close is not None:
+            self.on_close()
+
+
+class TestRangedScanSize:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            # Another host's `clen` says nothing about how it serves a range.
+            "https://cdn.example.com/a.webm?clen=99999999",
+            "https://googlevideo.com.example.net/videoplayback?clen=99999999",
+            "https://notgooglevideo.com/videoplayback?clen=99999999",
+            # The muxed rung's HLS manifest: a path, and no size.
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/x.m3u8",
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251",
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?clen=lots",
+            "not a url",
+        ],
+    )
+    def test_only_a_sized_googlevideo_file_has_one(self, url: str) -> None:
+        assert youtube._ranged_scan_size(url) is None
+
+    def test_it_is_the_clen(self) -> None:
+        assert youtube._ranged_scan_size(_googlevideo(16_216_875)) == 16_216_875
+
+
+class TestFeedRanges:
+    """googlevideo serves one request for more than 10 MB at about twice realtime,
+    which no scan timeout covers; asked for in ranges of that size it is served at
+    full speed. See docs/ARCHITECTURE.md#loudness-normalization."""
+
+    _RANGE = 1000
+    _URL = _googlevideo(0)
+
+    @pytest.fixture(autouse=True)
+    def _small_ranges(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(youtube, "_SCAN_RANGE_BYTES", self._RANGE)
+
+    async def _feed(self, server: _RangeServer) -> _Stdin:
+        stdin = _Stdin()
+        with patch("src.youtube._get_probe_session", return_value=server):
+            try:
+                await youtube._feed_ranges(
+                    self._URL, len(server.payload), cast(Any, stdin)
+                )
+            finally:
+                self.stdin = stdin
+        return stdin
+
+    @pytest.mark.parametrize("size", [1, 999, 1000, 1001, 2000, 2005, 6437])
+    async def test_the_ranges_cover_every_byte_once(self, size: int) -> None:
+        payload = bytes(n % 251 for n in range(size))
+        server = _RangeServer(payload)
+
+        stdin = await self._feed(server)
+
+        assert bytes(stdin.written) == payload
+        assert stdin.closed
+        assert server.asked[0][0] == 0
+        assert server.asked[-1][1] == size - 1
+        for (_, last), (first, _) in zip(server.asked, server.asked[1:]):
+            assert first == last + 1
+        assert all(last - first < self._RANGE for first, last in server.asked)
+
+    async def test_a_dead_connection_resumes_at_the_byte_it_reached(self) -> None:
+        payload = bytes(n % 251 for n in range(2500))
+        # The second range delivers 300 of its 1000 bytes and dies.
+        server = _RangeServer(payload, [206, ("dies", 300)])
+
+        stdin = await self._feed(server)
+
+        assert bytes(stdin.written) == payload
+        assert server.asked == [(0, 999), (1000, 1999), (1300, 2299), (2300, 2499)]
+
+    async def test_a_5xx_is_retried(self) -> None:
+        payload = bytes(1500)
+        server = _RangeServer(payload, [503, 206, 503])
+
+        stdin = await self._feed(server)
+
+        assert bytes(stdin.written) == payload
+        assert server.asked == [(0, 999), (0, 999), (1000, 1499), (1000, 1499)]
+
+    async def test_it_gives_up_after_the_retries(self) -> None:
+        server = _RangeServer(bytes(5000), [("dies", 0)] * 50)
+
+        with pytest.raises(aiohttp.ClientPayloadError):
+            await self._feed(server)
+
+        assert len(server.asked) == youtube._SCAN_FETCH_RETRIES + 1
+        assert self.stdin.closed
+
+    @pytest.mark.parametrize("status", [403, 404, 429, 200])
+    async def test_any_other_answer_ends_the_scan_at_once(self, status: int) -> None:
+        """A 403 is a revoked URL and asking again does not un-revoke it. A 200 is
+        a server that ignored the Range and sent the whole file from byte 0."""
+        server = _RangeServer(bytes(5000), [206, status])
+
+        with pytest.raises(aiohttp.ClientResponseError) as raised:
+            await self._feed(server)
+
+        assert raised.value.status == status
+        assert len(server.asked) == 2
+        assert self.stdin.closed
+        assert len(self.stdin.written) == self._RANGE
+
+
+class TestMeasureLoudnessInRanges:
+    """The half of a ranged scan that is measure_loudness's: which songs take it,
+    what ffmpeg is asked to read, and what a failed feed costs."""
+
+    _PAGE = "https://yt.com/watch?v=long"
+    _LONG = _googlevideo(youtube._SCAN_RANGE_BYTES + 1)
+
+    @staticmethod
+    def _child(
+        *, hangs: bool = False, printed: bytes = _SUMMARY
+    ) -> tuple[_ScanChild, Callable[..., Awaitable[Any]]]:
+        """The ffmpeg child of a ranged scan, which finishes when its stdin closes,
+        and the create_subprocess_exec that answers with it."""
+        process = _ScanChild(printed, hangs=hangs, piped=True)
+        return process, process.spawner()
+
+    @staticmethod
+    def _feeds(payload: bytes = b"audio") -> Any:
+        async def feed(_url: str, _size: int, stdin: _Stdin) -> None:
+            stdin.write(payload)
+            stdin.close()
+
+        return feed
+
+    async def test_a_song_over_the_range_is_piped_in(self, fake_redis: Any) -> None:
+        process, spawn = self._child()
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=self._feeds(b"the song")),
+        ):
+            measured = await measure_loudness(self._LONG, self._PAGE, fake_redis)
+
+        argv, kwargs = process.spawns[0]
+        assert measured == Loudness(i=-19.7, peak=-3.8)
+        assert argv[argv.index("-i") + 1] == "pipe:0"
+        assert self._LONG not in argv
+        assert kwargs["stdin"] == asyncio.subprocess.PIPE
+        assert bytes(process.stdin.written) == b"the song"
+        process.kill.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            _googlevideo(youtube._SCAN_RANGE_BYTES),
+            _googlevideo(1),
+            "https://cdn.example.com/a.webm?clen=99999999",
+        ],
+    )
+    async def test_any_other_song_is_ffmpegs_own_request(self, url: str) -> None:
+        process, spawn = TestMeasureLoudness._child(stderr=_SUMMARY)
+        refuse = _refusing("fetched a song ffmpeg reads at full speed itself")
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=refuse),
+        ):
+            assert await measure_loudness(url, self._PAGE, None) is not None
+
+        argv, kwargs = process.spawns[0]
+        assert argv[argv.index("-i") + 1] == url
+        assert "-reconnect_on_http_error" in argv
+        assert kwargs["stdin"] is None
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            aiohttp.ClientResponseError(
+                aiohttp.RequestInfo(
+                    URL(_googlevideo(1)), "GET", cast(Any, {}), URL(_googlevideo(1))
+                ),
+                (),
+                status=403,
+            ),
+            aiohttp.ClientPayloadError("connection died"),
+            youtube.ProbeSessionClosed("closed"),
+            BrokenPipeError(32, "Broken pipe"),
+        ],
+        ids=["refused", "dead", "shutdown", "ffmpeg-gone"],
+    )
+    async def test_a_feed_that_failed_is_not_a_level(
+        self, fake_redis: Any, error: Exception, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """ffmpeg still prints a summary, of the audio that reached it."""
+        process, spawn = self._child()
+
+        async def feed(_url: str, _size: int, stdin: _Stdin) -> None:
+            stdin.write(b"half a song")
+            stdin.close()
+            raise error
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=feed),
+            caplog.at_level(logging.WARNING),
+        ):
+            assert await measure_loudness(self._LONG, self._PAGE, fake_redis) is None
+
+        key = _loudness_cache_key(self._PAGE)
+        assert orjson.loads(await fake_redis.get(key)) == {"unmeasured": True}
+        process.kill.assert_called_once()
+        assert "SECRET" not in caplog.text
+
+    async def test_a_failed_feed_does_not_leave_the_reader_running(self) -> None:
+        """The child is killed after the scan gives up, and a reader still waiting
+        on its stderr then would be a task nothing holds."""
+        process, spawn = self._child(hangs=True)
+
+        async def feed(*_args: Any) -> None:
+            raise aiohttp.ClientPayloadError("connection died")
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=feed),
+        ):
+            assert await measure_loudness(self._LONG, self._PAGE, None) is None
+
+        process.kill.assert_called_once()
+        assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+    async def test_a_long_song_is_fed_only_its_first_twenty_minutes(self) -> None:
+        """The serves are near-constant bitrate, so the same share of the bytes is
+        the same share of the song — and `-t` would end ffmpeg mid-feed, which the
+        feed would read as a broken pipe."""
+        process, spawn = self._child()
+        fed: list[int] = []
+
+        async def feed(_url: str, size: int, stdin: _Stdin) -> None:
+            fed.append(size)
+            stdin.close()
+
+        size = youtube._SCAN_RANGE_BYTES + 1
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=feed),
+        ):
+            await measure_loudness(self._LONG, self._PAGE, None, duration=3600)
+            await measure_loudness(self._LONG, f"{self._PAGE}2", None, duration=1200)
+
+        assert fed == [math.ceil(size / 3), size]
+        assert all("-t" not in argv for argv, _ in process.spawns)
+
+    async def test_a_deadline_ends_the_feed_rather_than_signalling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Closing stdin is ffmpeg's end of input, and it prints its summary of
+        what reached it; a SIGINT racing that close is not needed."""
+        monkeypatch.setattr(youtube, "_SCAN_DEADLINE_SECS", 0.01)
+        process, spawn = self._child(
+            printed=TestMeasureLoudness._printed("00:15:00.00")
+        )
+
+        async def feed(_url: str, _size: int, stdin: _Stdin) -> None:
+            try:
+                stdin.write(b"some")
+                await asyncio.Event().wait()
+            finally:
+                stdin.close()
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=feed),
+        ):
+            measured = await measure_loudness(
+                self._LONG, self._PAGE, None, duration=3600
+            )
+
+        assert measured == Loudness(i=-19.7, peak=-3.8, covered_secs=900.0)
+        process.send_signal.assert_not_called()
+        assert process.stdin.closed
+
+    async def test_a_feed_that_times_out_on_its_own_is_a_failure(self) -> None:
+        """aiohttp's own timeouts are TimeoutErrors too, and only the scan's
+        deadline means "stop and keep what was read"."""
+        process, spawn = self._child(
+            printed=TestMeasureLoudness._printed("00:15:00.00")
+        )
+
+        async def feed(_url: str, _size: int, stdin: _Stdin) -> None:
+            stdin.close()
+            raise aiohttp.ServerTimeoutError("read timed out")
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=feed),
+        ):
+            assert (
+                await measure_loudness(self._LONG, self._PAGE, None, duration=3600)
+                is None
+            )
+
+        process.send_signal.assert_not_called()
+
+    async def test_a_child_that_never_finishes_is_killed_and_not_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(youtube, "_SCAN_DEADLINE_SECS", 0.01)
+        monkeypatch.setattr(youtube, "_SCAN_STOP_GRACE_SECS", 0.01)
+        process, spawn = self._child(hangs=True)
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=self._feeds()),
+        ):
+            measured = await asyncio.wait_for(
+                measure_loudness(self._LONG, self._PAGE, None), 5
+            )
+
+        assert measured is None
+        process.kill.assert_called_once()
+        await settle()
+        assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+    async def test_a_scan_cancelled_at_shutdown_kills_its_child_and_feed(self) -> None:
+        process, spawn = self._child(hangs=True)
+        with (
+            patch("asyncio.create_subprocess_exec", new=spawn),
+            patch("src.youtube._feed_ranges", new=self._feeds()),
+        ):
+            task = asyncio.ensure_future(measure_loudness(self._LONG, self._PAGE, None))
+            await settle(5)
+            youtube._INFLIGHT_SCANS[_loudness_cache_key(self._PAGE)].cancel()
+            assert await task is None
+
+        process.kill.assert_called_once()
+        await settle()
+        assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+
+class TestYtStreamLoudness:
+    """What the mode does to one song's argv, end to end."""
+
+    async def test_off_still_copies_the_bitstream(self) -> None:
+        codec, options = await _stream_args(loudness=LoudnessMode.OFF)
+        assert codec == "copy"
+        assert "-filter:a" not in options
+
+    async def test_peak_re_encodes_with_the_limiter(self) -> None:
+        codec, options = await _stream_args(loudness=LoudnessMode.PEAK)
+        assert codec is None
+        assert f"-filter:a {_PEAK_LIMITER}" in options
+
+    async def test_peak_measures_nothing(self) -> None:
+        """The ceiling needs no measurement, and that is the only reason PEAK adds
+        no wait to a first play. A gate that let it scan would cost every one."""
+
+        refuse = _refusing("scanned a song for a mode that needs no level")
+
+        codec, options = await _stream_args(loudness=LoudnessMode.PEAK, spawn=refuse)
+        assert codec is None
+        assert "volume=" not in options
+
+    async def test_normalize_measures_the_song_and_emits_its_gain(self) -> None:
+        codec, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE,
+            stderr=_SUMMARY,
+        )
+        assert codec is None
+        # -19.7 LUFS against a -14 target.
+        assert "volume=5.7dB" in options
+        assert options.index("volume=5.7dB") < options.index("alimiter")
+
+    async def test_normalize_plays_a_song_it_could_not_measure(self) -> None:
+        codec, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE, stderr=b"nope"
+        )
+        assert codec is None
+        assert "volume=" not in options
+        assert _PEAK_LIMITER in options
+
+    @pytest.mark.parametrize(
+        "flags",
+        [{"is_live": True}, {"live_status": "is_live"}, {"live_status": "post_live"}],
+    )
+    async def test_a_livestream_is_never_scanned(self, flags: dict[str, Any]) -> None:
+        """The scan would read the stream until its deadline and measure whatever
+        it happened to catch."""
+
+        refuse = _refusing("scanned a livestream")
+
+        _, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE, duration=None, spawn=refuse, **flags
+        )
+
+        assert _PEAK_LIMITER in options
+
+    async def test_a_direct_file_with_no_duration_is_measured(self) -> None:
+        """yt-dlp's generic extractor reports no duration for a direct MP3, and
+        once was the reason normalize never moved one."""
+        printed = (
+            b"  Duration: 00:06:12.72, start: 0.000000, bitrate: 192 kb/s\n" + _SUMMARY
+        )
+        _, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE, duration=None, stderr=printed
+        )
+
+        assert "volume=5.7dB" in options
+
+    async def test_an_endless_source_yt_dlp_did_not_flag_is_refused_at_once(
+        self,
+    ) -> None:
+        """An Icecast stream looks like a direct file to yt-dlp. ffmpeg says
+        `Duration: N/A` before it reads any audio, and the scan stops there."""
+        process, spawn = TestMeasureLoudness._child(
+            stderr=b"  Duration: N/A, start: 0.000000, bitrate: 128 kb/s\n",
+            hangs=True,
+        )
+        _, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE, duration=None, spawn=spawn
+        )
+
+        assert "volume=" not in options
+        process.kill.assert_called_once()
+
+    async def test_a_play_waits_for_the_scan_at_most_the_knob(self) -> None:
+        """The knob is the silence a listener sits through, so it bounds the wait
+        and not the scan, which goes on to cache what it measures."""
+        config.loudness_scan_timeout_secs.set_override(3.0)
+        asked: dict[str, Any] = {}
+
+        async def measure(*_args: Any, **kwargs: Any) -> None:
+            asked.update(kwargs)
+
+        with patch("src.youtube.measure_loudness", new=measure):
+            await _stream_args(loudness=LoudnessMode.NORMALIZE, duration=213)
+
+        assert asked == {"duration": 213, "wait": 3.0}
+
+    _no_scan = staticmethod(_refusing("scanned a song YouTube had already measured"))
+
+    async def test_youtubes_own_figure_is_the_gain_and_nothing_is_scanned(
+        self,
+    ) -> None:
+        """The player response yt-dlp already fetched carries the loudness YouTube
+        normalizes against — within 0.05 dB of ebur128 on every song measured — so
+        a normalizing server's first play of a song waits for nothing."""
+        codec, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE, spawn=self._no_scan, loudness_lkfs=-8.29
+        )
+
+        assert codec is None
+        # -8.29 LUFS against a -14 target.
+        assert "volume=-5.7dB" in options
+        assert options.index("volume=-5.7dB") < options.index("alimiter")
+
+    async def test_a_livestream_with_a_figure_is_normalized(self) -> None:
+        """Being live only rules out the scan."""
+        _, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE,
+            duration=None,
+            spawn=self._no_scan,
+            loudness_lkfs=-20.0,
+            is_live=True,
+        )
+        assert "volume=6.0dB" in options
+
+    @pytest.mark.parametrize(
+        "figure", [None, "-8.29", True, float("nan"), float("inf"), [-8.29]]
+    )
+    async def test_a_figure_that_is_not_a_number_falls_to_the_scan(
+        self, figure: Any
+    ) -> None:
+        """It has been through the stream cache, and a NaN would be the gain."""
+        _, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE,
+            stderr=_SUMMARY,
+            loudness_lkfs=figure,
+        )
+        assert "volume=5.7dB" in options
+
+    @pytest.mark.parametrize("mode", [LoudnessMode.OFF, LoudnessMode.PEAK])
+    async def test_only_normalize_reads_the_figure(self, mode: LoudnessMode) -> None:
+        _, options = await _stream_args(loudness=mode, loudness_lkfs=-8.29)
+        assert "volume=" not in options
+
+    async def test_the_figure_is_clamped_like_a_measured_one(self) -> None:
+        _, options = await _stream_args(
+            loudness=LoudnessMode.NORMALIZE, spawn=self._no_scan, loudness_lkfs=-60.0
+        )
+        assert "volume=12.0dB" in options
+
+    def test_the_span_says_where_the_level_came_from(self) -> None:
+        """`youtube` against `scan` is how an operator sees the capture stop working
+        after a yt-dlp bump: the songs still normalize, and every one waits."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        with provider.get_tracer("t").start_as_current_span("song"):
+            lufs = youtube._player_loudness(
+                cast(Any, _fake_ytdl_data(loudness_lkfs=-8.29))
+            )
+
+        assert lufs == -8.29
+        attributes = exporter.get_finished_spans()[-1].attributes or {}
+        assert attributes["ytdl.loudness_source"] == "youtube"
+        assert attributes["ytdl.loudness_lufs"] == -8.29
+
+    def test_a_cache_hit_carries_the_figure(self) -> None:
+        """Otherwise every cached play of a YouTube song falls back to the scan."""
+        assert "loudness_lkfs" in _STREAM_CACHE_FIELDS
+
+
+class TestScanTarget:
+    """Which URL a scan reads. A YouTube song only reaches the scan without its own
+    figure — a moved capture seam, a non-default track, a `-drc` serve — and then
+    its itag 249 measures what 251 does at a third of the bytes."""
+
+    @staticmethod
+    def _data(format_id: str, **extra: Any) -> Any:
+        return {
+            "url": "https://cdn/served",
+            "format_id": format_id,
+            "duration": 200,
+            **extra,
+        }
+
+    def test_the_lifted_249_is_scanned(self) -> None:
+        """The ladder keeps three rungs, 251-140-250 on a typical video, so the 249
+        a scan wants is lifted on its own in the worker."""
+        data = self._data("251", scan_url="https://cdn/lifted-249")
+        assert youtube._scan_target(data) == "https://cdn/lifted-249"
+
+    @pytest.mark.parametrize(
+        ("format_id", "extra"),
+        [
+            ("251", {}),
+            # A different encode of the very thing measured.
+            ("251-drc", {"scan_url": "https://cdn/lifted-249"}),
+            ("hls_aac_160k", {"scan_url": "https://cdn/lifted-249"}),
+        ],
+    )
+    def test_anything_else_scans_what_plays(
+        self, format_id: str, extra: dict[str, str]
+    ) -> None:
+        assert youtube._scan_target(self._data(format_id, **extra)) == (
+            "https://cdn/served"
+        )
+
+    def test_the_lifted_url_survives_the_stream_cache(self) -> None:
+        assert "scan_url" in youtube._STREAM_CACHE_FIELDS
+
+    def test_a_livestream_has_no_target(self) -> None:
+        data = self._data("251", scan_url="https://cdn/249", is_live=True)
+        assert youtube._scan_target(data) is None
+
+    async def test_a_play_scans_the_249(self) -> None:
+        process, spawn = TestMeasureLoudness._child(stderr=_SUMMARY)
+
+        await _stream_args(
+            loudness=LoudnessMode.NORMALIZE,
+            spawn=spawn,
+            scan_url="https://cdn/249",
+        )
+
+        argv = process.argv
+        assert argv[argv.index("-i") + 1] == "https://cdn/249"
+
+
+class TestLiftScanUrl:
+    """The worker keeps the served track's 249 before `formats` is dropped."""
+
+    @staticmethod
+    def _node(format_id: str, *ids: str) -> dict[str, Any]:
+        return {
+            "format_id": format_id,
+            "formats": [{"format_id": f, "url": f"https://cdn/{f}"} for f in ids],
+        }
+
+    @pytest.mark.parametrize(
+        ("served", "ids", "lifted"),
+        [
+            ("251", ("249", "250", "140", "251"), "https://cdn/249"),
+            ("251-23", ("249-0", "249-23", "251-23"), "https://cdn/249-23"),
+            ("140", ("249", "140"), "https://cdn/249"),
+            ("251", ("250", "140", "251"), None),
+            ("249", ("249",), None),
+            ("251-drc", ("249", "249-drc"), None),
+            ("hls_aac_160k", ("249",), None),
+        ],
+    )
+    def test_which_url_is_lifted(
+        self, served: str, ids: tuple[str, ...], lifted: Optional[str]
+    ) -> None:
+        node = self._node(served, *ids)
+        youtube._lift_scan_url(node)
+        assert node.get("scan_url") == lifted
+
+    def test_a_song_with_youtubes_figure_is_not_lifted(self) -> None:
+        """It is never scanned, so its 1.2 KB of signed URL would be dead weight."""
+        node = {**self._node("251", "249", "251"), "loudness_lkfs": -9.5}
+        youtube._lift_scan_url(node)
+        assert "scan_url" not in node
+
+    def test_a_249_without_a_url_is_not_lifted(self) -> None:
+        node = {"format_id": "251", "formats": [{"format_id": "249"}]}
+        youtube._lift_scan_url(node)
+        assert "scan_url" not in node
+
+    def test_slimming_keeps_it_after_formats_leave(self) -> None:
+        info = {
+            "id": "x",
+            "url": "https://cdn/251",
+            "format_id": "251",
+            "formats": [
+                {"format_id": "249", "url": "https://cdn/249", "acodec": "opus"},
+                {"format_id": "251", "url": "https://cdn/251", "acodec": "opus"},
+            ],
+        }
+        slim = cast(Any, youtube._slim_info(info))
+        assert slim["scan_url"] == "https://cdn/249"
+        assert "formats" not in slim
+
+
+class TestWarmStreamHandsTheScanItsStream:
+    """What the enqueue warm hands a loudness scan: the stream it resolved, which
+    the stream cache does not hold for every source."""
+
+    _PAGE = "https://yt.com/v=warm"
+
+    @staticmethod
+    def _qobj() -> QueueObject:
+        return QueueObject(
+            webpage_url="https://yt.com/v=warm", title="W", requester=MagicMock()
+        )
+
+    async def test_a_cache_hit_hands_over_the_cached_entry(
+        self, fake_redis: Redis
+    ) -> None:
+        cached = _fake_ytdl_data(webpage_url=self._PAGE)
+        await fake_redis.set(f"ytdl:stream:{self._PAGE}", orjson.dumps(cached))
+        _, stream = await YTDL.warm_stream(self._qobj(), redis=fake_redis)
+        assert stream is not None and stream["url"] == cached["url"]
+
+    async def test_a_fresh_extraction_hands_over_what_it_cached(
+        self, fake_redis: Redis
+    ) -> None:
+        data = _fake_ytdl_data(webpage_url=self._PAGE)
+        with patch("src.youtube._ytdlp_extract", return_value=data):
+            _, stream = await YTDL.warm_stream(self._qobj(), redis=fake_redis)
+        assert stream is not None and stream["url"] == data["url"]
+        assert await fake_redis.get(f"ytdl:stream:{self._PAGE}")
+
+    async def test_a_url_never_cached_is_handed_over_all_the_same(
+        self, fake_redis: Redis
+    ) -> None:
+        """SoundCloud's URLs carry no `expire`, so the warm neither probes nor
+        caches them, and a scan reading the cache would find nothing to measure."""
+        data = _fake_ytdl_data(
+            webpage_url=self._PAGE, url="https://cf-hls-media.sndcdn.com/a.m3u8"
+        )
+        probe = AsyncMock()
+        with (
+            patch("src.youtube._ytdlp_extract", return_value=data),
+            patch("src.youtube._probe_stream_url", new=probe),
+        ):
+            _, stream = await YTDL.warm_stream(self._qobj(), redis=fake_redis)
+        assert stream is not None and stream["url"] == data["url"]
+        assert await fake_redis.get(f"ytdl:stream:{self._PAGE}") is None
+        probe.assert_not_awaited()
+
+    async def test_a_url_the_probe_found_dead_is_withheld(
+        self, fake_redis: Redis
+    ) -> None:
+        """Scanning it would cache "unmeasured" for an hour on a URL the play
+        replaces with a fresh one."""
+        data = _fake_ytdl_data(webpage_url=self._PAGE)
+        with (
+            patch("src.youtube._ytdlp_extract", return_value=data),
+            patch(
+                "src.youtube._probe_stream_url",
+                new=AsyncMock(return_value=StreamProbe.DEAD),
+            ),
+        ):
+            warmed, stream = await YTDL.warm_stream(self._qobj(), redis=fake_redis)
+        assert warmed is not None
+        assert stream is None
+
+    async def test_no_redis_hands_over_nothing(self) -> None:
+        qobj = self._qobj()
+        assert await YTDL.warm_stream(qobj, redis=None) == (qobj, None)
+
+
+class TestPrefetchLoudness:
+    """The warm half of a scan: which queued songs it measures, from what."""
+
+    _PAGE = "https://sc.com/a/b"
+    _STREAM: Any = {"url": "https://cdn/a", "webpage_url": _PAGE, "duration": 200}
+
+    async def _measured(self, redis: Any, **fields: Any) -> list[tuple[Any, ...]]:
+        calls: list[tuple[Any, ...]] = []
+
+        async def measure(*args: Any, **kwargs: Any) -> None:
+            calls.append((*args, kwargs))
+
+        qo = QueueObject(webpage_url=self._PAGE, title="Song", requester=MagicMock())
+        with patch("src.youtube.measure_loudness", new=measure):
+            await YTDL.prefetch_loudness(
+                qo, cast(Any, {**self._STREAM, **fields}), redis
+            )
+        return calls
+
+    async def test_it_measures_the_stream_and_waits_for_all_of_it(
+        self, fake_redis: Any
+    ) -> None:
+        assert await self._measured(fake_redis) == [
+            ("https://cdn/a", self._PAGE, fake_redis, {"duration": 200, "wait": None})
+        ]
+
+    async def test_a_song_youtube_measured_is_not_scanned(
+        self, fake_redis: Any
+    ) -> None:
+        assert await self._measured(fake_redis, loudness_lkfs=-9.0) == []
+
+    async def test_a_livestream_is_not_scanned(self, fake_redis: Any) -> None:
+        assert await self._measured(fake_redis, duration=None, is_live=True) == []
+
+    async def test_a_direct_file_is_measured_behind_the_live_check(
+        self, fake_redis: Any
+    ) -> None:
+        assert await self._measured(fake_redis, duration=None) == [
+            ("https://cdn/a", self._PAGE, fake_redis, {"duration": None, "wait": None})
+        ]
+
+    def test_the_live_flags_survive_the_stream_cache(self) -> None:
+        """A cache hit without them reaches the scan's header check, which costs a
+        connection to the stream to learn what yt-dlp already said."""
+        assert {"is_live", "live_status"} <= youtube._STREAM_CACHE_FIELDS
+
+    async def test_no_redis_has_nowhere_to_leave_the_level(self) -> None:
+        assert await self._measured(None) == []
+
+    async def test_the_play_after_it_reads_the_level(self, fake_redis: Any) -> None:
+        """End to end through the real measure: the warm's scan lands in Redis and
+        the play spawns nothing."""
+        _, spawn = TestMeasureLoudness._child(stderr=_SUMMARY)
+        qo = QueueObject(webpage_url=self._PAGE, title="Song", requester=MagicMock())
+        with patch("asyncio.create_subprocess_exec", new=spawn):
+            await YTDL.prefetch_loudness(qo, self._STREAM, fake_redis)
+
+        refuse = _refusing("the play scanned a song its warm had measured")
+
+        with patch("asyncio.create_subprocess_exec", new=refuse):
+            assert await measure_loudness(
+                "https://cdn/a", self._PAGE, fake_redis, wait=1.0
+            ) == Loudness(i=-19.7, peak=-3.8)
+
+
+def _player_response(video_id: object, lkfs: object) -> dict[str, Any]:
+    return {
+        "videoDetails": {"videoId": video_id},
+        "playerConfig": {"audioConfig": {"trackAbsoluteLoudnessLkfs": lkfs}},
+    }
+
+
+@pytest.fixture
+def player_loudness() -> Iterator[dict[str, float]]:
+    """The worker's per-extraction figures, empty before and after."""
+    youtube._PLAYER_LOUDNESS.clear()
+    yield youtube._PLAYER_LOUDNESS
+    youtube._PLAYER_LOUDNESS.clear()
+
+
+class TestNotePlayerLoudness:
+    """What is read out of yt-dlp's player responses. Their shape is YouTube's and
+    yt-dlp's to change, so nothing here may raise."""
+
+    def test_each_video_gets_its_own_figure(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        youtube._note_player_loudness(
+            [
+                _player_response("aaa", -13.01),
+                _player_response("bbb", -8),
+                # What -7.08 looks like after YouTube's float32.
+                _player_response("ccc", -7.0799999),
+            ]
+        )
+        assert player_loudness == {"aaa": -13.01, "bbb": -8.0, "ccc": -7.08}
+        assert all(type(lkfs) is float for lkfs in player_loudness.values())
+
+    def test_the_first_client_to_answer_wins(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        youtube._note_player_loudness(
+            [_player_response("aaa", -13.01), _player_response("aaa", -12.0)]
+        )
+        assert player_loudness == {"aaa": -13.01}
+
+    @pytest.mark.parametrize(
+        "responses",
+        [
+            None,
+            "responses",
+            ({"videoDetails": {"videoId": "aaa"}},),
+            [None, 3, "pr", []],
+            [{}],
+            [{"videoDetails": {"videoId": "aaa"}}],
+            [{"videoDetails": {"videoId": "aaa"}, "playerConfig": None}],
+            [{"videoDetails": None, "playerConfig": {"audioConfig": {}}}],
+            [_player_response("aaa", None)],
+            [_player_response("aaa", "-13.01")],
+            [_player_response("aaa", True)],
+            [_player_response("aaa", float("nan"))],
+            [_player_response("aaa", float("-inf"))],
+            [_player_response(None, -13.01)],
+            [_player_response(123, -13.01)],
+        ],
+    )
+    def test_anything_else_is_ignored_without_raising(
+        self, player_loudness: dict[str, float], responses: Any
+    ) -> None:
+        youtube._note_player_loudness(responses)
+        assert player_loudness == {}
+
+    def test_one_bad_response_does_not_cost_the_next(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        youtube._note_player_loudness([{}, None, _player_response("bbb", -9.5)])
+        assert player_loudness == {"bbb": -9.5}
+
+
+class TestCapturePlayerLoudness:
+    """The seam is a private method of the pinned yt-dlp. A bump that moves it must
+    fail here, not turn every YouTube song's first play back into a scan in
+    production with nothing to show for it."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_the_extractor(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from yt_dlp.extractor.youtube import YoutubeIE
+
+        self.extractor = cast(Any, YoutubeIE)
+        monkeypatch.setattr(
+            YoutubeIE, "_extract_player_responses", YoutubeIE._extract_player_responses
+        )
+        monkeypatch.setattr(
+            youtube, "_noting_player_loudness", youtube._noting_player_loudness
+        )
+
+    def test_the_pinned_yt_dlp_has_the_seam_and_its_shape(self) -> None:
+        import inspect
+
+        assert youtube.capture_player_loudness() is True
+        installed = self.extractor._extract_player_responses
+        assert installed is youtube._noting_player_loudness
+        # What the wrapper reads: a tuple whose first item is the responses.
+        source = inspect.getsource(inspect.unwrap(installed))
+        assert "return prs, player_url" in source
+        assert "prs.append(" in source
+
+    def test_every_extraction_installs_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """In the worker, where the extraction runs — the parent never imports the
+        extractor at all."""
+        import inspect
+
+        bare = inspect.unwrap(self.extractor._extract_player_responses)
+        monkeypatch.setattr(self.extractor, "_extract_player_responses", bare)
+        monkeypatch.setattr(youtube, "_noting_player_loudness", None)
+
+        with patch("src.youtube.youtube_dl.YoutubeDL") as ydl:
+            ydl.return_value.extract_info.return_value = {"id": "aaa", "url": "u"}
+            _ytdlp_extract(ExtractRequest(url="u", opts={}))
+
+        installed = self.extractor._extract_player_responses
+        assert installed is not bare
+        assert installed is youtube._noting_player_loudness
+
+    def test_a_second_call_does_not_wrap_the_wrapper(self) -> None:
+        youtube.capture_player_loudness()
+        once = self.extractor._extract_player_responses
+        assert youtube.capture_player_loudness() is True
+        assert self.extractor._extract_player_responses is once
+
+    def test_the_result_passes_through_and_its_figures_are_noted(
+        self, monkeypatch: pytest.MonkeyPatch, player_loudness: dict[str, float]
+    ) -> None:
+        result = ([_player_response("aaa", -13.01)], "https://player.js")
+        seen: list[tuple[Any, ...]] = []
+
+        def original(*args: Any, **kwargs: Any) -> Any:
+            seen.append((args, kwargs))
+            return result
+
+        monkeypatch.setattr(self.extractor, "_extract_player_responses", original)
+        assert youtube.capture_player_loudness() is True
+
+        answered = self.extractor._extract_player_responses("ie", "clients", x=1)
+
+        assert answered is result
+        assert seen == [(("ie", "clients"), {"x": 1})]
+        assert player_loudness == {"aaa": -13.01}
+
+    @pytest.mark.parametrize("result", [None, (), [], "prs", ([],), (None, None)])
+    def test_a_result_of_another_shape_passes_through_untouched(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        player_loudness: dict[str, float],
+        result: Any,
+    ) -> None:
+        monkeypatch.setattr(
+            self.extractor, "_extract_player_responses", lambda *_a, **_k: result
+        )
+        youtube.capture_player_loudness()
+
+        assert self.extractor._extract_player_responses() is result
+        assert player_loudness == {}
+
+    def test_an_extractor_error_is_still_the_extractors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def original(*_args: Any, **_kwargs: Any) -> Any:
+            raise DownloadError("Video unavailable")
+
+        monkeypatch.setattr(self.extractor, "_extract_player_responses", original)
+        youtube.capture_player_loudness()
+
+        with pytest.raises(DownloadError):
+            self.extractor._extract_player_responses()
+
+    def test_a_yt_dlp_without_the_seam_is_an_answer_not_an_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(self.extractor, "_extract_player_responses")
+
+        assert youtube.capture_player_loudness() is False
+        with patch("src.youtube.youtube_dl.YoutubeDL") as ydl:
+            ydl.return_value.extract_info.return_value = {"id": "aaa", "url": "u"}
+            extracted = _ytdlp_extract(ExtractRequest(url="u", opts={}))
+        assert extracted is not None and "loudness_lkfs" not in extracted
+
+
+class TestLiftPlayerLoudness:
+    """Which served formats YouTube's figure describes."""
+
+    @staticmethod
+    def _lifted(player_loudness: dict[str, float], **node: Any) -> Optional[float]:
+        player_loudness["aaa"] = -13.01
+        info = {"id": "aaa", "format_id": "251", "format_note": "medium", **node}
+        youtube._lift_player_loudness(info)
+        return info.get("loudness_lkfs")
+
+    @pytest.mark.parametrize("format_id", ["251", "140", "18", "93"])
+    def test_the_only_audio_track_takes_it(
+        self, player_loudness: dict[str, float], format_id: str
+    ) -> None:
+        """Whatever the encode: the muxed rungs carry the same track."""
+        assert self._lifted(player_loudness, format_id=format_id) == -13.01
+
+    def test_the_default_track_of_several_takes_it(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        """Measured on three such videos: the figure is the default track's level."""
+        assert (
+            self._lifted(
+                player_loudness,
+                format_id="251-23",
+                format_note="English (US) original (default), medium",
+            )
+            == -13.01
+        )
+
+    @pytest.mark.parametrize(
+        "node",
+        [
+            # A dub is a different recording of the vocal.
+            {"format_id": "251-4", "format_note": "Deutsch - dubbed, medium"},
+            {"format_id": "251-4", "format_note": None},
+            {"format_id": "251-4"},
+            # Dynamic range compression changes the very thing measured.
+            {"format_id": "251-drc", "format_note": "medium, DRC"},
+            {"format_id": "251-drc-3", "format_note": "English (default), medium"},
+            {"format_id": None},
+            {"format_id": "http_opus_0_0"},
+            {"id": "bbb"},
+            {"id": None},
+        ],
+    )
+    def test_any_other_serve_is_left_to_the_scan(
+        self, player_loudness: dict[str, float], node: dict[str, Any]
+    ) -> None:
+        assert self._lifted(player_loudness, **node) is None
+
+
+class TestExtractionCarriesPlayerLoudness:
+    """The worker's half: the figure reaches the info-dict that crosses the pool
+    boundary, for a link and for each result of a search."""
+
+    @staticmethod
+    def _extract(info: dict[str, Any], noted: list[Any]) -> Any:
+        """Run _ytdlp_extract over a YoutubeDL that notes `noted` the way the
+        extractor's wrapped step does mid-extraction."""
+
+        def extract_info(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            youtube._note_player_loudness(noted)
+            return info
+
+        with patch("src.youtube.youtube_dl.YoutubeDL") as ydl:
+            ydl.return_value.extract_info.side_effect = extract_info
+            return _ytdlp_extract(ExtractRequest(url="u", opts={}))
+
+    def test_a_link_carries_its_videos_figure(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        extracted = self._extract(
+            {"id": "aaa", "url": "https://cdn/a", "format_id": "251"},
+            [_player_response("aaa", -13.01)],
+        )
+        assert extracted["loudness_lkfs"] == -13.01
+
+    def test_each_search_result_carries_its_own(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        extracted = self._extract(
+            {
+                "_type": "playlist",
+                "entries": [
+                    {"id": "aaa", "url": "https://cdn/a", "format_id": "251"},
+                    None,
+                    {"id": "bbb", "url": "https://cdn/b", "format_id": "140"},
+                    {"id": "ccc", "url": "https://cdn/c", "format_id": "251"},
+                ],
+            },
+            [_player_response("bbb", -8.29), _player_response("aaa", -13.01)],
+        )
+        figures = [e and e.get("loudness_lkfs") for e in extracted["entries"]]
+        assert figures == [-13.01, None, -8.29, None]
+        assert "loudness_lkfs" not in extracted
+
+    def test_a_figure_does_not_outlive_its_extraction(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        """A worker serves thousands of extractions, and a later one that came back
+        without a player response must not inherit an earlier one's level."""
+        player_loudness["aaa"] = -3.0
+        player_loudness["zzz"] = -30.0
+
+        extracted = self._extract(
+            {"id": "aaa", "url": "https://cdn/a", "format_id": "251"}, []
+        )
+
+        assert "loudness_lkfs" not in extracted
+        assert player_loudness == {}
+
+    def test_the_figure_survives_slimming_and_the_cache_filter(
+        self, player_loudness: dict[str, float]
+    ) -> None:
+        extracted = self._extract(
+            _realistic_raw_info(id="aaa"), [_player_response("aaa", -13.01)]
+        )
+        assert extracted["loudness_lkfs"] == -13.01
+        assert "formats" not in extracted
+
+
+class TestEncodeBitrate:
+    """What the encoder is asked for, which is only ever raised for a source that
+    has something left to give: a ~130 kbps lossy serve saturates, so raising its
+    target buys 0.0-0.3 dB, where a lossless one gains 2 dB at 256k."""
+
+    @pytest.mark.parametrize(
+        ("data", "expected"),
+        [
+            ({"acodec": "flac"}, 256),
+            ({"acodec": "alac"}, 256),
+            # WAV and AIFF report NO acodec: yt-dlp infers it from the extension
+            # only for aac/opus/mp3/flac/vorbis. Measured against a real archive.org
+            # WAV, which arrives acodec=None, ext='wav'.
+            ({"ext": "wav"}, 256),
+            ({"ext": "aiff"}, 256),
+            ({"ext": "aif"}, 256),
+            ({"acodec": "opus", "ext": "webm"}, None),
+            ({"acodec": "mp3", "ext": "mp3"}, None),
+            # m4a carries AAC as often as ALAC, and guessing lossless there would
+            # triple the egress of every AAC file.
+            ({"ext": "m4a"}, None),
+            ({}, None),
+        ],
+        ids=[
+            "flac-by-acodec",
+            "alac-by-acodec",
+            "wav-by-ext",
+            "aiff-by-ext",
+            "aif-by-ext",
+            "opus",
+            "mp3",
+            "m4a-is-not-lossless",
+            "nothing-known",
+        ],
+    )
+    def test_only_a_lossless_source_raises_the_target(
+        self, data: Any, expected: Optional[int]
+    ) -> None:
+        assert _encode_bitrate_kbps(data, channel_bitrate=256000) == expected
+
+    @pytest.mark.parametrize(
+        ("channel_bitrate", "expected"),
+        [
+            (64000, None),
+            (128000, None),
+            (129000, 129),
+            (160000, 160),
+            (256000, 256),
+            (512000, 384),
+            (None, None),
+            (0, None),
+        ],
+        ids=[
+            "below-the-default",
+            "equal-to-the-default",
+            "a-hair-above-is-taken-as-it-is",
+            "above",
+            "typical-boosted-tier",
+            "capped-at-discords-ceiling",
+            "not-connected",
+            "zero",
+        ],
+    )
+    def test_the_channel_bounds_it_and_384_caps_it(
+        self, channel_bitrate: Optional[int], expected: Optional[int]
+    ) -> None:
+        """Below or equal to discord.py's own 128k is not a change worth making, and
+        384k is Discord's ceiling — a 20 ms packet there is ~1 KB, clear of UDP
+        fragmentation."""
+        assert (
+            _encode_bitrate_kbps({"acodec": "flac"}, channel_bitrate=channel_bitrate)
+            == expected
+        )
+
+    def test_a_cache_hit_that_lost_ext_is_not_read_as_lossless(self) -> None:
+        """The `audio_channels` trap, one field over: the gate reads `ext`, so a
+        cached entry written without it would silently drop every WAV back to 128k.
+        _STREAM_CACHE_FIELDS is what stops that, and this is the assertion that
+        keeps them in step."""
+        assert "ext" in _STREAM_CACHE_FIELDS
+        # A cache entry from the build before `ext` was cached: acodec is the only
+        # thing it carries about a WAV, and it carries None.
+        entry: Any = {"acodec": None}
+        assert _encode_bitrate_kbps(entry, channel_bitrate=256000) is None
+
+    async def test_yt_stream_forwards_it_to_the_encoder(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        def capture_init(
+            self: Any,
+            url: str,
+            *,
+            codec: Optional[str] = None,
+            bitrate: Optional[int] = None,
+            **kwargs: Any,
+        ) -> None:
+            noop_ffmpeg_init(self)
+            captured["codec"] = codec
+            captured["bitrate"] = bitrate
+
+        data = _fake_ytdl_data(acodec="flac", ext="flac", audio_channels=2)
+        with (
+            patch("src.youtube._ytdlp_extract", return_value=data),
+            patch.object(discord.FFmpegOpusAudio, "__init__", new=capture_init),
+        ):
+            await YTDL.yt_stream(
+                QueueObject(
+                    webpage_url="https://archive.org/a.flac",
+                    title="Lossless",
+                    requester=mock_ctx.author,
+                ),
+                AsyncMock(spec=discord.TextChannel),
+                channel_bitrate=256000,
+            )
+
+        # A FLAC is never remuxed anyway — it is not Opus — so the encoder reads it.
+        assert (captured["codec"], captured["bitrate"]) == (None, 256)
+
+    async def test_an_opus_serve_stays_on_the_default(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """And keeps the copy path, which discards the bitrate unread."""
+        captured: dict[str, Any] = {}
+
+        def capture_init(
+            self: Any,
+            url: str,
+            *,
+            codec: Optional[str] = None,
+            bitrate: Optional[int] = None,
+            **kwargs: Any,
+        ) -> None:
+            noop_ffmpeg_init(self)
+            captured["codec"] = codec
+            captured["bitrate"] = bitrate
+
+        data = _fake_ytdl_data(
+            acodec="opus", ext="webm", audio_channels=2, format_id="251"
+        )
+        with (
+            patch("src.youtube._ytdlp_extract", return_value=data),
+            patch.object(discord.FFmpegOpusAudio, "__init__", new=capture_init),
+        ):
+            await YTDL.yt_stream(
+                QueueObject(
+                    webpage_url="https://yt.com/v=x",
+                    title="Song",
+                    requester=mock_ctx.author,
+                ),
+                AsyncMock(spec=discord.TextChannel),
+                channel_bitrate=256000,
+            )
+
+        assert (captured["codec"], captured["bitrate"]) == ("copy", None)
+
+
+class TestUnknownOpusItagTripwire:
+    """If YouTube starts serving an Opus itag the allowlist does not name, the song
+    is re-encoded — a lossy generation for a source that could have been copied,
+    and a silent step DOWN from the 251 it replaced. Nothing else would show it:
+    the song plays, the span says `opus_passthrough=false`, and no one is looking."""
+
+    def setup_method(self) -> None:
+        youtube._UNKNOWN_OPUS_ITAG_WARNED.clear()
+
+    def teardown_method(self) -> None:
+        youtube._UNKNOWN_OPUS_ITAG_WARNED.clear()
+
+    @staticmethod
+    def _serve(**overrides: Any) -> Any:
+        return {
+            "acodec": "opus",
+            "audio_channels": 2,
+            "format_id": "774",
+            "vcodec": "none",
+            **overrides,
+        }
+
+    def test_an_unknown_opus_itag_warns_with_its_number(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(self._serve())
+        assert "774" in caplog.text
+        assert "not in the passthrough allowlist" in caplog.text
+
+    def test_it_warns_once_per_itag_per_process(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A song every three minutes, for the life of the process."""
+        with caplog.at_level(logging.WARNING):
+            for _ in range(3):
+                _record_serving_format(self._serve())
+        assert caplog.text.count("not in the passthrough allowlist") == 1
+
+    def test_an_allowlisted_itag_is_silent(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(self._serve(format_id="251"))
+        assert "allowlist" not in caplog.text
+
+    def test_an_allowlisted_itag_with_no_channel_count_is_silent(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A cache entry written before `audio_channels` joined the stream fields
+        reads as re-encode for the rest of its 30-minute TTL. That is a named itag,
+        so it is not what this warns about — and the runbook's response, adding it
+        to the allowlist, is a no-op for one already there."""
+        serve = self._serve(format_id="251")
+        serve.pop("audio_channels", None)
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(serve)
+        assert "allowlist" not in caplog.text
+
+    @pytest.mark.parametrize("format_id", ["\u0663\u0664", "\u0663\u0664-3"])
+    def test_a_format_id_that_is_not_ascii_digits_is_silent(
+        self, caplog: pytest.LogCaptureFixture, format_id: str
+    ) -> None:
+        """`str.isdigit()` alone admits Unicode decimal digits, which no itag is."""
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(self._serve(format_id=format_id))
+        assert "allowlist" not in caplog.text
+        assert not youtube._UNKNOWN_OPUS_ITAG_WARNED
+
+    @pytest.mark.parametrize("channels", [2, None])
+    def test_a_covered_track_of_a_multi_track_video_is_silent(
+        self, caplog: pytest.LogCaptureFixture, channels: Optional[int]
+    ) -> None:
+        """`251-23` is itag 251, which the gate copies — and with no channel count
+        it is the same stale cache entry the bare itag is silent for."""
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(
+                self._serve(format_id="251-23", audio_channels=channels)
+            )
+        assert "allowlist" not in caplog.text
+
+    @pytest.mark.parametrize("format_id", ["774-3", "251-drc"])
+    def test_a_suffixed_format_the_gate_refused_warns_with_its_whole_id(
+        self, caplog: pytest.LogCaptureFixture, format_id: str
+    ) -> None:
+        """The suffix is what an operator needs: `774-3` is an unknown itag, and
+        `251-drc` a known one in an encode the allowlist does not cover."""
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(self._serve(format_id=format_id))
+        assert f"Opus format {format_id}," in caplog.text
+        assert "not in the passthrough allowlist" in caplog.text
+
+    def test_soundclouds_named_opus_rung_is_silent(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Opus, excluded, and correctly so — that rung is 64 kbps, below
+        SoundCloud's own mp3. A tripwire that fires for it is noise."""
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(self._serve(format_id="http_opus_0_0"))
+        assert "allowlist" not in caplog.text
+
+    def test_an_aac_serve_is_silent(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The muxed fallback rungs are already warned about by their own rule."""
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(self._serve(acodec="mp4a.40.2", format_id="140"))
+        assert "allowlist" not in caplog.text
+
+    def test_a_multichannel_opus_serve_warns_too(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """itag 338 is 5.1 Opus, refused for a different clause and re-encoded for
+        the same cost. The message carries the channel count so the two cases are
+        distinguishable in the log."""
+        with caplog.at_level(logging.WARNING):
+            _record_serving_format(self._serve(format_id="338", audio_channels=6))
+        assert "338" in caplog.text
+        assert "audio_channels=6" in caplog.text

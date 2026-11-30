@@ -1706,7 +1706,7 @@ class TestTheParkedSongSurvivesACrash:
         assert GuildStateData.from_redis(raw).current_song is None
 
     def test_the_prefixed_fields_beside_a_blob_are_not_read(self) -> None:
-        """A hash a build through 2.55.0 parked holds both spellings. The blob
+        """A hash a build through 2.58.4 parked holds both spellings. The blob
         answers alone, so a prefixed field that disagrees changes nothing."""
         parked = self._entry("https://yt.com/v=A", thumbnail="https://img/a.jpg")
         raw = self._hash(parked) | {
@@ -2583,7 +2583,11 @@ class TestConfigDomain:
         assert not ConfigDomain(lo=4.0, hi=60.0).admits(OFF_SECS)
 
     def test_every_numeric_config_field_has_a_domain(self) -> None:
-        numeric = members(ConfigField) - {ConfigField.DEBUG_MODE, ConfigField.TIMEZONE}
+        numeric = members(ConfigField) - {
+            ConfigField.DEBUG_MODE,
+            ConfigField.TIMEZONE,
+            ConfigField.LOUDNESS,
+        }
         assert set(CONFIG_DOMAIN) == numeric
 
     def test_np_refresh_floor_is_the_bot_knob_env_floor(self) -> None:

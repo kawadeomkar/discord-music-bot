@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.56.0 — 2026-10-04
+## 2.59.0 — 2026-11-30
 
 **The playing song is parked in Redis once.** Nothing changes in chat. Since 2.53.3 the
 state hash `guild:{id}:state` has held the playing song twice: whole, under
@@ -33,6 +33,214 @@ it. This release stops writing the thirteen and reads `current_song` alone.
   nothing is playing loses nothing.
 - **The old fields clear themselves.** A state hash an earlier build wrote loses its
   thirteen fields the next time a song starts or ends in that server. Nothing to do.
+
+## 2.58.4 — 2026-11-30
+
+**An update to the voice-encryption library.** `davey`, which discord.py uses for
+Discord's end-to-end encrypted voice (DAVE), moves from 0.1.6 to 0.1.7. Its only change is
+that it now builds on Python 3.15, which a later move of the image to Python 3.15 needs.
+No behaviour changes.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only the library version changes.
+
+## 2.58.3 — 2026-11-30
+
+**A `-play --now` whose interrupted song later fails to come back no longer leaves a
+dead progress bar in the channel.** Interrupting a song freezes its bar where it
+stopped; the queued remainder of that song carries a pointer to it and deletes it when
+it resumes, so exactly one live bar is in the channel at a time. If that remainder was
+destroyed before it could play the bar stayed behind forever — `-clear` and `-remove`
+already cleaned it up, but a remainder that simply failed to load did not, and every
+level of a stack of interruptions could leave one of its own.
+
+The play itself was always recorded, so `-history` and the archive are unaffected and
+nothing needs backfilling. Nothing to configure and no data touched; rolling back is
+only a redeploy, and bars stranded before the upgrade are not cleaned up retroactively
+— delete those by hand if any are still sitting in a channel.
+
+## 2.58.2 — 2026-11-30
+
+**Spotify links resolve more reliably by recording.** A Spotify album longer than 50
+tracks no longer loses its tracks' ISRCs to an oversized request, a malformed ISRC is no
+longer searched verbatim, and a Spotify track whose ISRC YouTube does not index resolves
+one search faster.
+
+Nothing to do on deploy, and rolling back is safe.
+
+## 2.58.1 — 2026-11-30
+
+**Security updates to several of the bot's libraries.** No behaviour changes.
+
+- `brotli` 1.2.0 → 1.2.1 (decoder buffer overflow) and `certifi` 2026.6.17 → 2026.11.20
+  (a distrusted root removed from the CA bundle), both used by yt-dlp.
+- OpenTelemetry, which exports the bot's traces, moves 1.43.0 → 1.45.2 (instrumentation
+  0.64b0 → 0.66b2) for two `tracestate` header ReDoS advisories.
+- `filelock` and `virtualenv` also move, but only in the development tools; the bot's
+  image does not ship them.
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only library versions change.
+
+## 2.58.0 — 2026-10-03
+
+**New setting: `-settings loudness`.** Off by default, and off behaves exactly as the bot
+always has. The other two even out how loud songs play:
+
+- `peak` caps the loudest peaks, so a hot track stops jumping out of the mix. Anything
+  below the ceiling is left alone.
+- `normalize` brings every song to one loudness, raising quiet ones as well as lowering
+  loud ones. A YouTube song uses the loudness YouTube itself reports, so it starts as fast
+  as any other. Anything else — SoundCloud, a direct file — is measured once and remembered
+  for a month, and a song queued behind another is measured while it waits its turn, so
+  it starts without a pause too. Only a song that reaches its turn unmeasured, typically
+  the first of a session, waits: `-settings bot loudness-scan-timeout` (default 8s,
+  `LOUDNESS_SCAN_TIMEOUT_SECS`) bounds that wait. Past it the song plays at its own level
+  and the measurement finishes in the background for its next play. A song longer than 20
+  minutes — a DJ set, a full album — is measured from its first twenty. A recording with
+  very sharp peaks lands short of the rest rather than being squashed into line.
+
+Measuring costs CPU and bandwidth only in a `normalize` server, and only for songs YouTube
+did not measure: at most two measurements run at once, each reads at most twenty minutes
+of the song (the smallest YouTube format when one is needed), and `off` and `peak` measure
+nothing. Either mode re-encodes the audio instead of copying YouTube's bitstream through
+untouched, which spends one lossy generation and about 3% of one CPU core per playing server;
+`off` remains the only bit-exact setting. If a future
+yt-dlp update stops reporting YouTube's figure, nothing breaks — YouTube songs are measured
+before their first play again — and `just ytdl-formats <url>` prints a `LOUDNESS` line that
+says which is happening.
+
+The README has a troubleshooting section for a listener who hears the bot muffled when
+nobody else does.
+
+Nothing to do on deploy: no guild has the loudness setting until someone sets it. Rolling
+back is safe; an older build ignores the setting and the cached measurements.
+
+## 2.57.0 — 2026-10-03
+
+**Songs the bot re-encodes sound right.** Anything not bit-copied from YouTube — every
+SoundCloud track, every song played at a volume other than 100 %, every video whose only
+audio is AAC — was leaving the encoder in Opus's speech mode. It now stays in the music
+mode, which is also cheaper to encode. Budget for roughly a third more voice traffic per
+such song (119 to 153 kbps measured on a real YouTube stream), though how much depends
+entirely on the music.
+
+**A lossless link encodes at the voice channel's bitrate.** A direct FLAC, WAV or AIFF URL
+now uses the channel's own ceiling, up to 384k, instead of 128k: +2 dB measured on a 256k
+channel. Apple Lossless is not included — it shares `.m4a` with AAC. Everything else stays
+at 128k, because a lossy source gains little or nothing from more. Those songs send up to
+3x the voice traffic they did; like `-volume`, it applies from the song after next.
+
+**A song no longer ends halfway when the connection hiccups.** A connection that died
+mid-play and was answered with a server error used to stop the song there, with nothing
+retried and nothing logged. It is now retried and resumes exactly where it left off. A
+failure that cannot be recovered ends the song about four seconds later than before, on
+the image's ffmpeg 7.1. A `just run` on an older ffmpeg, such as Ubuntu 24.04's 6.1,
+recovers the same songs but takes about 12 seconds to give up on one it cannot.
+
+**Videos with dubbed audio tracks are copied, not re-encoded.** They were decoded and
+re-encoded like a non-Opus source, with nothing in the logs.
+
+**A new WARNING if YouTube serves an Opus format the bot does not copy.** It reads
+`YouTube served Opus format <id>, which is not in the passthrough allowlist`, fires at most
+once per format per restart, and means those songs are being re-encoded — worth reporting.
+
+Nothing to do on deploy, and rolling back is safe: nothing here is stored.
+
+## 2.56.0 — 2026-10-02
+
+**Searches that YouTube refused to answer now play.** Some searches came back as
+"Couldn't find anything playable for that." for songs that exist and play fine. The cause
+was not the bot and not yt-dlp: when the top of a result set holds age-restricted content,
+YouTube serves a signed-out client an empty page — a "Confirm your age" card where the
+videos would be — and reports zero results. `xvi akiaura` is one; `akiaura xvi`, the same
+two words reordered, returns tens of thousands. Nothing in what yt-dlp hands back
+distinguishes that from a query with no matches, which is why the bot believed it.
+
+Such a search now gets one more try through YouTube Music, which answers it normally, and
+plays the first track it names.
+
+- **Nothing to do.** No setting, no key, no account, no new service. It uses the
+  music.youtube.com search yt-dlp already supports.
+- **Only a search that found NOTHING reaches it**, so no search that works today changes
+  its answer. A link never reaches it at all.
+- **It costs about 1.5 seconds** on top of the failed search, about 2 seconds in all,
+  and only on a request that previously failed outright. The answer is remembered
+  against the words you typed for a day, so a repeat of the same wording starts as fast
+  as any other cached search.
+- **A search that genuinely has no matches still says so**, with the same wording as
+  before, about half a second later than it used to — except a search queued while the
+  bot is already in voice, which skips a search it used to send twice and answers about
+  as fast as it always did. YouTube Music always offers *something*, so a track is only accepted when
+  its title carries at least half of the meaningful words you asked for, is not a
+  karaoke, nightcore, live or similar version you did not ask for, and — for a Spotify
+  link — runs within ten seconds of the length Spotify gives. A typo gets the same
+  "couldn't find anything" it always got, not a stranger's song.
+- **Roll back freely**, to any 2.55.x. The one thing written to Redis is an ordinary
+  day-long search cache entry, which any 2.55.x reads as it reads its own.
+
+## 2.55.3 — 2026-10-02
+
+**Two ways a half-connected bot used to go unnoticed, both closed.** discord.py registers
+a voice client before the handshake lands, so an abandoned one stays registered and
+answers as if the bot had joined. Nothing checked.
+
+- **The bot no longer rejoins a channel after you stopped it.** `-stop`, the alone timer,
+  an eject and `-resume` all tore the session down without cancelling a join that was
+  still running, so that join could land afterwards and put the bot back in the channel
+  — silent, with no queue and nothing playing, after the saved connection had already
+  been cleared. Worse, when that stale join finally timed out it dropped whatever voice
+  client the guild held by then, which could be a healthy one a later `-play` had just
+  made. That one presented as the bot being in the channel while every command insisted
+  it was not. A stop that lands in the instant the bot is asking Discord to join now
+  tells Discord it left as well, and a stop never waits more than 3 seconds on Discord
+  confirming it.
+- **`-join` repairs a half-connected bot instead of half-working.** Handed an abandoned
+  client it skipped its own connect, reported nothing, saved the channel and started
+  playback — and every song then failed one at a time, emptying the queue in memory while
+  Redis still held it. It now drops the abandoned client and connects properly. If that
+  connection does not complete either, it says "Couldn't finish connecting to your voice
+  channel" and asks for another `-join`, saves nothing, and leaves the queue alone. A
+  `-play` that joins for you reports the same way it always did.
+- **`-join` brings the bot to you when nobody is listening where it is.** It used to
+  answer "Bot is already being used in channel X" even from an empty channel — the
+  bot sat alone until the alone timer disconnected it. It now moves, and the song
+  playing carries on in your channel. A channel with someone still in it keeps the bot,
+  as before.
+- **Muting the bot no longer keeps it in an empty channel for good.** Server-muting or
+  deafening the bot while it counted down to leaving an empty channel stopped the
+  countdown, so it never left. The countdown now runs on.
+- **Nothing to do**, and no state to clean up: both windows were in memory only. If you
+  have a server where the bot shows as connected but answers "I'm not in a voice
+  channel", `-join` once after deploying this.
+- **Roll back freely**, to any earlier 2.55.x.
+
+## 2.55.2 — 2026-10-02
+
+**A `-play` whose song lookup fails no longer breaks the next one.** When the lookup
+raised on a bot that was not yet in a voice channel — nothing found for the search, a
+link it could not read, a lookup that ran out of time — the bot abandoned the
+half-finished voice handshake without telling Discord it was leaving. Discord went on
+listing it in the channel, so the NEXT `-play` in that server could not join at all: it
+asked for the channel it was already in, got no answer, and sat out a 10-second
+handshake timeout plus another 10 waiting for a confirmation that could no longer
+arrive. Twenty seconds, then a red **Command failed** embed naming a bare
+`TimeoutError` — for a request that was perfectly fine.
+
+- **Nothing to do.** No setting, no migration, no state to clear.
+- **The old symptom read as contagion**: one bad song appeared to poison the song after
+  it, and only that one. The failed join's own teardown forced the clear on its way
+  out, so a third `-play` connected normally.
+- **Roll back freely**, to 2.55.1 or earlier. Nothing here changes what is written to Redis
+  or Postgres.
+
+## 2.55.1 — 2026-10-06
+
+**A security update to one of the bot's libraries.** `multidict`, which the bot's HTTP
+client (aiohttp) uses for headers, moves from 6.7.1 to 6.9.1 for CVE-2026-104874. No
+behaviour changes.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only the library version changes.
 
 ## 2.55.0 — 2026-10-02
 

@@ -2092,6 +2092,31 @@ class TestUpdateConfig:
         assert await store.update_config(GuildConfig(np_refresh_secs=10.0)) is True
         assert await fake_redis.ttl(store.config_key()) == -1
 
+    async def test_a_loudness_mode_is_stored_by_its_own_name(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        """Loudness has no writer of its own: there is nothing to validate past the
+        grammar and no second copy to keep, so it rides the generic writer."""
+        assert await store.update_config(GuildConfig(loudness="normalize")) is True
+        assert (await fake_redis.hgetall(store.config_key()))[b"loudness"] == (
+            b"normalize"
+        )
+
+    async def test_the_loudness_write_clears_an_expiry_it_finds(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        await fake_redis.hset(store.config_key(), "debug_mode", "1")
+        await fake_redis.expire(store.config_key(), 60)
+        assert await store.update_config(GuildConfig(loudness="peak")) is True
+        assert await fake_redis.ttl(store.config_key()) == -1
+
+    async def test_a_stored_loudness_choice_is_resettable(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        await store.update_config(GuildConfig(loudness="peak"))
+        assert await store.reset_config_fields(ConfigField.LOUDNESS) is True
+        assert not await fake_redis.hexists(store.config_key(), "loudness")
+
     async def test_swallows_redis_error(self, broken_store: GuildRedisStore) -> None:
         change = GuildConfig(np_refresh_secs=10.0)
         assert await broken_store.update_config(change) is False
@@ -3268,7 +3293,7 @@ class TestPopQueueAndStartSong:
         self, store: GuildRedisStore
     ) -> None:
         """One spelling of the parked song: the blob, and none of the prefixed
-        fields a build before 2.56.0 wrote beside it."""
+        fields a build before 2.59.0 wrote beside it."""
         written = set(store._now_playing_state_mapping(_current(), 1000.0))
         assert StateField.CURRENT_SONG in written
         assert written.isdisjoint(_RETIRED_SONG_FIELDS)
@@ -3279,7 +3304,7 @@ class TestPopQueueAndStartSong:
     async def test_a_start_scrubs_the_spelling_an_older_build_parked(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
-        """A hash a build before 2.56.0 parked song A in still names A in the
+        """A hash a build before 2.59.0 parked song A in still names A in the
         prefixed fields. Left beside this start's blob they outlive A, and a
         rollback to that build recovers A in place of the song that is playing."""
         await fake_redis.hset(
@@ -3637,7 +3662,7 @@ class TestClearSongEndState:
     async def test_clears_the_parked_song_in_both_spellings(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
-        """A song a build before 2.56.0 parked is in the hash twice. The prefixed
+        """A song a build before 2.59.0 parked is in the hash twice. The prefixed
         copy has to go with the blob: left behind, it is a finished song a
         rollback to that build recovers."""
         await fake_redis.hset(

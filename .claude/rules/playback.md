@@ -85,7 +85,11 @@ PHASE 1 — RESOLVE (enqueue time, instant on repeats):
   failure past the join. What the flat path gives up on the placements that take it
   is the enqueue-time playability check — an age-gated, region-blocked or
   members-only video has an id, a title and a duration, so it queues and fails at
-  its turn instead of failing the command. A live/duration-less first result
+  its turn instead of failing the command. An EMPTY page is final for its term (the
+  processed search would re-send the same POST). A search every term misses asks
+  music search once: a walled search answers in ~1.8–2.1s, and a genuine miss
+  costs what flat misses always did. docs/ARCHITECTURE.md#what-the-fallback-costs.
+  A live/duration-less first result
   declines — after paying the flat POST — and falls through to:
   Miss on a LINK, an interjection head, or a declined flat entry → ONE unified
   stream-opts extraction returns identity AND a selected playable stream URL, so
@@ -106,8 +110,10 @@ PHASE 1 — RESOLVE (enqueue time, instant on repeats):
   See docs/ARCHITECTURE.md#queue-progress-card.
   ▼
 PHASE 2 — PREFETCH (background):
-  • per-song prefetch_stream task at enqueue (skipped for bulk playlists — N
+  • per-song stream warm (`warm_stream`) at enqueue (skipped for bulk playlists — N
     concurrent extractions would mint URLs that expire before playback)
+    — and, in a `loudness normalize` guild, the song's loudness scan right after
+    it, outside the warm slot (docs/ARCHITECTURE.md#when-a-song-is-measured)
   • _prefetch_next_song: while song N plays, song N+1 is fully resolved AND its
     YTDL/FFmpeg source constructed, cached in ytdl:stream:{webpage_url}
     (TTL = min(URL expire − 30min, 30min) — YouTube revokes well before `expire`)
@@ -394,7 +400,9 @@ be a false record). Pause updates are debounced 0.5s.
 An interjected fragment's frozen bar is the one case release-don't-retire leaves behind,
 and a stack leaves one per interjection — so its resume tail carries that card as
 `np_card` (its ids, which are what the wire carries, plus a runtime-only host ref) and
-disposes of it when the tail starts, **after** its own card is up.
+disposes of it when the tail starts, **after** its own card is up. A tail destroyed
+first disposes at the exit that takes it — `-clear`, `-remove` and a failed dequeue all
+flush the play and dispose of the card.
 Never a re-adopt (`_adopt_np_host` refuses older ids by design — the bar belongs at the
 channel bottom); the channel id comes from `message.channel.id`, never the persisted
 home channel; and capture is late-bound to the fragment's iteration end, because an id

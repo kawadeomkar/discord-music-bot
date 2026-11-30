@@ -97,7 +97,7 @@ HISTORY_CACHE_LIMIT = 50
 # first few spell out the shape without the line growing with the queue.
 _CORRUPT_REASON_SAMPLE = 3
 
-# LEGACY: the parked song as a build before 2.56.0 spells it. Nothing here reads
+# LEGACY: the parked song as a build before 2.59.0 spells it. Nothing here reads
 # or writes these (hence the bare literals); they are HDELed wherever the blob is
 # written or cleared, so a hash such a build parked a song in cannot hand that
 # song to a rollback after it ended. Drop one release on, given the 24h TTL.

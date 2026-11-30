@@ -108,14 +108,23 @@ on the nearest webm cluster, measured **5–10s early**, which `position_secs` w
 overstate everywhere. Volume via `-filter:a volume=` (which is why `-volume` applies from the
 song after next — the prefetch has already built the next one at the old level, and
 rebuilding it would re-request a signed URL that may since have been revoked).
+**Encode bitrate**: `_encode_bitrate_kbps` raises the encoder's 128k target to the voice
+channel's own ceiling (capped at 384k) for a LOSSLESS source only — read from `acodec` and
+`ext`, since a direct WAV arrives with no acodec. An Opus serve saturates, so raising its
+target buys 0.0–0.3 dB; an AAC one 0.6–2.0 dB, not worth doubling its traffic; a lossless
+one gains 2 dB at 256k. `ext` is a cached field for the
+same reason `audio_channels` is.
 **Opus passthrough**: `codec="copy"` remuxes instead of re-encoding. `_passthrough_codec`
 is the gate and all four clauses are required, because `-c:a copy` also discards the
-`-ac 2 -ar 48000 -b:a 128k` discord.py always emits: `acodec` opus; no filter (ffmpeg
+`-ac 2 -ar 48000 -b:a 128k -fec -packet_loss` discord.py always emits (the last two are
+overridden on the encode path — docs/ARCHITECTURE.md#encoder-mode): `acodec` opus; no filter (ffmpeg
 refuses copy alongside a filtergraph — exit 234, zero bytes — so `yt_stream` asks
 `_audio_filters` what it produced rather than re-testing volume); `audio_channels` in
 (1, 2) (a 5.1 serve reaches Discord as multistream and clients decode only the front
-pair); and `format_id` in `{249, 250, 251}`, which stands in for the 20 ms frame
-duration the info-dict does not report. Absent fields mean re-encode.
+pair); and a `format_id` that is itag 249, 250 or 251 — bare, or with the `-N` track
+number a multi-audio-track video carries (`251-23`) — which stands in for the 20 ms frame
+duration the info-dict does not report. Any other suffix (`251-drc`) and absent fields
+mean re-encode.
 `read()` counts AUDIO frames (the first two packets are OpusHead and OpusTags, which
 discord.py yields like any other) → `elapsed_secs`/`position_secs` is the single source
 of truth for every position surface (bar, presence, paused card, history,
@@ -146,7 +155,7 @@ label's art track (263 s against 234 s for "Shape of You"). A playlist asks for 
 `fields` mask; an album's simplified tracks carry none, so `_page_isrcs` batches one
 `/v1/tracks?ids=` per page, best-effort. Spotify's length then picks between the results
 of a FLAT search, which costs the same for five as for one. Full rule and numbers:
-ARCHITECTURE.md#which-recording-a-spotify-track-resolves-to.
+docs/ARCHITECTURE.md#which-recording-a-spotify-track-resolves-to.
 An album (`Spotify.album`) returns
 the playlist's `SpotifyPlaylist` shape plus its artists and cover, and from there takes
 the playlist's path through `queue_source`, the card and every placement; page 1 rides
@@ -159,10 +168,20 @@ queued card and the `--now` path turn into a notice. `parse_url` drops a share l
 with an id that is not base62, raises `UnsupportedSpotifyLinkError` — not a
 `ValueError`, which `parse_input` would turn into a YouTube search for the link.
 
+**Music search answers a search every term missed.** It is not a rung of
+`_search_terms`: once the ladder is exhausted, `yt_source` asks it once, for a search
+only, because a signed-out `ytsearch` whose top results hold age-restricted content
+comes back EMPTY with nothing in what yt-dlp returns to say so. `_ytmusic_candidate_url`
+asks music.youtube.com flat, filters to `ie_key` `Youtube` with an 11-character id,
+gates on relevance (and on length for a Spotify ask), and hands back a watch URL that
+resolves processed. Why each of those, and what it costs:
+ARCHITECTURE.md#the-music-search-fallback.
+
 ## Concurrency primitives
 
 | Primitive | Protects |
 |---|---|
+| `youtube._scan_slot()` (semaphore, process-wide) + `_INFLIGHT_SCANS` | how many loudness scans run at once (`_SCAN_CONCURRENCY`, 2 — one CPU-bound scan keeps about two cores busy), and that a song has one scan however many callers want it: every caller joins through a shield, so a cancelled one never stops it. The scan's deadline starts once it holds a slot; a play's WAIT is bounded separately by `LOUDNESS_SCAN_TIMEOUT_SECS`. `docs/ARCHITECTURE.md#when-a-song-is-measured` |
 | `youtube.prefetch_warm_slot()` (semaphore, process-wide) | how many enqueue-time stream warms may hold a worker. A search resolves flat and leaves the stream to `prefetch_stream`, which `queue_put` spawns per song and nobody awaits — so those never pass through `resolves` and would otherwise be bounded only by `PLAY_INFLIGHT_MAX`. Half the pool, and NOT per guild: the harm is a warm queued ahead of another guild's in-band resolve. The loop's own one-ahead prefetch takes `_stream_source` instead and never waits here |
 | `_playlist_slot()` (semaphore, src/spotify.py, process-wide) | how many Spotify playlist walks, and album walks past their first page, run at once (2) — Spotify's rate limiter is per application, and a walk is up to 100 requests. An album re-reads its cache once it holds the slot, which is its single flight. The wait is bounded by `PLAY_RESOLVE_WAIT_SECS` (`SpotifyBusyError`), and the semaphore is rebuilt when the running loop changes |
 | `_INFLIGHT_PLAYLISTS` / `_PLAYLIST_SUBSCRIBERS` (src/spotify.py, process-wide) | one walk per playlist, awaited through `asyncio.shield` by every caller, each of whose cards receives the walk's page reports; the job writes the cache itself, so a cancelled caller costs nothing |
@@ -187,6 +206,11 @@ test-image-rebuild` before `DOCKER=1` recipes. Then run **`just ytdl-formats <ur
 against a real video and reconcile what it prints with the format claims in
 `src/youtube.py` (the client ladder, `_STREAM_CANDIDATES`, the passthrough itag
 allowlist) — those claims are empirical and both YouTube and yt-dlp move under them.
+Read its `LOUDNESS` line too: `normalize` takes YouTube's own figure from a PRIVATE
+yt-dlp method (`YoutubeIE._extract_player_responses`, wrapped by
+`capture_player_loudness`), and a bump that moves it fails soft — every song is scanned
+again and nothing errors. The line says "seam missing" when that has happened, and
+`TestCapturePlayerLoudness` fails in the suite.
 Watch `_record_serving_format` warnings
 and the `_YtdlpLogger` warnings after deploy — they are the early-warning system for
 YouTube-side changes.
