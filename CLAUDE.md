@@ -23,7 +23,7 @@ The tier boundary is a rule, not a preference, and it governs reads in BOTH mode
 | Package manager | Poetry 2.x (`poetry.toml`, in-project venv) |
 | Task runner | `just` (justfile is the index of every dev command) |
 | Discord | discord.py 2.7.1 (exact pin), prefix commands (`-`), voice via PyNaCl/FFmpeg |
-| Extraction | yt-dlp 2026.8.18.122307.dev0 (exact pin, a **nightly** — see the note on the pin; extras `[default, deno]`) in a **ProcessPoolExecutor** |
+| Extraction | yt-dlp 2026.11.23 (exact pin; extras `[default, deno]`) in a **ProcessPoolExecutor** |
 | Runtime state | Redis 7 (redis-py asyncio), orjson as the project-wide wire codec |
 | Durable history | Postgres 18 + asyncpg (no ORM); migrations in `migrations/`, applied by `src/db_migrate.py` |
 | Observability | OpenTelemetry (OTLP gRPC) + structlog JSON; Grafana LGTM stack in compose |

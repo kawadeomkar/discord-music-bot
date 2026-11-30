@@ -4431,6 +4431,13 @@ class TestPotProviderCompatibility:
         assert clients[0] == "default"
         assert not [c for c in clients if not c.startswith("-") and c != "default"]
 
+    def test_extractor_args_subtract_tv_samsung(self) -> None:
+        """tv_samsung leads yt-dlp's default, and its URLs 403 until the info-dict's
+        `available_at`. The probe and ffmpeg fetch the moment extraction returns, so
+        a tv_samsung serve fails the song; removing this exclusion needs the bot to
+        wait out `available_at` first."""
+        assert "-tv_samsung" in _EXTRACTOR_ARGS["youtube"]["player_client"]
+
     def test_tab_extractions_skip_the_homepage_fetch(self) -> None:
         """Without this every search and playlist extraction opens by downloading the
         878 KB youtube.com homepage — 0.35s of a 1.00s flat search — for a ytcfg only

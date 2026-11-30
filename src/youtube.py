@@ -704,19 +704,16 @@ class _YtdlpLogger:
 
 _YTDLP_LOGGER = _YtdlpLogger()
 
-# Client strategy — re-verify on every yt-dlp bump. No client is named: `default`
-# is yt-dlp's own list, which upstream moves when YouTube breaks a client. Today
-# it resolves to `visionos,web`. visionos carries playback (no PO token, no JS
-# player, audio-only opus). The deno + yt-dlp-ejs extras and the bgutil sidecar
-# exist only to keep `web` usable as the fallback: yt-dlp drops `web` without a
-# JS runtime, and its formats are withheld without a GVS token. The bgutil pin
-# tracks the compose image tag by hand. Revoked URLs are a separate mechanism
-# (_resolve_playable_stream's probe-and-re-extract). `-tv_simply` is a no-op
-# against today's default; kept as a guard if it returns.
+# Client strategy — re-verify on every yt-dlp bump. `default` is yt-dlp's own list
+# (`tv_samsung,visionos` today) minus tv_samsung, whose URLs 403 until the info-dict's
+# `available_at` and which the probe and ffmpeg fetch at once. visionos carries
+# playback; for a made-for-kids or age-gated video it refuses, yt-dlp itself appends
+# web_embedded (needs deno + yt-dlp-ejs and the bgutil token) and, for made-for-kids,
+# ios_producer. `-tv_simply` guards a client upstream may restore.
 # See docs/ARCHITECTURE.md#yt-dlp-client-strategy.
 _EXTRACTOR_ARGS = {
     "youtube": {
-        "player_client": ["default", "-tv_simply"],
+        "player_client": ["default", "-tv_simply", "-tv_samsung"],
     },
     # Without this, a search or playlist extraction opens by downloading the
     # ~880 KB homepage for a ytcfg only cookie-authenticated playlists read, and

@@ -49,16 +49,22 @@ the top `_STREAM_CANDIDATES` (3) audio-only formats into `audio_candidates` firs
 because after the drop those URLs exist nowhere in the process.
 
 **Client strategy** (comment block above `_EXTRACTOR_ARGS` in youtube.py):
-the config names **no client** — it passes `default`, yt-dlp's own list, which is
-`visionos,web` today and was `android_vr`-led before. Tracking upstream's default IS the strategy: yt-dlp moves it
-when YouTube breaks a client. Any client name in these docs is a record of what
-`default` resolved to at the time — **re-verify on every yt-dlp bump**. `visionos`
-carries playback (no PO token, no JS player, audio-only 251/opus over https); `web` is
-the fallback, and both extras exist to keep it usable — yt-dlp DROPS `web` from
-`default` when no JS runtime is present, so Deno (`deno` extra) + yt-dlp-ejs (`default`
-extra) is what keeps a fallback at all, and the **bgutil PO-token sidecar** (compose
-service on :4416, plugin pin hand-checked in lockstep — NOT covered by `just pins`, see
-rule 6a) mints the GVS token `web`'s formats need. Format ladder
+the config names **no client of its own** — it passes `default`, yt-dlp's own list
+(`tv_samsung,visionos` at 2026.11.23), and subtracts `tv_samsung`: its URLs 403 until
+the info-dict's `available_at` (a pre-roll ad window, ~4–5 s), and the probe and ffmpeg
+fetch at once. Tracking upstream's default IS the strategy: yt-dlp moves it when YouTube
+breaks a client. Any client name in these docs is a record of what `default` resolved to
+at the time — **re-verify on every yt-dlp bump**. `visionos` carries playback (no PO
+token, no JS player, audio-only 251/opus over https). The fallbacks are yt-dlp's own,
+per video: for a made-for-kids video `visionos` refuses, it appends `web_embedded` (only
+with a JS runtime) and `ios_producer`; for an age-gated one, `web_embedded`, whose
+muxed itag 18 waits out the same kind of ad window and so probes DEAD. Both extras
+exist for `web_embedded` — Deno (`deno` extra) + yt-dlp-ejs (`default` extra) solve its
+JS challenges, and the **bgutil PO-token sidecar** (compose service on :4416, plugin pin
+asserted by `just pins`) mints the GVS token its https formats need. A failed solve is
+silent until a video needs the fallback, and yt-dlp then reports `visionos`'s reason
+("This video is not available"): a `[jsc] Error solving` warning ahead of the `ERROR`
+means the solver, not the video. Format ladder
 `bestaudio/best[height<=360]/best` — the 360p cap matters: on the muxed fallback rung,
 plain `best` would stream ~120 MB of 1080p video per song just for ffmpeg's `-vn` to
 discard. `_record_serving_format` warns once per format_id when serves degrade to
@@ -190,19 +196,19 @@ ARCHITECTURE.md#the-music-search-fallback.
 
 ## Recipes
 
-**Bump yt-dlp**: it is exact-pinned; if `bgutil-ytdlp-pot-provider` moves too, bump the
-compose image tag in the same commit. The pin is currently a **nightly** (`.dev0`,
-`allow-prereleases = true`) because the newest stable, 2026.7.4, 403s on the media fetch
-for nearly every video under YouTube's current GVS enforcement — extraction succeeds, so
-the client ladder never degrades and the song dies at ffmpeg with the stream refused.
-**Check for a stable newer than 2026.7.4 before assuming a nightly
-is still required**, and move back to one when it ships — `security.yml`'s weekly
-`ytdlp-stable-watch` job warns when PyPI has one, since nothing else notices a nightly
-quietly becoming permanent. **Rolling the image back reinstates the broken stable**: the
-change is data-safe (nothing new is persisted; both caches are TTL'd and self-heal within
-the hour) but rolling back restores the outage this pin exists to fix, so never do it to
-chase an unrelated symptom. After any dependency change, `just
-test-image-rebuild` before `DOCKER=1` recipes. Then run **`just ytdl-formats <url>`**
+**Bump yt-dlp**: it is exact-pinned to a stable release; if `bgutil-ytdlp-pot-provider`
+moves too, bump the compose image tag in the same commit. A nightly (`.dev0`) needs
+`allow-prereleases = true` on the pin, and `security.yml`'s weekly `ytdlp-stable-watch`
+job warns once PyPI has a stable newer than a pinned nightly, since nothing else notices
+a nightly quietly becoming permanent. **Test the media fetch, not only the extraction**:
+a build whose URLs 403 extracts fine, so the client ladder never degrades and the song
+dies at the probe or at ffmpeg. GET the selected URL the moment extraction returns, as
+the bot does, and read the info-dict's `available_at` — a lead client whose URLs wait out
+an ad window fails every song (why `-tv_samsung` is subtracted). **A pin that falls
+behind YouTube's player fails soft**: the JS challenge solver breaks on a new player
+version, every extraction logs `[jsc] Error solving`, and only the videos `visionos`
+refuses stop playing — treat that warning as a reason to bump. After any dependency
+change, `just test-image-rebuild` before `DOCKER=1` recipes. Then run **`just ytdl-formats <url>`**
 against a real video and reconcile what it prints with the format claims in
 `src/youtube.py` (the client ladder, `_STREAM_CANDIDATES`, the passthrough itag
 allowlist) — those claims are empirical and both YouTube and yt-dlp move under them.
