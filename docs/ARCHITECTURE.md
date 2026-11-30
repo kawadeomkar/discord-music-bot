@@ -127,7 +127,7 @@ These containers are defined in [docker-compose.yml](../docker-compose.yml). A d
 | `discord-redis` | `redis:7-alpine` | AOF persistence, 256 MB `volatile-lru` eviction, healthcheck |
 | `discord-postgres` | `postgres:18-alpine` | The durable tier (`play_history`). On the `archive` profile, which the deploy tooling activates from `HISTORY_ARCHIVE_ENABLED` — Compose never reads that flag itself, so a raw `docker compose up` deploys no Postgres; NOT in `depends_on` — the outbox buffers in Redis until it comes up. Volume target is `/var/lib/postgresql` (the 18+ image layout — the old `.../data` path would store the cluster outside the volume) plus a `postgres-backups` volume at `/backups` for `pg_backup.sh`'s nightly dumps |
 | `discord-pot-provider` | `brainicism/bgutil-ytdlp-pot-provider:2.0.2` (tag locked to the pip plugin pin) | GVS Proof-of-Origin token minting for yt-dlp's fallback client, `127.0.0.1:4416`; NOT in `depends_on` — the bot degrades gracefully without it (see [PO_TOKEN_SIDECAR_PLAN.md](PO_TOKEN_SIDECAR_PLAN.md)) |
-| `discord-otel-lgtm` | `grafana/otel-lgtm` | All-in-one Grafana (UI `:3000`) + Tempo + Loki + Prometheus, OTLP gRPC on `:4317`. On the `observability` profile, which the deploy tooling activates from `OBSERVABILITY_ENABLED`, and on `metrics` ([The observability profile](#the-observability-profile)) |
+| `discord-otel-lgtm` | `grafana/otel-lgtm` | All-in-one Grafana (UI `:3000`) + Tempo + Loki + Prometheus, OTLP gRPC on `:4317`. On the `observability` profile, which the deploy tooling activates from `OBSERVABILITY_ENABLED` ([The observability profile](#the-observability-profile)) |
 
 `network_mode: host` is used because the bot makes only outbound connections — no inbound ports are needed.
 
@@ -1935,11 +1935,16 @@ collector with no exporter is a ~1 GB stack holding nothing. With the flag on,
 (interpolated in compose, so `.env` wins) points the bot at a collector elsewhere —
 the profile still deploys the bundled one, which then sits idle.
 
-`otel-lgtm` is on the `metrics` profile too: `otelcol-metrics` pushes into it, and
-`-debug`'s Postgres cpu/mem row reads its Prometheus, so `metrics` alone deploys what
-it needs. Deactivating a profile never stops what it started, so `just down` names
-every profile, and `deploy_docker.sh` warns when it finds `discord-otel-lgtm` running
-with both profiles off.
+The flag is the only thing that deploys `otel-lgtm`, and with it Grafana. The
+`metrics` profile (`otelcol-metrics`, which mounts the Docker socket and so stays a
+separate opt-in) is an add-on to it: the sidecar pushes into `otel-lgtm`, and
+`-debug`'s Postgres cpu/mem row reads that Prometheus, so `resolve_observability_profile`
+exits 1 on `metrics` while the flag is off. `otelcol-metrics` carries no `depends_on`
+on `otel-lgtm`: the raw-compose recipes (`just logs`, `just ps`) read
+`COMPOSE_PROFILES` but never the flag, and Compose rejects a project whose active
+service depends on an inactive one. Deactivating a profile never stops what it
+started, so `just down` names every profile, and `deploy_docker.sh` warns when it
+finds `discord-otel-lgtm` running with the flag off.
 
 
 ---

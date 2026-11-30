@@ -108,8 +108,8 @@ if [ "$ARCHIVE_ENABLED" -eq 0 ] \
     echo "         Stop it with: just down   (then re-run this deploy)" >&2
     echo "         Archived rows survive in the postgres-data volume either way." >&2
 fi
-# The same for the observability stack, unless `metrics` still deploys it.
-if [ "$OTEL_LGTM_DEPLOYED" -eq 0 ] \
+# The same for the observability stack.
+if [ "$OBSERVABILITY_ACTIVE" -eq 0 ] \
     && [ -n "$(docker ps -q --filter 'name=^discord-otel-lgtm$' 2>/dev/null)" ]; then
     echo "WARNING: observability is disabled but discord-otel-lgtm is still running" >&2
     echo "         from an earlier deploy, and the bot no longer exports to it." >&2

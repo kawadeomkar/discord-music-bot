@@ -890,11 +890,20 @@ class TestComposeObservabilityProfile:
     The bot exports only while OBSERVABILITY_ENABLED is true, and the deploy
     derives the profile from the same flag."""
 
-    def test_otel_lgtm_is_on_both_profiles(self) -> None:
-        """`metrics` too: otelcol-metrics pushes into otel-lgtm, so that profile
-        alone has to deploy what it writes to."""
+    def test_otel_lgtm_is_on_the_observability_profile_only(self) -> None:
+        """The flag is the one thing that deploys it, and Grafana with it. On
+        `metrics` too, a deployment without the flag would run Grafana with no
+        traces or logs to show."""
         block = _service_block("otel-lgtm")
-        assert 'profiles: ["observability", "metrics"]' in block
+        assert 'profiles: ["observability"]' in block
+
+    def test_otelcol_metrics_does_not_depend_on_it(self) -> None:
+        """Compose rejects a project whose active service depends on an inactive
+        one, and the raw recipes (`just logs`, `just ps`) read `metrics` from .env
+        without ever activating `observability`. The resolver enforces the pairing
+        instead."""
+        block = _service_block("otelcol-metrics")
+        assert "depends_on" not in block
 
     def test_the_bot_does_not_depend_on_it(self) -> None:
         # Same rule as the archive services: an un-profiled service depending on
@@ -1405,21 +1414,33 @@ class TestObservabilityProfileDerivation(_FlagProfileDerivation):
         assert result == "observability"
 
     @pytest.mark.parametrize(
-        ("dotenv", "deployed"),
+        ("dotenv", "env"),
         [
-            ("", "0"),
-            ("OBSERVABILITY_ENABLED=true\n", "1"),
-            ("COMPOSE_PROFILES=metrics\n", "1"),
+            ("COMPOSE_PROFILES=metrics\n", {}),
+            ("", {"COMPOSE_PROFILES": "ops,metrics"}),
+            (
+                "COMPOSE_PROFILES=metrics\nOBSERVABILITY_ENABLED=true\n",
+                {"OBSERVABILITY_ENABLED": "false"},
+            ),
         ],
     )
-    def test_otel_lgtm_deployed_covers_both_profiles(
-        self, tmp_path: Path, dotenv: str, deployed: str
+    def test_metrics_without_the_flag_refuses(
+        self, tmp_path: Path, dotenv: str, env: dict[str, str]
     ) -> None:
-        # deploy_docker.sh's stale-container warning reads this, so `metrics`
-        # deploying otel-lgtm on its own must count.
-        script = self._BOTH + 'printf "%s" "$OTEL_LGTM_DEPLOYED"'
-        result = self._resolve(tmp_path, dotenv, script)
-        assert result.stdout == deployed
+        """otelcol-metrics pushes into otel-lgtm, which only the flag deploys, so
+        `metrics` alone would run a sidecar with nowhere to send. From .env or the
+        process environment alike, and the environment's `false` wins."""
+        result = self._resolve(tmp_path, dotenv, self._BOTH + "echo deployed", **env)
+        assert result.returncode == 1
+        assert "deployed" not in result.stdout
+        assert "OBSERVABILITY_ENABLED=true" in result.stderr
+        assert "remove `metrics`" in result.stderr
+
+    def test_metrics_with_the_flag_deploys_both(self, tmp_path: Path) -> None:
+        result = self._resolve_both(
+            tmp_path, "COMPOSE_PROFILES=metrics\nOBSERVABILITY_ENABLED=true\n"
+        )
+        assert result == "metrics,observability"
 
     def test_the_password_preflight_keeps_the_archive_removal(
         self, tmp_path: Path

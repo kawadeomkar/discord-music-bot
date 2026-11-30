@@ -110,6 +110,6 @@ Dockerfile            # 3 stages: builder (deps) → test (adds test+lint groups
 docker-compose.yml    # bot (host network) + redis + bgutil-pot-provider by default;
                       # postgres + db-migrate (one-shot, `archive` profile), db-backfill
                       # (one-shot, `ops` profile, run by hand), otel-lgtm (`observability`
-                      # and `metrics` profiles), otelcol-metrics (`metrics` profile)
+                      # profile), otelcol-metrics (`metrics` profile, needs `observability`)
 .github/workflows/    # ci.yml, security.yml (pip-audit), todo-to-issue.yml
 ```

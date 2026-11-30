@@ -276,26 +276,30 @@ resolve_archive_profile() {
 
 # resolve_observability_profile — OBSERVABILITY_ENABLED into the compose
 # `observability` profile (otel-lgtm), the same derivation as the archive's.
-# Exports COMPOSE_PROFILES, OBSERVABILITY_ACTIVE (0/1) and OTEL_LGTM_DEPLOYED
-# (0/1: either profile that deploys otel-lgtm is active); never the flag itself,
-# which compose passes through to the bot. Call it after resolve_archive_profile,
-# so it sees the final list. See docs/ARCHITECTURE.md#the-observability-profile.
+# Exports COMPOSE_PROFILES and OBSERVABILITY_ACTIVE (0/1); never the flag itself,
+# which compose passes through to the bot. `metrics` with the flag off exits 1:
+# otelcol-metrics pushes into otel-lgtm, which only this profile deploys. Call it
+# after resolve_archive_profile, so it sees the final list. See
+# docs/ARCHITECTURE.md#the-observability-profile.
 resolve_observability_profile() {
     _flag_enabled OBSERVABILITY_ENABLED
     OBSERVABILITY_ACTIVE="$FLAG_ENABLED"
     _set_profile observability "$OBSERVABILITY_ACTIVE"
-    OTEL_LGTM_DEPLOYED="$OBSERVABILITY_ACTIVE"
-    case ",$COMPOSE_PROFILES," in *,metrics,*) OTEL_LGTM_DEPLOYED=1 ;; esac
     if [ "$OBSERVABILITY_ACTIVE" -eq 1 ]; then
         echo "Observability: ENABLED — deploying otel-lgtm, exporting traces + logs" >&2
-    elif [ "$OTEL_LGTM_DEPLOYED" -eq 1 ]; then
-        echo "Observability: disabled — the bot exports nothing; otel-lgtm" >&2
-        echo "still runs for the \`metrics\` profile (OBSERVABILITY_ENABLED=true" >&2
-        echo "to send it traces + logs too)" >&2
     else
+        case ",$COMPOSE_PROFILES," in
+            *,metrics,*)
+                echo "COMPOSE_PROFILES includes \`metrics\`, but OBSERVABILITY_ENABLED is" >&2
+                echo "not true: otelcol-metrics pushes into otel-lgtm (Grafana), which" >&2
+                echo "only that flag deploys. Set OBSERVABILITY_ENABLED=true in .env, or" >&2
+                echo "remove \`metrics\` from COMPOSE_PROFILES." >&2
+                exit 1
+                ;;
+        esac
         echo "Observability: disabled — no otel-lgtm deployed (the default)" >&2
     fi
-    export OBSERVABILITY_ACTIVE OTEL_LGTM_DEPLOYED
+    export OBSERVABILITY_ACTIVE
 }
 
 # resolve_external_postgres_env — fill EXTERNAL_PG_ENV with `-e POSTGRES_URL=…`

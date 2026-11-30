@@ -384,9 +384,9 @@ services:
     # Grafana + Tempo + Loki + Prometheus, ~1 GB. OPT-IN like the archive tier:
     # resolve_observability_profile derives `observability` from
     # OBSERVABILITY_ENABLED on every deploy path, so a default deployment runs
-    # only the bot, Redis and the PO-token sidecar. Also on `metrics`, because
-    # otelcol-metrics pushes here. See docs/ARCHITECTURE.md#the-observability-profile.
-    profiles: ["observability", "metrics"]
+    # only the bot, Redis and the PO-token sidecar. See
+    # docs/ARCHITECTURE.md#the-observability-profile.
+    profiles: ["observability"]
     # Pinned (was :latest): the two grafana/ bind mounts below reach into
     # image-internal paths (/otel-lgtm/grafana/conf/provisioning/...), so an
     # unwatched image bump could move them out from under us. On every bump,
@@ -465,8 +465,9 @@ services:
     # process that can talk to that socket can create a privileged container and
     # own the host. That is not a cost to add to every deploy silently, so it is a
     # choice the operator makes. Without it the stack still runs; the dashboard's
-    # container panels and `-debug`'s postgres cpu/mem row read `n/a`. The profile
-    # deploys otel-lgtm too, so it works whether or not OBSERVABILITY_ENABLED is set.
+    # container panels and `-debug`'s postgres cpu/mem row read `n/a`. It pushes
+    # into otel-lgtm, so it needs OBSERVABILITY_ENABLED=true as well:
+    # resolve_observability_profile refuses `metrics` without it.
     #
     # The hardening below is defence in depth, NOT the mitigation — nothing the
     # container drops takes away what the socket grants. Keep this collector free

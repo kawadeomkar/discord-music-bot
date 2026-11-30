@@ -33,9 +33,10 @@ OBSERVABILITY_ENABLED=true
   stops exporting, and `just up` warns that `discord-otel-lgtm` is still running from
   the earlier deploy. `just down` followed by `just up` removes it. Its stored traces,
   logs and metrics stay in their volumes either way.
-- **The `metrics` profile deploys `otel-lgtm` too**, so `-debug`'s Postgres CPU/memory
-  row keeps working on a deployment that sets `COMPOSE_PROFILES=metrics`, with or
-  without the flag.
+- **The `metrics` profile now needs the flag.** Its sidecar pushes into `otel-lgtm`,
+  which only `OBSERVABILITY_ENABLED=true` deploys, so a deploy with `metrics` in
+  `COMPOSE_PROFILES` and the flag off refuses to start. Add the flag, or remove
+  `metrics`; without it `-debug`'s Postgres CPU/memory row reads `n/a`.
 - **`OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` set in `.env` now reach the
   container.** Compose used to override both, so an enabled bot can now report to a
   collector on another host.
