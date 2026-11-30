@@ -17,6 +17,16 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.58.4 — 2026-11-30
+
+**An update to the voice-encryption library.** `davey`, which discord.py uses for
+Discord's end-to-end encrypted voice (DAVE), moves from 0.1.6 to 0.1.7. Its only change is
+that it now builds on Python 3.15, which a later move of the image to Python 3.15 needs.
+No behaviour changes.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely**: only the library version changes.
+
 ## 2.58.3 — 2026-11-30
 
 **A `-play --now` whose interrupted song later fails to come back no longer leaves a
