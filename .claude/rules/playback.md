@@ -10,10 +10,10 @@ paths:
   - "src/musicbot.py"
   - "src/main.py"
   - "src/util.py"
-  - "src/commands/{clear,join,jump,now,pause,play,queue,remove,replay,resume,shuffle,skip,stop,volume}.py"
+  - "src/commands/{clear,join,jump,now,pause,play,queue,remove,replay,restart,resume,shuffle,skip,stop,volume}.py"
   - "src/commands/_common.py"
   - "tests/test_{musicplayer,guild_queue,queue_item,play_placement,play_pipeline,queue_progress,queue_rows,musicbot,main,util}.py"
-  - "tests/commands/test_{clear,join,now,pause,play,queue,remove,replay,resume,shuffle,skip,stop,volume}.py"
+  - "tests/commands/test_{clear,join,now,pause,play,queue,remove,replay,restart,resume,shuffle,skip,stop,volume}.py"
 ---
 
 # Playback: `-play`, the queue, interjection and the Now Playing host
@@ -85,8 +85,14 @@ PHASE 1 — RESOLVE (enqueue time, instant on repeats):
   failure past the join. What the flat path gives up on the placements that take it
   is the enqueue-time playability check — an age-gated, region-blocked or
   members-only video has an id, a title and a duration, so it queues and fails at
-  its turn instead of failing the command. An EMPTY page is final for its term (the
-  processed search would re-send the same POST). A search every term misses asks
+  its turn instead of failing the command. An age-gated top hit of a TYPED search is
+  re-pointed instead: `YTDL.rescue_age_restricted` runs where its stream fails (the
+  enqueue warm, whose item `_warm_stream` swaps into the slot, or `yt_stream` at
+  play time), asks music search for the ask, and replaces the ask's source-cache
+  entry. A Spotify item rebuilds its ask from `QueueObject.resolved_from` (term,
+  ISRC, length), which `yt_source` stamps and `_resolve_source` keeps. docs/ARCHITECTURE.md#an-age-restricted-top-hit.
+  An EMPTY page is final for its term (the processed search would re-send the same
+  POST). A search every term misses asks
   music search once: a walled search answers in ~1.8–2.1s, and a genuine miss
   costs what flat misses always did. docs/ARCHITECTURE.md#what-the-fallback-costs.
   A live/duration-less first result
@@ -139,7 +145,7 @@ code in the repo. Its bookkeeping invariants:
   otherwise).
 - The Redis start write is `pop_queue_and_start_song` (MULTI/EXEC: LPOP + state HSET +
   now_playing HSET) so a crash can never observe the song absent from both the queue and
-  `current_song_url`. Crash-recovered songs use `set_current_song_state` (no LPOP —
+  `current_song`. Crash-recovered songs use `set_current_song_state` (no LPOP —
   they were never on the Redis list; `persisted=False` on the QueueObject encodes this,
   read only via `guild_queue.is_persisted()`).
 - `play_start_epoch` is **backdated by the FFmpeg `-ss` start offset** so recovery math
@@ -423,7 +429,7 @@ restart) is gated to dedicated cards — deleting a response would destroy a use
 | `_playback_gate` (+ holds) | loop consuming the queue before a real voice connection / while `-play` resolves or `-resume` rejoins |
 | `play_next` (Event) | song-end handoff from the audio thread |
 | `_np_edit_lock` | concurrent NP message edits |
-| claim-then-null on `_prefetch_task` | exactly-one-consumer of a prefetch result (loop vs interject vs `-replay`). Every write of a new task goes through `ensure_prefetch()`, which never starts one over a task already in the slot: loop() settles only the task it reads, so a second one's claim drifts `_cursor` for good |
+| claim-then-null on `_prefetch_task` | exactly-one-consumer of a prefetch result (loop vs interject vs `-restart`). Every write of a new task goes through `ensure_prefetch()`, which never starts one over a task already in the slot: loop() settles only the task it reads, so a second one's claim drifts `_cursor` for good |
 
 The dequeue commit and the start transaction's server-side LPOP share ONE mutex hold,
 via `GuildQueue.commit_dequeue()` — the async context manager the playback loop wraps
@@ -476,7 +482,7 @@ parse) → `QueueObject` + `GuildQueue._rehydrate` → **a read-only property on
 returning `self.queued.<field>`, if a playing song reads it**. A playing song HOLDS the
 entry it was built from (`YTDL.queued`), so the field crosses into playback with no
 keyword and comes back through the `replace(song.queued, …)` rebuilds — the requeue of a
-completed prefetch, `interject()`'s resume tail, and `commands/replay.py` — without being
+completed prefetch, `interject()`'s resume tail, and `commands/restart.py` — without being
 named at any of them. What each rebuild still names is what it deliberately does NOT carry: the fields the resolve learned, and the
 play state a new entry must not inherit — the resume tail resets `stream_attempts` and
 `failed_format_ids` because it is producing audio, where `_requeued_form` inherits the
@@ -492,10 +498,10 @@ takes the same form. The rebuilds are
 invisible to the tests while their song fixtures are bare `MagicMock()` — drive one off
 a real `YTDL` (the `ytdl_instance` fixture takes carried fields as kwargs) or off a
 double wired with `give_queue_object`, so a dropped field fails the suite rather than a
-guild. If it is a DURABLE property of the play rather than of the queue slot, it also
-needs `StateField` + `GuildStateData` + `_now_playing_state_mapping` +
-`_TRANSIENT_SONG_FIELDS` **and `SongQueueEntry.from_song` / `from_crashed_state`**, or a
-crash silently resets it (see `is_resume`/`start_paused`, and `user_input`, which came
+guild. If it is a DURABLE property of the play rather than of the queue slot,
+**`SongQueueEntry.from_song` must carry it too**: the state hash parks that entry whole
+(`docs/ARCHITECTURE.md#the-parked-song`), so a field `from_song` leaves out is one a
+crash silently resets (see `is_resume`/`start_paused`, and `user_input`, which came
 back `None` on the one song that was playing).
 
 **An UNRESOLVED item takes the same checklist**, and nothing more: a collection's tracks

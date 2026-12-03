@@ -17,6 +17,92 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.60.1 — 2026-11-30
+
+**Songs whose top YouTube result is age-restricted now play.** Some searches found a
+video, but one YouTube will not play without a signed-in, adult account — `yoru ni kakeru
+yoasobi` is one. Played straight away, the request failed with yt-dlp's "Sign in to
+confirm your age. Use --cookies-from-browser…"; queued behind another song, it showed up
+in the queue and was then skipped with the same message. Both now ask YouTube Music for
+the song instead and play what it finds, skipping the restricted video. That covers
+Spotify tracks too, single or from a playlist.
+
+- **A queued one may change name in the queue** a few seconds after it is added: the
+  bot finds out the video is restricted when it starts fetching it, and swaps in YouTube
+  Music's answer then. The card you got when you queued it still names the first video.
+- **YouTube Music's answers are chosen more carefully.** The bot now reads the artist
+  YouTube Music lists next to each result and its top pick, so "Kendrick Lamar - Not Like
+  Us" plays the song rather than a clip that mentions him, and searches typed in Japanese,
+  Korean, Russian, Hindi and other non-Latin scripts can be matched at all. It also turns
+  down answers that merely share your words: a search that names no artist (`how to tie
+  a tie`, a meme, a video essay) now plays YouTube Music's answer only when YouTube
+  Music itself backs it, instead of whichever song happens to carry those words. A few
+  searches that used to play something loosely related, mostly non-music ones, now say
+  nothing was found. This only matters for searches YouTube refused to answer.
+- **A Spotify track no longer plays a mislabelled upload.** When the upload YouTube
+  finds by the track's recording code runs well off Spotify's length (one track in about
+  a hundred, measured), the bot now falls back to searching the title instead.
+- **When even YouTube Music has nothing**, the message is now "That search's top result
+  is age-restricted, and I couldn't find another upload of it." instead of yt-dlp's
+  cookie advice.
+- **A link to an age-restricted video still fails**, as before: it names that video.
+- **Cost:** a request that hits this pays about 1.5–2 seconds more than it took to fail
+  before, once; the answer is then remembered for a day against the words you typed.
+- **Nothing to do, and safe to roll back.** No setting, key or service. Remembered
+  answers are ordinary cache entries with one extra field, and queued Spotify songs
+  carry three extra fields on the saved queue; an older version ignores both (it
+  rewrites the saved queue once, the first time it removes such a song).
+
+## 2.60.0 — 2026-11-30
+
+**`-replay` now plays the song before the one playing, and the old `-replay` is
+`-restart`.** Until this release `-replay` (and `-rp`) started the current song over;
+that is now `-restart`, alias `-rs`, and works the same way, with its replies reading
+"Restarting" rather than "Replaying". `-replay`, `-rp` and the new `-previous` play the
+last song that finished again, from the beginning — handy after a `-skip` by mistake. A
+song that is playing is interrupted and picks up where it left off once the replay ends
+(unless it had only seconds left), and a paused one comes back playing. With nothing
+playing the replay plays next, and if the bot has left voice it joins first. Run it
+again and it goes one song further back. It has a 5-second per-server cooldown, as the
+old command did. Tell your users: anyone used to `-rp` or `-replay` restarting the
+current song now needs `-restart`.
+
+**`-play --now` and `-replay` check the song's stream link before they interrupt.**
+A cached link that YouTube had since revoked used to be noticed only after the current
+song stopped, so its replacement was fetched in silence; the check now runs while the
+current song keeps playing, and a link that cannot be replaced leaves the current song
+alone. A song whose link was checked in the last few seconds is not checked again.
+
+**If you watch the bot's traces, queries on the old names change meaning.** The
+restart command's spans and attributes moved: `bot.replay` → `bot.restart`,
+`player.replay` → `player.restart`, `replay.outcome`/`replay.position`/`replay.stopped`
+→ `restart.*`, `song.is_replay` → `song.is_restart`, `song.ended_by=replay` →
+`restart`, and the link kinds `replay_of`/`replayed_song` → `restart_of`/
+`restarted_song`. `bot.replay` and `command.replay` now time the NEW command, which
+records `replay.route` or `replay.refused`; `replay.outcome` is no longer written by
+anything. A per-command panel keyed on span name shows one `command.replay` series that
+changes meaning at the deploy.
+
+Nothing to migrate, and rolling back is safe — nothing written to Redis or Postgres
+changes shape.
+
+## 2.59.0 — 2026-11-30
+
+**The playing song is parked in Redis once.** Nothing changes in chat. Since 2.53.3 the
+state hash `guild:{id}:state` has held the playing song twice: whole, under
+`current_song`, and again as thirteen `current_song_*` fields kept for the builds before
+it. This release stops writing the thirteen and reads `current_song` alone.
+
+- **Deploy from 2.53.3 or later, and a song playing across the deploy resumes where it
+  was.** Those builds already write the entry this one reads. Coming straight from an
+  older build, the song playing at that moment is not resumed; the queue behind it is.
+- **Rolling back costs the song that is playing.** Every earlier build looks for the
+  thirteen fields first and finds none, so a rollback made mid-song picks up at the next
+  song in the queue instead of resuming. Nothing else is lost, and a rollback made while
+  nothing is playing loses nothing.
+- **The old fields clear themselves.** A state hash an earlier build wrote loses its
+  thirteen fields the next time a song starts or ends in that server. Nothing to do.
+
 ## 2.58.7 — 2026-11-30
 
 **An update to the voice-encryption library.** `davey`, which discord.py uses for

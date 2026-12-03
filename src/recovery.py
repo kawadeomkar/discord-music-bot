@@ -518,6 +518,14 @@ class VoiceWatchdog:
                 del self._countdowns[guild.id]
 
 
+def cold_start_left_something_playable(ctx: commands.Context, mp: MusicPlayer) -> bool:
+    """Whether a cold start refused AFTER its join should leave the session up:
+    with the connection up and the queue not empty, the songs are a sibling's
+    or a restored queue's, and a teardown would disconnect a working session.
+    Synchronous, so the caller decides before its gate release."""
+    return join_succeeded(ctx) and mp.queue.display_size() > 0
+
+
 def join_succeeded(ctx: commands.Context) -> bool:
     """Did the join a cold-start command just ran leave a USABLE voice client?
     is_connected(), not just the type: discord.py registers the client on the
