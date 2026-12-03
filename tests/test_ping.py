@@ -706,7 +706,9 @@ class TestProbePostgres:
 
 class TestProbeOtel:
     async def test_disabled_is_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(telemetry, "_tracer_provider", None)
+        # The default: a provider exists for trace ids, but nothing is exported.
+        monkeypatch.setattr(telemetry, "_tracer_provider", object())
+        monkeypatch.setattr(telemetry, "_exporting", False)
         r = await ping.probe_otel()
         assert r.state is ProbeState.OFF
 
@@ -725,13 +727,13 @@ class TestProbeOtel:
         through _settle and out of the dashboard driver BEFORE the skeleton send, and
         -ping answered with a bare error embed and no board at all.
         """
-        monkeypatch.setattr(telemetry, "_tracer_provider", object())
+        monkeypatch.setattr(telemetry, "_exporting", True)
         monkeypatch.setattr(telemetry, "_OTLP_ENDPOINT", endpoint)
         r = await ping.probe_otel()
         assert r.state is ProbeState.FAILED
 
     async def test_reachable_is_ok(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(telemetry, "_tracer_provider", object())
+        monkeypatch.setattr(telemetry, "_exporting", True)
         monkeypatch.setattr(telemetry, "_OTLP_ENDPOINT", "http://collector:4317")
         writer = MagicMock()
         writer.wait_closed = AsyncMock()
@@ -749,7 +751,7 @@ class TestProbeOtel:
     async def test_schemeless_endpoint_still_targets_host(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(telemetry, "_tracer_provider", object())
+        monkeypatch.setattr(telemetry, "_exporting", True)
         monkeypatch.setattr(telemetry, "_OTLP_ENDPOINT", "collector:4317")
         writer = MagicMock()
         writer.wait_closed = AsyncMock()
@@ -762,7 +764,7 @@ class TestProbeOtel:
         assert open_conn.await_args.args == ("collector", 4317)
 
     async def test_unreachable_is_down(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(telemetry, "_tracer_provider", object())
+        monkeypatch.setattr(telemetry, "_exporting", True)
         monkeypatch.setattr(telemetry, "_OTLP_ENDPOINT", "http://localhost:4317")
         with patch(
             "src.ping.asyncio.open_connection",

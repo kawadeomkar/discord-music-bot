@@ -208,50 +208,98 @@ _env_value() {
         || true
 }
 
-# resolve_archive_profile — HISTORY_ARCHIVE_ENABLED into the compose `archive`
-# profile, so that flag is the only switch. Exports COMPOSE_PROFILES and
-# ARCHIVE_ENABLED (0/1). Compose cannot derive it: profiles activate only from
-# COMPOSE_PROFILES or --profile, and `${FLAG:+archive}` yields `archive` for
-# `false` too. See docs/ARCHITECTURE.md#history-archive-tier.
-#
-# The export is unconditional, EMPTY INCLUDED — the process environment beats
-# .env, which is how a flag flipped to false overrides an older .env still
-# carrying COMPOSE_PROFILES=archive. Only that element is owned; other profiles
-# survive. Garbage exits 1 in config.history_archive_enabled's own terms: a
-# deploy that disagreed with the bot it deploys is the worst outcome.
-resolve_archive_profile() {
-    local env_file=".env" flag profiles rest item
-    flag="${HISTORY_ARCHIVE_ENABLED:-$(_env_value HISTORY_ARCHIVE_ENABLED "$env_file")}"
+# _flag_enabled <NAME> — sets FLAG_ENABLED to 1 or 0 for a strict boolean flag,
+# the process environment first and .env second (compose's precedence). Garbage
+# exits 1 in config._parse_bool_env's own terms: a deploy that disagreed with the
+# bot it deploys is the worst outcome. Called as a plain statement, never inside
+# $(…), so that exit ends the caller rather than a subshell.
+_flag_enabled() {
+    local name="$1" flag
+    # eval because this file is sourced from zsh too, which has no indirect
+    # expansion. $name is always a literal from this file.
+    eval "flag=\${$name:-}"
+    flag="${flag:-$(_env_value "$name" .env)}"
     flag="$(printf '%s' "$flag" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     case "$flag" in
-        "" | false | 0 | no) ARCHIVE_ENABLED=0 ;;
-        true | 1 | yes) ARCHIVE_ENABLED=1 ;;
+        "" | false | 0 | no) FLAG_ENABLED=0 ;;
+        true | 1 | yes) FLAG_ENABLED=1 ;;
         *)
-            echo "HISTORY_ARCHIVE_ENABLED must be one of true/false, 1/0, or yes/no" >&2
+            echo "$name must be one of true/false, 1/0, or yes/no" >&2
             echo "(case-insensitive); got '$flag'. The bot refuses to start on this" >&2
             echo "value, so the deploy refuses too." >&2
             exit 1
             ;;
     esac
+}
 
-    # Rebuild the list without `archive` rather than appending to it: this runs
-    # on every deploy, so a plain append would accumulate duplicates, and a
-    # disabled flag has to be able to REMOVE the element it did not add.
-    profiles="${COMPOSE_PROFILES:-$(_env_value COMPOSE_PROFILES "$env_file")}"
-    rest=""
+# _set_profile <profile> <0|1> — COMPOSE_PROFILES with <profile> removed, then
+# re-added when 1, exported. Rebuilt rather than appended: this runs on every
+# deploy, so an append would accumulate duplicates, and a disabled flag has to be
+# able to REMOVE an element it did not add. Other profiles survive.
+#
+# The export is unconditional, EMPTY INCLUDED — the process environment beats
+# .env, which is how a flag flipped to false overrides an older .env still
+# carrying the profile. For the same reason a set-but-empty list counts as set
+# (`${COMPOSE_PROFILES-…}`): the resolver before this one may have emptied it,
+# and reading .env then would restore the element that resolver removed.
+_set_profile() {
+    local profile="$1" on="$2" profiles rest="" item
+    profiles="${COMPOSE_PROFILES-$(_env_value COMPOSE_PROFILES .env)}"
     while IFS= read -r item; do
-        case "$item" in "" | archive) continue ;; esac
+        if [ -z "$item" ] || [ "$item" = "$profile" ]; then continue; fi
         rest="${rest:+$rest,}$item"
     done <<< "$(printf '%s' "$profiles" | tr ',' '\n' | tr -d '[:blank:]')"
-
-    if [ "$ARCHIVE_ENABLED" -eq 1 ]; then
-        COMPOSE_PROFILES="${rest:+$rest,}archive"
-        echo "History archive: ENABLED — deploying postgres + db-migrate" >&2
+    if [ "$on" -eq 1 ]; then
+        COMPOSE_PROFILES="${rest:+$rest,}$profile"
     else
         COMPOSE_PROFILES="$rest"
+    fi
+    export COMPOSE_PROFILES
+}
+
+# resolve_archive_profile — HISTORY_ARCHIVE_ENABLED into the compose `archive`
+# profile, so that flag is the only switch. Exports COMPOSE_PROFILES and
+# ARCHIVE_ENABLED (0/1). Compose cannot derive it: profiles activate only from
+# COMPOSE_PROFILES or --profile, and `${FLAG:+archive}` yields `archive` for
+# `false` too. See docs/ARCHITECTURE.md#history-archive-tier.
+resolve_archive_profile() {
+    _flag_enabled HISTORY_ARCHIVE_ENABLED
+    ARCHIVE_ENABLED="$FLAG_ENABLED"
+    _set_profile archive "$ARCHIVE_ENABLED"
+    if [ "$ARCHIVE_ENABLED" -eq 1 ]; then
+        echo "History archive: ENABLED — deploying postgres + db-migrate" >&2
+    else
         echo "History archive: disabled — no postgres deployed (the default)" >&2
     fi
-    export COMPOSE_PROFILES ARCHIVE_ENABLED
+    export ARCHIVE_ENABLED
+}
+
+# resolve_observability_profile — OBSERVABILITY_ENABLED into the compose
+# `observability` profile (otel-lgtm), the same derivation as the archive's.
+# Exports COMPOSE_PROFILES and OBSERVABILITY_ACTIVE (0/1); never the flag itself,
+# which compose passes through to the bot. `metrics` with the flag off exits 1:
+# otelcol-metrics pushes into otel-lgtm, which only this profile deploys. Call it
+# after resolve_archive_profile, so it sees the final list. See
+# docs/ARCHITECTURE.md#the-observability-profile.
+resolve_observability_profile() {
+    _flag_enabled OBSERVABILITY_ENABLED
+    OBSERVABILITY_ACTIVE="$FLAG_ENABLED"
+    _set_profile observability "$OBSERVABILITY_ACTIVE"
+    if [ "$OBSERVABILITY_ACTIVE" -eq 1 ]; then
+        echo "Observability: ENABLED — deploying otel-lgtm, exporting traces + logs" >&2
+    else
+        case ",$COMPOSE_PROFILES," in
+            *,metrics,*)
+                echo "COMPOSE_PROFILES includes \`metrics\`, but OBSERVABILITY_ENABLED is" >&2
+                echo "not true: otelcol-metrics pushes into otel-lgtm (Grafana), which" >&2
+                echo "only that flag deploys. Set OBSERVABILITY_ENABLED=true in .env, or" >&2
+                echo "remove \`metrics\` from COMPOSE_PROFILES." >&2
+                exit 1
+                ;;
+        esac
+        echo "Observability: disabled — no otel-lgtm deployed (the default)" >&2
+    fi
+    export OBSERVABILITY_ACTIVE
 }
 
 # resolve_external_postgres_env — fill EXTERNAL_PG_ENV with `-e POSTGRES_URL=…`
@@ -329,7 +377,9 @@ warn_default_postgres_password() {
     local flag profiles
     flag="${HISTORY_ARCHIVE_ENABLED:-$(_env_value HISTORY_ARCHIVE_ENABLED "$env_file")}"
     flag="$(printf '%s' "$flag" | tr '[:upper:]' '[:lower:]')"
-    profiles="${COMPOSE_PROFILES:-$(_env_value COMPOSE_PROFILES "$env_file")}"
+    # Set-but-empty counts as set: resolve_archive_profile exports an empty list
+    # to override a stale `archive` still in .env.
+    profiles="${COMPOSE_PROFILES-$(_env_value COMPOSE_PROFILES "$env_file")}"
     case "$flag" in
         true | 1 | yes) : ;; # archive enabled — warn below
         *)

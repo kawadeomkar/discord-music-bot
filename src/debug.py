@@ -342,6 +342,7 @@ _CONFIG_ALLOWLIST: tuple[_ConfigVar, ...] = (
     _ConfigVar(
         name="POT_PROVIDER_URL", kind=_ConfigKind.URL, fallback="http://127.0.0.1:4416"
     ),
+    _ConfigVar(name="OBSERVABILITY_ENABLED", kind=_ConfigKind.VALUE, fallback="false"),
     _ConfigVar(name="OTEL_SDK_DISABLED", kind=_ConfigKind.VALUE, fallback="false"),
     _ConfigVar(
         name="OTEL_SERVICE_NAME", kind=_ConfigKind.VALUE, fallback="discord-music-bot"
@@ -1229,7 +1230,11 @@ async def read_container_metrics(
                 raise ValueError(f"response exceeded {_PROMETHEUS_MAX_BYTES} bytes")
             payload = orjson.loads(body)
     except Exception as e:  # noqa: BLE001 — an absent metrics stack is a row
-        log.warning(f"debug prometheus query failed: {type(e).__name__}: {e}")
+        # The base class alone is a TCP connect that failed after resolution: no
+        # otel-lgtm deployed (the default), which the row already renders as
+        # `n/a`. Its subclasses (DNS, TLS) and everything else still warn.
+        if type(e) is not aiohttp.ClientConnectorError:
+            log.warning(f"debug prometheus query failed: {type(e).__name__}: {e}")
         return None
     values: dict[str, float] = {}
     for series in payload.get("data", {}).get("result", []):

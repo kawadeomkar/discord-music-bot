@@ -65,7 +65,7 @@ _Durable-tier update: 2026-08-02 — history, Redis eviction, deployment topolog
 
 The discord-music-bot is a single-process Python asyncio application. It connects to Discord's gateway, resolves audio metadata from YouTube, Spotify, or SoundCloud, and streams Opus-encoded audio to Discord voice channels via FFmpeg.
 
-The data layer is two-tier: **Redis** holds runtime state (queue, playback state, volume — so the bot can recover after a container restart and rejoin the voice channel it was in), evictable caches, the capped `guild:{id}:history` display window, and the `history:outbox` write-ahead buffer; **Postgres** is the **opt-in** durable tier (`HISTORY_ARCHIVE_ENABLED`, default off) — the `play_history` table holds every played song, fed asynchronously from the outbox so the playback loop never awaits Postgres. The rule: data a user would miss a week later goes to Postgres; data that only matters to the running player stays in Redis, permanently. An OpenTelemetry pipeline exports traces, structured logs, and metrics to a local Grafana LGTM stack.
+The data layer is two-tier: **Redis** holds runtime state (queue, playback state, volume — so the bot can recover after a container restart and rejoin the voice channel it was in), evictable caches, the capped `guild:{id}:history` display window, and the `history:outbox` write-ahead buffer; **Postgres** is the **opt-in** durable tier (`HISTORY_ARCHIVE_ENABLED`, default off) — the `play_history` table holds every played song, fed asynchronously from the outbox so the playback loop never awaits Postgres. The rule: data a user would miss a week later goes to Postgres; data that only matters to the running player stays in Redis, permanently. An **opt-in** OpenTelemetry pipeline (`OBSERVABILITY_ENABLED`, default off) exports traces and structured logs to a local Grafana LGTM stack — see [The observability profile](#the-observability-profile).
 
 ```mermaid
 graph TD
@@ -119,7 +119,7 @@ graph TD
 
 ## Deployment
 
-Five containers are defined in [docker-compose.yml](../docker-compose.yml):
+These containers are defined in [docker-compose.yml](../docker-compose.yml). A default deployment runs three — the bot, Redis and the PO-token sidecar; Postgres and the observability stack are on opt-in compose profiles:
 
 | Container | Image | Key config |
 |---|---|---|
@@ -127,7 +127,7 @@ Five containers are defined in [docker-compose.yml](../docker-compose.yml):
 | `discord-redis` | `redis:7-alpine` | AOF persistence, 256 MB `volatile-lru` eviction, healthcheck |
 | `discord-postgres` | `postgres:18-alpine` | The durable tier (`play_history`). On the `archive` profile, which the deploy tooling activates from `HISTORY_ARCHIVE_ENABLED` — Compose never reads that flag itself, so a raw `docker compose up` deploys no Postgres; NOT in `depends_on` — the outbox buffers in Redis until it comes up. Volume target is `/var/lib/postgresql` (the 18+ image layout — the old `.../data` path would store the cluster outside the volume) plus a `postgres-backups` volume at `/backups` for `pg_backup.sh`'s nightly dumps |
 | `discord-pot-provider` | `brainicism/bgutil-ytdlp-pot-provider:2.0.2` (tag locked to the pip plugin pin) | GVS Proof-of-Origin token minting for yt-dlp's fallback client, `127.0.0.1:4416`; NOT in `depends_on` — the bot degrades gracefully without it (see [PO_TOKEN_SIDECAR_PLAN.md](PO_TOKEN_SIDECAR_PLAN.md)) |
-| `discord-otel-lgtm` | `grafana/otel-lgtm` | All-in-one Grafana (UI `:3000`) + Tempo + Loki + Mimir, OTLP gRPC on `:4317` |
+| `discord-otel-lgtm` | `grafana/otel-lgtm` | All-in-one Grafana (UI `:3000`) + Tempo + Loki + Prometheus, OTLP gRPC on `:4317`. On the `observability` profile, which the deploy tooling activates from `OBSERVABILITY_ENABLED` ([The observability profile](#the-observability-profile)) |
 
 `network_mode: host` is used because the bot makes only outbound connections — no inbound ports are needed.
 
@@ -143,7 +143,7 @@ graph LR
             Redis["discord-redis\n(Redis 7-alpine)\n127.0.0.1:6379"]
             PG["discord-postgres\n(Postgres 18-alpine)\n127.0.0.1:5432"]
             POT["discord-pot-provider\n(bgutil)\n127.0.0.1:4416"]
-            LGTM["discord-otel-lgtm\nGrafana :3000\nOTLP gRPC :4317"]
+            LGTM["discord-otel-lgtm (opt-in)\nGrafana :3000\nOTLP gRPC :4317"]
         end
         Bot -->|"localhost:6379"| Redis
         Bot -->|"localhost:5432 (asyncpg)"| PG
@@ -162,7 +162,7 @@ graph LR
 | `test` | Builder venv + `--only=main,test` deps + `tests/`; used by the container-test CI job, never pushed |
 | `runtime` | `ffmpeg` via apt, venv copied from builder (no Poetry in the final image), `src/` copied last for layer caching, `CMD python -m src.main`, `ENVIRONMENT=production` build-arg default |
 
-**Build & deploy**: three pipelines share one image (the `Dockerfile` runtime stage), one test gate (`just check` — ruff, pyright, pytest), and one secret set — they diverge only at the "run it" step. (1) **Compose** — [build_docker.sh](../build_docker.sh): gate, build the image tagged `:latest` + `:$GIT_SHA`, then hand off to [deploy_docker.sh](../deploy_docker.sh), which resolves the `archive` profile from `HISTORY_ARCHIVE_ENABLED`, applies pending migrations through the `db-migrate` one-shot (gating the deploy on the result, so a failed migration leaves the running bot untouched), and then `docker compose up -d`. Build and deploy are separate entry points on purpose (build once, deploy many): `./deploy_docker.sh <git-sha>` rolls back to any already-built image without a rebuild or a re-run of the gate, and refuses tags absent from the local store rather than letting Compose build one from the working tree and label it with that SHA. Developer-facing verbs (`just lint|types|test|check|build|up`) are indexed in the [justfile](../justfile), which CI's lint and test jobs also call rather than reimplement. (2) **Kubernetes dev** — `build_k8s_dev.sh`: same local gate, then an atomic Kustomize apply to Docker Desktop's built-in cluster (shared image store, no registry). (3) **Kubernetes prod** — `build_k8s_prod.sh`: deploy-only and provenance-gated (HEAD on `origin/main`, CI-built GHCR image must exist) against the k3s server. The two k8s entry points share their cluster guards and the atomic apply via `k8s_common.sh`; the compose and dev-cluster paths share the test gate and image build via [build_common.sh](../build_common.sh) — both are sourced libraries, not runnable. Teardown (either cluster): `k8s_down.sh`, the `docker compose down` peer. Manifests: `deploy/k8s/` (base + dev/production overlays); ops: `deploy/k8s/README.md`. Deploys are seamless by design — the pod is killed without cleanup and the next boot's crash recovery resumes playback (never "fix" the missing SIGTERM handler). At most one pipeline runs the bot at a time (single Discord token). CI (`.github/workflows/`) runs lint/type/test **and** the GHCR image build in one workflow (`ci.yml` — the build job is `needs`-gated on the three check jobs and `if`-gated to pushes on `main`; it was split out into a `build.yml` triggered by `workflow_run` until that turned out to tag images with the default branch's tip rather than the commit that passed), plus security scans (`security.yml`). Python setup is shared by `.github/actions/setup-python-env`.
+**Build & deploy**: three pipelines share one image (the `Dockerfile` runtime stage), one test gate (`just check` — ruff, pyright, pytest), and one secret set — they diverge only at the "run it" step. (1) **Compose** — [build_docker.sh](../build_docker.sh): gate, build the image tagged `:latest` + `:$GIT_SHA`, then hand off to [deploy_docker.sh](../deploy_docker.sh), which resolves the `archive` and `observability` profiles from `HISTORY_ARCHIVE_ENABLED` and `OBSERVABILITY_ENABLED`, applies pending migrations through the `db-migrate` one-shot (gating the deploy on the result, so a failed migration leaves the running bot untouched), and then `docker compose up -d`. Build and deploy are separate entry points on purpose (build once, deploy many): `./deploy_docker.sh <git-sha>` rolls back to any already-built image without a rebuild or a re-run of the gate, and refuses tags absent from the local store rather than letting Compose build one from the working tree and label it with that SHA. Developer-facing verbs (`just lint|types|test|check|build|up`) are indexed in the [justfile](../justfile), which CI's lint and test jobs also call rather than reimplement. (2) **Kubernetes dev** — `build_k8s_dev.sh`: same local gate, then an atomic Kustomize apply to Docker Desktop's built-in cluster (shared image store, no registry). (3) **Kubernetes prod** — `build_k8s_prod.sh`: deploy-only and provenance-gated (HEAD on `origin/main`, CI-built GHCR image must exist) against the k3s server. The two k8s entry points share their cluster guards and the atomic apply via `k8s_common.sh`; the compose and dev-cluster paths share the test gate and image build via [build_common.sh](../build_common.sh) — both are sourced libraries, not runnable. Teardown (either cluster): `k8s_down.sh`, the `docker compose down` peer. Manifests: `deploy/k8s/` (base + dev/production overlays); ops: `deploy/k8s/README.md`. Deploys are seamless by design — the pod is killed without cleanup and the next boot's crash recovery resumes playback (never "fix" the missing SIGTERM handler). At most one pipeline runs the bot at a time (single Discord token). CI (`.github/workflows/`) runs lint/type/test **and** the GHCR image build in one workflow (`ci.yml` — the build job is `needs`-gated on the three check jobs and `if`-gated to pushes on `main`; it was split out into a `build.yml` triggered by `workflow_run` until that turned out to tag images with the default branch's tip rather than the commit that passed), plus security scans (`security.yml`). Python setup is shared by `.github/actions/setup-python-env`.
 
 > **Note (2026-07-21):** the two Kubernetes pipelines and `k8s_common.sh` / `k8s_down.sh` above are written and dev-validated but **unmerged** (`task/k8s-deployment*`); only the Compose pipeline exists on `main` today. `build_common.sh` on `main` already exposes the exact API those branches source (`resolve_environment` / `run_test_gate` / `build_runtime_image`) so the merge stays a one-file resolution.
 
@@ -1892,7 +1892,7 @@ Spotify URLs are resolved to YouTube search strings before any audio work begins
 
 ## Observability
 
-Configured in `src/telemetry.py`; `setup_telemetry()` is the first call in `main()`. Disabled entirely when `OTEL_SDK_DISABLED=true` (the test suite sets this).
+Configured in `src/telemetry.py`; `setup_telemetry()` is the first call in `main()`. structlog JSON goes to stdout always; the OTLP exporters below are built only while `OBSERVABILITY_ENABLED` is true and `OTEL_SDK_DISABLED` is not — see [The observability profile](#the-observability-profile).
 
 | Signal | Mechanism | Backend |
 |---|---|---|
@@ -1909,6 +1909,42 @@ Span conventions worth knowing:
 - The alone-countdown span covers only the post-sleep decision so it doesn't sit open for the countdown.
 - Error embeds include a `trace: {trace_id}` footer (`util.trace_footer`) for cross-referencing user reports with Tempo.
 - `shutdown_telemetry()` force-flushes on close, run in an executor because it can block up to 30 s.
+
+### The observability profile
+
+Telemetry export and the stack that receives it are **opt-in and default off**, behind
+one switch, the way the [history archive](#history-archive-tier) is.
+`OBSERVABILITY_ENABLED=true` makes `setup_telemetry()` build the OTLP trace and log
+exporters; `resolve_observability_profile` (`build_common.sh`, called beside
+`resolve_archive_profile` by both deploy scripts and by `just services` and
+`just compose`) turns the same flag into the `observability` compose profile, which
+deploys `otel-lgtm`. A raw `docker compose up` reads neither flag, so it deploys the
+default stack: the bot, Redis and the PO-token sidecar.
+
+The flag gates export, not tracing. The SDK's `TracerProvider` is built either way
+(only `OTEL_SDK_DISABLED=true` skips it), because the trace id it mints is what log
+lines, error-embed footers and `play_history` rows correlate on; with the flag off it
+has no span processor, so ended spans are dropped in-process. `-ping`'s OTEL row reads
+whether the exporters are attached, and `-debug`'s container row treats a refused
+Prometheus connection as the `n/a` it renders rather than a warning.
+
+The two halves move together because either alone is a fault: an exporter with no
+collector logs a WARNING and an ERROR for every batch it fails to send, and a
+collector with no exporter is a ~1 GB stack holding nothing. With the flag on,
+`OTEL_SDK_DISABLED=true` still turns export off, and `OTEL_EXPORTER_OTLP_ENDPOINT`
+(interpolated in compose, so `.env` wins) points the bot at a collector elsewhere —
+the profile still deploys the bundled one, which then sits idle.
+
+The flag is the only thing that deploys `otel-lgtm`, and with it Grafana. The
+`metrics` profile (`otelcol-metrics`, which mounts the Docker socket and so stays a
+separate opt-in) is an add-on to it: the sidecar pushes into `otel-lgtm`, and
+`-debug`'s Postgres cpu/mem row reads that Prometheus, so `resolve_observability_profile`
+exits 1 on `metrics` while the flag is off. `otelcol-metrics` carries no `depends_on`
+on `otel-lgtm`: the raw-compose recipes (`just logs`, `just ps`) read
+`COMPOSE_PROFILES` but never the flag, and Compose rejects a project whose active
+service depends on an inactive one. Deactivating a profile never stops what it
+started, so `just down` names every profile, and `deploy_docker.sh` warns when it
+finds `discord-otel-lgtm` running with the flag off.
 
 
 ---

@@ -26,7 +26,7 @@ The tier boundary is a rule, not a preference, and it governs reads in BOTH mode
 | Extraction | yt-dlp 2026.11.23 (exact pin; extras `[default, deno]`) in a **ProcessPoolExecutor** |
 | Runtime state | Redis 7 (redis-py asyncio), orjson as the project-wide wire codec |
 | Durable history | Postgres 18 + asyncpg (no ORM); migrations in `migrations/`, applied by `src/db_migrate.py` |
-| Observability | OpenTelemetry (OTLP gRPC) + structlog JSON; Grafana LGTM stack in compose |
+| Observability | structlog JSON always; OpenTelemetry (OTLP gRPC) + a Grafana LGTM stack in compose, **opt-in, default OFF** (`OBSERVABILITY_ENABLED`) |
 | Tests | pytest + pytest-asyncio (`asyncio_mode = "auto"`) + fakeredis + pytest-timeout; ~6,080 passing tests (this figure is always the PASSING count, not the collected one) plus three opt-in integration tiers: a 99-test `pg` and a 60-test `redis` tier (testcontainers), and a 28-test `ffmpeg` tier that spawns the real binary; coverage gate `fail_under = 80` (actual ~97%) |
 | Lint/types | ruff 0.16.8 (format + lint) and pyright 1.1.414 (exact pins) |
 
@@ -166,13 +166,15 @@ deploy gate and the pre-push hooks pin so they keep mirroring CI. `test-pg` and
 Docker socket nor a server on the host.
 
 Run the bot locally: `just setup`, then `just services` (Redis always; Postgres +
-`db-migrate` only when `.env` sets `HISTORY_ARCHIVE_ENABLED=true`), then **`just run`**.
-`just compose <args>` is raw compose with the archive profile derived from that flag. Use `just run` rather than `poetry run bot`: the bot reads only
+`db-migrate` only when `.env` sets `HISTORY_ARCHIVE_ENABLED=true`, otel-lgtm only when
+it sets `OBSERVABILITY_ENABLED=true`), then **`just run`**.
+`just compose <args>` is raw compose with both profiles derived from those flags. Use `just run` rather than `poetry run bot`: the bot reads only
 the environment and has no `.env` support — `just run` loads `.env` and derives
 `POSTGRES_URL` from the same `POSTGRES_*` parts compose uses (the disabled bot
 ignores it). Needs FFmpeg on PATH and a `DISCORD_TOKEN`. Full stack:
-`docker compose up` (bot + Redis + PO-token sidecar + Grafana LGTM; ~1 GB first
-pull; + Postgres and the migration one-shot when the `archive` profile is active).
+`docker compose up` (bot + Redis + PO-token sidecar; + Grafana LGTM, ~1 GB first
+pull, when the `observability` profile is active; + Postgres and the migration
+one-shot when the `archive` profile is).
 Compose requires `.env`.
 
 ## Repository layout
@@ -187,7 +189,7 @@ tests/             one test_<module>.py per src module, commands/ mirroring src/
 justfile           every dev command; build_*.sh / deploy_docker.sh compose them;
                    scripts/deploy.sh is `just deploy`'s no-`just` twin
 Dockerfile         3 stages: builder (deps) → test (+ test/lint groups) → runtime
-docker-compose.yml bot + redis + postgres (archive profile) + pot-provider + otel-lgtm
+docker-compose.yml bot + redis + pot-provider; postgres (archive profile), otel-lgtm (observability)
 .github/workflows/ ci.yml, security.yml (pip-audit), todo-to-issue.yml
 ```
 
@@ -235,7 +237,7 @@ Discord gateway/voice                    YouTube / Spotify / SoundCloud CDNs
    Postgres 18 ───── play_history (durable, unbounded); schema owned by migrations/
                      the durable record. NOT on the -history read path: that command
                      is served from the capped Redis list, which leads the archive
-   Sidecars: bgutil-pot-provider (:4416, PO tokens), otel-lgtm (:4317 OTLP, :3014 Grafana)
+   Sidecars: bgutil-pot-provider (:4416, PO tokens); opt-in otel-lgtm (:4317 OTLP, :3014 Grafana)
 ```
 
 ### Subsystem detail — `.claude/rules/`
@@ -259,8 +261,9 @@ opening its files. `.gitignore` excludes `.claude/*` except `rules/`.
 | `.claude/rules/commands.md` | command registration, the one-module-per-command rule, which argument mechanism a command takes (and why not argparse), and the help copy each command carries |
 ### Observability
 
-structlog JSON to stdout always; OTLP gRPC traces and logs when `OTEL_SDK_DISABLED`
-is not true. Every log line carries `environment`, `trace_id`/`span_id` and the
+structlog JSON to stdout always; OTLP gRPC traces and logs only when
+`OBSERVABILITY_ENABLED` is true (default off — the default deployment runs no
+collector) and `OTEL_SDK_DISABLED` is not. Every log line carries `environment`, `trace_id`/`span_id` and the
 command context bound in `cog_before_invoke`. **`player.loop.iteration` is a ROOT
 span**, so one song is one trace.
 

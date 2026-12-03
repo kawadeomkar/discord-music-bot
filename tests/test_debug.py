@@ -7,6 +7,7 @@ import asyncio
 import dataclasses
 import os
 import re
+import socket
 import time
 from pathlib import Path
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import discord
 import orjson
 import pytest
@@ -2658,6 +2660,38 @@ class TestContainerMetrics:
             )
             is None
         )
+
+    async def test_nothing_listening_degrades_quietly(self) -> None:
+        """A deployment without otel-lgtm (the default) refuses :9090 on every
+        -debug, and the row already says `n/a`. A real closed port, not a double:
+        what aiohttp raises for it is the thing under test."""
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        try:
+            with patch.object(debug, "log") as log:
+                result = await debug.read_container_metrics(
+                    f"http://localhost:{port}", "discord-postgres"
+                )
+        finally:
+            await debug.close_prometheus_session()
+        assert result is None
+        log.warning.assert_not_called()
+
+    async def test_an_unresolvable_host_still_warns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A DNS failure is a misconfigured URL, not an undeployed stack.
+        error = aiohttp.ClientConnectorDNSError(MagicMock(), OSError("no such host"))
+        self._patch_session(monkeypatch, self._session(None, raises=error))
+        with patch.object(debug, "log") as log:
+            assert (
+                await debug.read_container_metrics(
+                    "http://prometheus.invalid:9090", "discord-postgres"
+                )
+                is None
+            )
+        log.warning.assert_called_once()
 
     async def test_a_timeout_degrades(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._patch_session(

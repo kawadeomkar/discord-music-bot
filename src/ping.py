@@ -177,7 +177,7 @@ async def probe_postgres(archive: Optional[ArchiveHealth]) -> ProbeResult:
 
 
 async def probe_otel() -> ProbeResult:
-    if telemetry._tracer_provider is None:
+    if not telemetry._exporting:
         return ProbeResult(label="OTEL collector", state=ProbeState.OFF)
     # urlparse fills .hostname/.port only with a scheme present, and operators set
     # the endpoint scheme-less ("collector:4317"); prepend "//" so it parses.

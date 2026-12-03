@@ -349,6 +349,14 @@ def history_archive_enabled() -> bool:
     return _parse_bool_env("HISTORY_ARCHIVE_ENABLED")
 
 
+def observability_enabled() -> bool:
+    """Whether the bot exports OTLP traces and logs. Off by default, because a
+    default deployment runs no collector and every failed export logs a WARNING
+    and an ERROR. The deploy tooling derives the `observability` compose profile
+    from the same flag. See docs/ARCHITECTURE.md#the-observability-profile."""
+    return _parse_bool_env("OBSERVABILITY_ENABLED")
+
+
 def debug_mode_default() -> bool:
     """Process-wide default for debug mode (observation-only embed footers) for
     guilds that never chose with `-debug --enable/--disable` or `-settings debug`;

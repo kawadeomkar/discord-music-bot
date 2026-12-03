@@ -20,6 +20,8 @@ resolve_environment
 # in .env is the only thing an operator sets and no tracked file is ever edited.
 # Before the preflight below, which reports on the resolved state.
 resolve_archive_profile
+# The same derivation for OBSERVABILITY_ENABLED → the `observability` profile.
+resolve_observability_profile
 # This script is the one that STARTS containers, so it is the one that has to
 # carry the credential preflight. build_docker.sh also calls it, but only
 # build_docker.sh — and `just up`, a rollback, and the README's own enable and
@@ -106,6 +108,14 @@ if [ "$ARCHIVE_ENABLED" -eq 0 ] \
     echo "         Stop it with: just down   (then re-run this deploy)" >&2
     echo "         Archived rows survive in the postgres-data volume either way." >&2
 fi
+# The same for the observability stack.
+if [ "$OBSERVABILITY_ACTIVE" -eq 0 ] \
+    && [ -n "$(docker ps -q --filter 'name=^discord-otel-lgtm$' 2>/dev/null)" ]; then
+    echo "WARNING: observability is disabled but discord-otel-lgtm is still running" >&2
+    echo "         from an earlier deploy, and the bot no longer exports to it." >&2
+    echo "         Stop it with: just down   (then re-run this deploy)" >&2
+    echo "         To keep it, set OBSERVABILITY_ENABLED=true in .env." >&2
+fi
 
 # Migrate BEFORE the bot is recreated, and gate the deploy on it: a `git pull`
 # brings migrations with the code, and the bot refuses to archive against a
@@ -130,8 +140,8 @@ if [ "$ARCHIVE_ENABLED" -eq 1 ]; then
 fi
 
 echo "Deploying $TAG (ENVIRONMENT=$ENVIRONMENT)"
-# Only the bot's own container is recreated — Redis, the POT sidecar and
-# otel-lgtm are unchanged by a new bot tag, so compose leaves them running.
+# Only the bot's own container is recreated — Redis, the POT sidecar and, when
+# deployed, otel-lgtm are unchanged by a new bot tag, so compose leaves them running.
 # With the archive enabled this also starts postgres and the db-migrate service;
 # the migration above has already run, so that one is a no-op second pass. It is
 # left in the model deliberately, for operators who drive compose directly.

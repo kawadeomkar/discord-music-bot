@@ -26,7 +26,7 @@ from opentelemetry.util.types import Attributes
 from src import config
 
 if TYPE_CHECKING:
-    # The SDK is imported lazily in _setup_traces/_setup_logs, only when enabled.
+    # The SDK is imported lazily in _setup_traces/_setup_logs, only when used.
     from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk.trace import TracerProvider
 
@@ -35,6 +35,8 @@ _OTLP_ENDPOINT = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317
 
 _tracer_provider: Optional[TracerProvider] = None
 _log_provider: Optional[LoggerProvider] = None
+# True once the OTLP exporters are attached; -ping's OTEL row reads it.
+_exporting = False
 # Not _tracer_provider: with OTEL_SDK_DISABLED=true no provider is ever built.
 _setup_done = False
 
@@ -76,18 +78,26 @@ class _DiscordGatewayFilter(Sampler):
 
 
 def setup_telemetry() -> None:
-    """Initialize structlog and, unless OTEL_SDK_DISABLED=true, the OTel SDK. A
-    second call is a no-op: it would add a second root LoggingHandler."""
-    global _setup_done
+    """Initialize structlog and, unless OTEL_SDK_DISABLED=true, the SDK's
+    TracerProvider, so spans carry the trace ids that log lines, embed footers
+    and play_history record. The OTLP exporters, the log bridge and
+    auto-instrumentation attach only while OBSERVABILITY_ENABLED is true; a
+    garbage value raises, aborting startup. A second call is a no-op: it would
+    add a second root LoggingHandler."""
+    global _setup_done, _exporting
     if _setup_done:
         return
     _setup_done = True
     _configure_structlog()
+    export = config.observability_enabled()
     if os.getenv("OTEL_SDK_DISABLED", "false").lower() == "true":
         return
-    _setup_traces()
+    _setup_traces(export=export)
+    if not export:
+        return
     _setup_logs()
     _setup_auto_instrumentation()
+    _exporting = True
 
 
 def shutdown_telemetry() -> None:
@@ -175,17 +185,17 @@ def _configure_structlog() -> None:
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
-    # Under OTEL_SDK_DISABLED=true nothing else adds a handler.
+    # The only stdout handler; the OTLP log bridge, when attached, is a second one.
     if not any(isinstance(h, logging.StreamHandler) for h in logging.root.handlers):
         logging.root.addHandler(logging.StreamHandler(sys.stdout))
     logging.root.setLevel(logging.INFO)
 
 
-def _setup_traces() -> None:
+def _setup_traces(*, export: bool) -> None:
+    """The provider always; the OTLP exporter only when `export`. Without a
+    processor, ended spans are dropped in-process."""
     global _tracer_provider
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor
-    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 
     resource = Resource.create(
         {
@@ -193,9 +203,15 @@ def _setup_traces() -> None:
             ResourceAttributes.DEPLOYMENT_ENVIRONMENT: config.ENVIRONMENT,
         }
     )
-    exporter = OTLPSpanExporter(endpoint=_OTLP_ENDPOINT, insecure=True)
     provider = TracerProvider(resource=resource, sampler=_DiscordGatewayFilter())
-    provider.add_span_processor(BatchSpanProcessor(exporter))
+    if export:
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+            OTLPSpanExporter,
+        )
+
+        exporter = OTLPSpanExporter(endpoint=_OTLP_ENDPOINT, insecure=True)
+        provider.add_span_processor(BatchSpanProcessor(exporter))
     trace.set_tracer_provider(provider)
     _tracer_provider = provider
 

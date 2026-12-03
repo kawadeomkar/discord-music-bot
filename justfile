@@ -787,20 +787,21 @@ setup *ARGS:
     ./setup_env.sh {{ ARGS }}
 
 # Start what `just run` connects to: Redis always, Postgres and the migration
-# one-shot only when HISTORY_ARCHIVE_ENABLED says so. Replaces having to
-# remember which of two `docker compose up` lines matches your .env.
-[doc('Start the backing services for `just run` (Postgres only when the archive is enabled)')]
+# one-shot only when HISTORY_ARCHIVE_ENABLED says so, and otel-lgtm only when
+# OBSERVABILITY_ENABLED does. Replaces having to remember which `docker compose
+# up` line matches your .env.
+[doc('Start the backing services for `just run` (Postgres and otel-lgtm only when enabled)')]
 [group('dev')]
 services:
     #!/usr/bin/env bash
     set -euo pipefail
     source ./build_common.sh
     resolve_archive_profile
-    if [ "$ARCHIVE_ENABLED" -eq 1 ]; then
-        docker compose up -d redis postgres db-migrate
-    else
-        docker compose up -d redis
-    fi
+    resolve_observability_profile
+    wanted=(redis)
+    if [ "$ARCHIVE_ENABLED" -eq 1 ]; then wanted+=(postgres db-migrate); fi
+    if [ "$OBSERVABILITY_ACTIVE" -eq 1 ]; then wanted+=(otel-lgtm); fi
+    docker compose up -d "${wanted[@]}"
 
 # Answers "what would the bot actually play for this?" with the real stream opts —
 # selected format, the ladder it chose from, and the fallback candidates the retry
@@ -814,16 +815,18 @@ services:
 ytdl-formats URL:
     {{ quote(VENV_BIN / 'python') }} -m scripts.ytdl_formats {{ quote(URL) }}
 
-# Escape hatch for compose commands this file does not wrap, with the archive
-# profile resolved from the flag: `just compose ps`, `just compose logs postgres`.
-# A raw `docker compose` still works — it just never deploys the archive tier.
-[doc('Run `docker compose` with the archive profile derived from HISTORY_ARCHIVE_ENABLED')]
+# Escape hatch for compose commands this file does not wrap, with the archive and
+# observability profiles resolved from their flags: `just compose ps`,
+# `just compose logs postgres`. A raw `docker compose` still works — it just never
+# deploys either opt-in tier.
+[doc('Run `docker compose` with the archive and observability profiles derived from their flags')]
 [group('ops')]
 compose *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     source ./build_common.sh
     resolve_archive_profile
+    resolve_observability_profile
     docker compose "$@"
 
 # Run the bot against the compose-backed services.
@@ -1182,9 +1185,10 @@ down:
     # database to stop. Activating a profile whose services have no containers
     # is a no-op, so the always-disabled case is unaffected.
     #
-    # `metrics` is here for the same reason: it gates the docker-socket sidecar,
-    # and a `down` that leaves THAT running is the one to get right.
-    docker compose --profile archive --profile metrics down
+    # `observability` and `metrics` are here for the same reason: the first gates
+    # otel-lgtm, the second the docker-socket sidecar, and a `down` that leaves
+    # THAT running is the one to get right.
+    docker compose --profile archive --profile observability --profile metrics down
 
 # NOT a deploy. `docker compose restart` stops and starts the EXISTING container with
 # the image it already has, so a newly built image is not picked up — the old help text

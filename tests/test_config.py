@@ -26,6 +26,7 @@ from src.config import (
     debug_mode_default,
     debug_prometheus_url,
     history_archive_enabled,
+    observability_enabled,
     postgres_url,
     spotify_enabled,
     using_default_postgres_password,
@@ -294,6 +295,33 @@ class TestHistoryArchiveEnabled:
         assert history_archive_enabled() is False
         monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "true")
         assert history_archive_enabled() is True
+
+
+class TestObservabilityEnabled:
+    """The switch for OTLP export. Off when unset, because a default deployment
+    runs no collector; strict like HISTORY_ARCHIVE_ENABLED, because the deploy
+    derives the `observability` profile from the same value."""
+
+    @pytest.mark.parametrize("raw", ["true", "TRUE", "1", "yes"])
+    def test_truthy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", raw)
+        assert observability_enabled() is True
+
+    @pytest.mark.parametrize("raw", ["false", "0", "no", ""])
+    def test_falsy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", raw)
+        assert observability_enabled() is False
+
+    def test_unset_is_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("OBSERVABILITY_ENABLED", raising=False)
+        assert observability_enabled() is False
+
+    def test_garbage_raises_naming_the_variable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OBSERVABILITY_ENABLED", "on")
+        with pytest.raises(ValueError, match="OBSERVABILITY_ENABLED"):
+            observability_enabled()
 
 
 class TestDebugModeDefault:
@@ -827,7 +855,80 @@ class TestComposeMetricsProfile:
         """A `down` that leaves the socket-mounted container running is the one
         that matters most to get right."""
         justfile = (Path(__file__).resolve().parent.parent / "justfile").read_text()
-        assert "--profile archive --profile metrics down" in justfile
+        assert (
+            "--profile archive --profile observability --profile metrics down"
+            in justfile
+        )
+
+
+def _service_names() -> list[str]:
+    """Every top-level compose service, in file order."""
+    section = re.search(
+        r"^services:\n(.*?)(?=^\S|\Z)", _compose_directives(), re.S | re.M
+    )
+    assert section is not None, "docker-compose.yml has no services: mapping"
+    return re.findall(r"^  (\S+):$", section.group(1), re.M)
+
+
+class TestComposeDefaultStack:
+    """A raw `docker compose up` deploys the minimum the bot plays with: itself,
+    Redis and the PO-token sidecar. Every other service sits behind a profile an
+    operator opts in to, so a new service lands in the default only by an edit
+    to this set."""
+
+    def test_only_the_minimum_is_unprofiled(self) -> None:
+        unprofiled = {
+            name
+            for name in _service_names()
+            if not re.search(r"^    profiles:", _service_block(name), re.M)
+        }
+        assert unprofiled == {"discord-music-bot", "redis", "bgutil-pot-provider"}
+
+
+class TestComposeObservabilityProfile:
+    """otel-lgtm is opt-in: a ~1 GB stack a default deployment has no use for.
+    The bot exports only while OBSERVABILITY_ENABLED is true, and the deploy
+    derives the profile from the same flag."""
+
+    def test_otel_lgtm_is_on_the_observability_profile_only(self) -> None:
+        """The flag is the one thing that deploys it, and Grafana with it. On
+        `metrics` too, a deployment without the flag would run Grafana with no
+        traces or logs to show."""
+        block = _service_block("otel-lgtm")
+        assert 'profiles: ["observability"]' in block
+
+    def test_otelcol_metrics_does_not_depend_on_it(self) -> None:
+        """Compose rejects a project whose active service depends on an inactive
+        one, and the raw recipes (`just logs`, `just ps`) read `metrics` from .env
+        without ever activating `observability`. The resolver enforces the pairing
+        instead."""
+        block = _service_block("otelcol-metrics")
+        assert "depends_on" not in block
+
+    def test_the_bot_does_not_depend_on_it(self) -> None:
+        # Same rule as the archive services: an un-profiled service depending on
+        # a profiled one invalidates the whole project while the profile is off.
+        bot = _service_block("discord-music-bot")
+        depends = re.search(r"depends_on:\n((?:      .*\n)*)", bot)
+        assert depends is not None
+        assert "otel-lgtm" not in depends.group(1)
+
+    @pytest.mark.parametrize(
+        "name", ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_SERVICE_NAME"]
+    )
+    def test_the_otel_settings_are_interpolated_not_hardcoded(self, name: str) -> None:
+        """A valued `environment:` entry beats env_file, so a literal here would
+        ignore a collector address set in .env."""
+        bot = _service_block("discord-music-bot")
+        line = next(ln for ln in bot.splitlines() if f"- {name}=" in ln)
+        assert f"${{{name}:-" in line, line
+
+    def test_the_example_env_leaves_it_off(self) -> None:
+        """setup_env.sh copies .env.example into .env, so a live assignment there
+        would opt every new install in."""
+        example = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
+        assert not re.search(r"^\s*OBSERVABILITY_ENABLED=", example, re.M)
+        assert re.search(r"^# OBSERVABILITY_ENABLED=true$", example, re.M)
 
 
 class TestComposeCapsEveryLog:
@@ -987,36 +1088,36 @@ class TestComposeMatchesTheDefault:
         assert len(re.findall(r"\$\{POSTGRES_PASSWORD:", _compose_directives())) >= 4
 
 
-class TestArchiveProfileDerivation:
-    """`HISTORY_ARCHIVE_ENABLED` is the ONLY switch: build_common.sh's
-    resolve_archive_profile turns it into compose's `archive` profile on every
-    deploy path, so opting in never means editing a tracked file.
+class _FlagProfileDerivation:
+    """The contract every flag-derived compose profile meets: the flag is the
+    ONLY switch, and build_common.sh turns it into its profile on every deploy
+    path, so opting in never means editing a tracked file.
 
-    Run rather than grepped. The parser duplicates
-    config.parse_history_archive_enabled in shell — a language that cannot import
-    it — and the failure mode of a wrong answer is silent in both directions: a
-    truthy spelling that resolves to no profile gives an archive-enabled bot no
-    database, and a falsy one that resolves to `archive` deploys long-term
-    storage nobody opted in to.
+    Run rather than grepped. The parser duplicates config._parse_bool_env in
+    shell — a language that cannot import it — and a wrong answer is silent in
+    both directions: a truthy spelling that resolves to no profile leaves an
+    enabled bot without its service, and a falsy one deploys a service nobody
+    opted in to. Subclasses name the resolver, the flag and the profile.
     """
 
-    @staticmethod
+    FUNCTION: str
+    FLAG: str
+    PROFILE: str
+
     def _resolve(
-        tmp_path: Path, dotenv: str = "", **env: str
+        self, tmp_path: Path, dotenv: str = "", script: str = "", **env: str
     ) -> subprocess.CompletedProcess[str]:
-        """Run resolve_archive_profile against a throwaway .env and report what it
-        exported. Deliberately NOT inheriting os.environ: this machine's own
-        shell exports POSTGRES_* and could export the flag too, which would make
-        the cases below assert against the developer's environment."""
+        """Run `script` (default: this resolver, then print COMPOSE_PROFILES)
+        against a throwaway .env. Deliberately NOT inheriting os.environ: this
+        machine's own shell exports POSTGRES_* and could export the flag too,
+        which would make the cases below assert against the developer's
+        environment."""
         root = Path(__file__).resolve().parent.parent
         shutil.copy(root / "build_common.sh", tmp_path / "build_common.sh")
         (tmp_path / ".env").write_text(dotenv)
+        script = script or f'{self.FUNCTION}; printf "%s" "$COMPOSE_PROFILES"'
         return subprocess.run(
-            [
-                "bash",
-                "-c",
-                'source ./build_common.sh; resolve_archive_profile; printf "%s" "$COMPOSE_PROFILES"',
-            ],
+            ["bash", "-c", f"source ./build_common.sh; {script}"],
             cwd=tmp_path,
             env={"PATH": os.environ.get("PATH", "")} | env,
             capture_output=True,
@@ -1029,68 +1130,61 @@ class TestArchiveProfileDerivation:
     ) -> None:
         # Every spelling config.py accepts, or the deploy silently disagrees with
         # the bot it is deploying.
-        result = self._resolve(tmp_path, HISTORY_ARCHIVE_ENABLED=value)
+        result = self._resolve(tmp_path, **{self.FLAG: value})
         assert result.returncode == 0
-        assert result.stdout == "archive"
+        assert result.stdout == self.PROFILE
 
     @pytest.mark.parametrize("value", ["false", "FALSE", "0", "no", ""])
     def test_falsy_spellings_deactivate_it(self, value: str, tmp_path: Path) -> None:
-        result = self._resolve(tmp_path, HISTORY_ARCHIVE_ENABLED=value)
+        result = self._resolve(tmp_path, **{self.FLAG: value})
         assert result.returncode == 0
         assert result.stdout == ""
 
     def test_unset_is_the_off_default(self, tmp_path: Path) -> None:
-        # Fail-closed, matching the bot: absence of a choice means no collection
-        # and therefore no database.
+        # Fail-closed, matching the bot: absence of a choice deploys nothing.
         assert self._resolve(tmp_path).stdout == ""
 
     def test_the_flag_is_read_from_dotenv(self, tmp_path: Path) -> None:
         # The operator sets it in .env and runs a deploy script; nothing exports
         # it into that script's environment.
-        assert (
-            self._resolve(tmp_path, dotenv="HISTORY_ARCHIVE_ENABLED=true\n").stdout
-            == "archive"
-        )
+        result = self._resolve(tmp_path, dotenv=f"{self.FLAG}=true\n")
+        assert result.stdout == self.PROFILE
 
     def test_the_environment_wins_over_dotenv(self, tmp_path: Path) -> None:
         # Compose's own precedence, and the same order warn_default_postgres_password
-        # uses. The bot agrees: the compose file passes HISTORY_ARCHIVE_ENABLED
-        # through valuelessly, so a set one overrides env_file for the container too.
+        # uses. The bot agrees: the compose file passes the flag through
+        # valuelessly, so a set one overrides env_file for the container too.
         result = self._resolve(
-            tmp_path,
-            dotenv="HISTORY_ARCHIVE_ENABLED=true\n",
-            HISTORY_ARCHIVE_ENABLED="false",
+            tmp_path, dotenv=f"{self.FLAG}=true\n", **{self.FLAG: "false"}
         )
         assert result.stdout == ""
 
     def test_garbage_refuses_the_deploy(self, tmp_path: Path) -> None:
-        """setup_hook raises on `on`/`maybe` rather than picking a side, so the
-        deploy must too — deploying a database for a bot that will refuse to
-        start is worse than failing here, where the message is on screen."""
-        result = self._resolve(tmp_path, HISTORY_ARCHIVE_ENABLED="on")
+        """The bot raises on `on`/`maybe` rather than picking a side, so the
+        deploy must too — deploying for a bot that will refuse to start is worse
+        than failing here, where the message is on screen."""
+        result = self._resolve(tmp_path, **{self.FLAG: "on"})
         assert result.returncode == 1
-        assert "HISTORY_ARCHIVE_ENABLED" in result.stderr
+        assert self.FLAG in result.stderr
 
     def test_other_profiles_survive(self, tmp_path: Path) -> None:
-        # Only the `archive` element is owned here. Clobbering the list would
+        # Only this resolver's element is owned. Clobbering the list would
         # silently drop an operator's own profile on every deploy.
-        result = self._resolve(
-            tmp_path, HISTORY_ARCHIVE_ENABLED="true", COMPOSE_PROFILES="ops"
-        )
-        assert result.stdout == "ops,archive"
+        result = self._resolve(tmp_path, COMPOSE_PROFILES="ops", **{self.FLAG: "true"})
+        assert result.stdout == f"ops,{self.PROFILE}"
 
-    def test_a_stale_archive_entry_is_removed_when_the_flag_is_off(
+    def test_a_stale_entry_is_removed_when_the_flag_is_off(
         self, tmp_path: Path
     ) -> None:
-        """The migration path: installs that predate the derivation carry
-        COMPOSE_PROFILES=archive in .env. Flipping the flag to false has to
+        """The migration path: installs that predate the derivation carry the
+        profile in .env's COMPOSE_PROFILES. Flipping the flag to false has to
         override it, which works only because the export happens even when the
         resulting list is EMPTY — the process environment beats .env in compose,
         an unset variable does not."""
         result = self._resolve(
             tmp_path,
-            dotenv="COMPOSE_PROFILES=ops,archive\n",
-            HISTORY_ARCHIVE_ENABLED="false",
+            dotenv=f"COMPOSE_PROFILES=ops,{self.PROFILE}\n",
+            **{self.FLAG: "false"},
         )
         assert result.stdout == "ops"
 
@@ -1098,9 +1192,9 @@ class TestArchiveProfileDerivation:
         # Runs on every deploy, and build_docker.sh resolves before exec'ing
         # deploy_docker.sh, which resolves again over the exported result.
         result = self._resolve(
-            tmp_path, HISTORY_ARCHIVE_ENABLED="1", COMPOSE_PROFILES="archive"
+            tmp_path, COMPOSE_PROFILES=self.PROFILE, **{self.FLAG: "1"}
         )
-        assert result.stdout == "archive"
+        assert result.stdout == self.PROFILE
 
     @pytest.mark.parametrize("script", ["deploy_docker.sh", "build_docker.sh"])
     def test_both_pipelines_resolve_the_profile(self, script: str) -> None:
@@ -1108,25 +1202,33 @@ class TestArchiveProfileDerivation:
         missing call there is the whole feature missing; build_docker.sh calls it
         early so a garbage flag fails before the gate and the image build."""
         text = (Path(__file__).resolve().parent.parent / script).read_text()
-        assert "resolve_archive_profile" in text
+        assert self.FUNCTION in text
 
     def test_the_deploy_resolves_before_it_starts_containers(self) -> None:
         # Order, not presence: an export after `docker compose up` is a no-op.
-        # Anchored for the reason the migration-ordering test spells out — the
-        # file quotes this command inside comments too, and matching one of
-        # those checks an ordering nobody cares about.
+        # Anchored because the file quotes this command inside comments too,
+        # and matching one of those checks an ordering nobody cares about.
         text = (Path(__file__).resolve().parent.parent / "deploy_docker.sh").read_text()
         up = re.search(r"^docker compose up -d", text, re.M)
         assert up is not None
-        assert text.index("resolve_archive_profile") < up.start()
+        assert text.index(self.FUNCTION) < up.start()
 
     def test_the_bot_receives_the_same_flag_it_deploys_on(self) -> None:
-        """The compose file must pass HISTORY_ARCHIVE_ENABLED through VALUELESSLY.
-        Written with a value it would ignore .env; omitted entirely, an exported
-        flag would steer the profile while the container still read .env — the
-        two-switch drift this whole mechanism exists to remove, reintroduced
-        between the deploy shell and the bot."""
-        assert re.search(r"^\s*- HISTORY_ARCHIVE_ENABLED$", _compose_directives(), re.M)
+        """The compose file must pass the flag through VALUELESSLY. Written with
+        a value it would ignore .env; omitted entirely, an exported flag would
+        steer the profile while the container still read .env — the two-switch
+        drift this whole mechanism exists to remove, reintroduced between the
+        deploy shell and the bot."""
+        assert re.search(rf"^\s*- {self.FLAG}$", _compose_directives(), re.M)
+
+
+class TestArchiveProfileDerivation(_FlagProfileDerivation):
+    """`HISTORY_ARCHIVE_ENABLED` → the `archive` profile (postgres + db-migrate),
+    plus the archive-only deploy steps: the external DSN and the migration gate."""
+
+    FUNCTION = "resolve_archive_profile"
+    FLAG = "HISTORY_ARCHIVE_ENABLED"
+    PROFILE = "archive"
 
     def test_an_external_postgres_needs_no_tracked_file_edit(self) -> None:
         """The BOT's DSN is ${POSTGRES_URL:-<parts>}, so a URL in .env wins. The
@@ -1274,6 +1376,94 @@ class TestArchiveProfileDerivation:
         one — recreating the pair the derivation replaced."""
         example = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
         assert not re.search(r"^#?\s*COMPOSE_PROFILES=", example, re.M)
+
+
+class TestObservabilityProfileDerivation(_FlagProfileDerivation):
+    """`OBSERVABILITY_ENABLED` → the `observability` profile (otel-lgtm), resolved
+    beside the archive's on every path that starts containers."""
+
+    FUNCTION = "resolve_observability_profile"
+    FLAG = "OBSERVABILITY_ENABLED"
+    PROFILE = "observability"
+
+    _BOTH = "resolve_archive_profile; resolve_observability_profile; "
+
+    def _resolve_both(self, tmp_path: Path, dotenv: str = "", **env: str) -> str:
+        """Both resolvers in deploy order, as every caller runs them."""
+        script = self._BOTH + 'printf "%s" "$COMPOSE_PROFILES"'
+        result = self._resolve(tmp_path, dotenv, script, **env)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    def test_both_tiers_coexist(self, tmp_path: Path) -> None:
+        result = self._resolve_both(
+            tmp_path, HISTORY_ARCHIVE_ENABLED="true", OBSERVABILITY_ENABLED="true"
+        )
+        assert result == "archive,observability"
+
+    def test_the_second_resolver_keeps_the_first_ones_removal(
+        self, tmp_path: Path
+    ) -> None:
+        """The archive resolver exports an EMPTY list after removing a stale
+        `archive`; reading that as unset would fall back to .env and put
+        `archive` back on the list."""
+        result = self._resolve_both(
+            tmp_path,
+            dotenv="COMPOSE_PROFILES=archive\nOBSERVABILITY_ENABLED=true\n",
+        )
+        assert result == "observability"
+
+    @pytest.mark.parametrize(
+        ("dotenv", "env"),
+        [
+            ("COMPOSE_PROFILES=metrics\n", {}),
+            ("", {"COMPOSE_PROFILES": "ops,metrics"}),
+            (
+                "COMPOSE_PROFILES=metrics\nOBSERVABILITY_ENABLED=true\n",
+                {"OBSERVABILITY_ENABLED": "false"},
+            ),
+        ],
+    )
+    def test_metrics_without_the_flag_refuses(
+        self, tmp_path: Path, dotenv: str, env: dict[str, str]
+    ) -> None:
+        """otelcol-metrics pushes into otel-lgtm, which only the flag deploys, so
+        `metrics` alone would run a sidecar with nowhere to send. From .env or the
+        process environment alike, and the environment's `false` wins."""
+        result = self._resolve(tmp_path, dotenv, self._BOTH + "echo deployed", **env)
+        assert result.returncode == 1
+        assert "deployed" not in result.stdout
+        assert "OBSERVABILITY_ENABLED=true" in result.stderr
+        assert "remove `metrics`" in result.stderr
+
+    def test_metrics_with_the_flag_deploys_both(self, tmp_path: Path) -> None:
+        result = self._resolve_both(
+            tmp_path, "COMPOSE_PROFILES=metrics\nOBSERVABILITY_ENABLED=true\n"
+        )
+        assert result == "metrics,observability"
+
+    def test_the_password_preflight_keeps_the_archive_removal(
+        self, tmp_path: Path
+    ) -> None:
+        """A stale `archive` in .env, removed by the resolver, must not trip the
+        default-password warning for a Postgres this deploy does not run."""
+        dotenv = "COMPOSE_PROFILES=archive\nHISTORY_ARCHIVE_ENABLED=false\n"
+        script = self._BOTH + "warn_default_postgres_password"
+        result = self._resolve(tmp_path, dotenv, script)
+        assert result.returncode == 0
+        assert "POSTGRES_PASSWORD" not in result.stderr
+        # Control: the same .env with the archive enabled does warn.
+        enabled = self._resolve(
+            tmp_path, dotenv, script, HISTORY_ARCHIVE_ENABLED="true"
+        )
+        assert "POSTGRES_PASSWORD is unset" in enabled.stderr
+
+    @pytest.mark.parametrize("recipe", ["services", "compose"])
+    def test_the_compose_recipes_resolve_it(self, recipe: str) -> None:
+        justfile = (Path(__file__).resolve().parent.parent / "justfile").read_text()
+        body = re.search(rf"^{recipe}\b.*:\n((?:    .*\n|\n)*)", justfile, re.M)
+        assert body is not None, recipe
+        assert "resolve_observability_profile" in body.group(1)
 
 
 class TestSetupEnvTightensTheEnvFile:
