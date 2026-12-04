@@ -17,6 +17,17 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.59.1 — 2026-12-04
+
+**`just build` no longer runs out of memory on a small Docker VM.** 2.58.7 moved the image
+to Python 3.15, for which the pinned `grpcio` and `contourpy` had no prebuilt package, so
+every uncached build compiled them from source. Both move to releases that have one:
+`grpcio` 1.86.0 and `contourpy` 1.4.0. `davey` still compiles, which takes seconds.
+
+- **Nothing to do** beyond building and deploying the new image.
+- **Roll back freely** to an image you already have. Building 2.58.7 or 2.59.0 again can
+  still run out of memory.
+
 ## 2.59.0 — 2026-12-03
 
 **The default deployment is the bot, Redis and the PO-token sidecar — nothing else.**
