@@ -2615,8 +2615,8 @@ class YTDL(discord.FFmpegOpusAudio):
         return self.queued.start_paused
 
     @property
-    def is_replay(self) -> bool:
-        return self.queued.is_replay
+    def is_restart(self) -> bool:
+        return self.queued.is_restart
 
     @property
     def stream_attempts(self) -> int:
@@ -2696,6 +2696,8 @@ class YTDL(discord.FFmpegOpusAudio):
         cls,
         qo: QueueObject,
         redis: Optional[aioredis.Redis] = None,
+        *,
+        confirm: bool = False,
     ) -> Optional[QueueObject]:
         """Populate the stream URL cache for a queued song so yt_stream() is a
         cache hit by the time it plays. No-op with no redis or an already-cached
@@ -2705,8 +2707,14 @@ class YTDL(discord.FFmpegOpusAudio):
         the cache or the extraction knew, when it lacked them — and None ONLY when
         an extraction was attempted and produced nothing, so an interjection can
         decline a head it cannot prove playable. Anything unprovable — no Redis —
-        answers with the item as it came."""
-        warmed, _ = await cls.warm_stream(qo, redis)
+        answers with the item as it came.
+
+        `confirm` is for a caller about to stop what is playing for `qo`: a cached
+        URL whose verdict is older than _PROBE_REUSE_SECS is probed now, walking the
+        ladder and re-extracting a revoked one, and a PLAYABLE verdict is restamped
+        so the play reuses it. None when nothing playable came of that. A miss is
+        probed by its extraction either way."""
+        warmed, _ = await cls.warm_stream(qo, redis, confirm=confirm)
         return warmed
 
     @classmethod
@@ -2715,6 +2723,8 @@ class YTDL(discord.FFmpegOpusAudio):
         cls,
         qo: QueueObject,
         redis: Optional[aioredis.Redis] = None,
+        *,
+        confirm: bool = False,
     ) -> tuple[Optional[QueueObject], Optional[YTDLVideoInfo]]:
         """prefetch_stream, and the stream a loudness scan of the song can read: the
         cached entry, or the fresh extraction unless its probe found the URL dead.
@@ -2730,6 +2740,18 @@ class YTDL(discord.FFmpegOpusAudio):
         already_cached = cached is not None
         trace.get_current_span().set_attribute("ytdl.already_cached", already_cached)
         if already_cached:
+            if confirm and not _probe_is_recent(cached):
+                try:
+                    cached = await cls._resolve_playable_stream(qo, redis, stamp=True)
+                except Exception as e:
+                    trace.get_current_span().record_exception(e)
+                    trace.get_current_span().set_status(
+                        StatusCode.ERROR, f"confirm failed: {e}"
+                    )
+                    log.warning(
+                        f"could not confirm the stream for {qo.webpage_url}: {e}"
+                    )
+                    return None, None
             return _enrich_queueobject(qo, cached), cached
         try:
             # Single-video cast: stream opts on a watch URL never yield a
@@ -2851,6 +2873,7 @@ class YTDL(discord.FFmpegOpusAudio):
         redis: Optional[aioredis.Redis],
         *,
         allow_reextract: bool = True,
+        stamp: bool = False,
     ) -> YTDLVideoInfo:
         """Resolve a song to stream data whose URL YouTube will serve. Every URL
         is probed first (a revoked one fails as silence, nothing logged).
@@ -2866,6 +2889,8 @@ class YTDL(discord.FFmpegOpusAudio):
         against _MAX_STREAM_EXTRACTIONS. Two brakes: once the probe path looks
         broken process-wide the cached URL is served untouched, and
         `allow_reextract=False` (the background prefetch) declines to re-extract.
+        `stamp` re-caches a cached URL that probed PLAYABLE with a fresh `probed_at`,
+        so a play inside _PROBE_REUSE_SECS reuses this verdict.
         """
         span = trace.get_current_span()
         cache_key = _stream_cache_key(qo.webpage_url)
@@ -2925,7 +2950,7 @@ class YTDL(discord.FFmpegOpusAudio):
                 # is dead re-probes it every play until the TTL lapses. (winner is
                 # never None on PLAYABLE; the comparison is for the type checker.)
                 promoted = winner is not None and winner > 0
-                if extracted_fresh or promoted:
+                if extracted_fresh or promoted or stamp:
                     await _cache_stream(
                         redis,
                         cache_key,
