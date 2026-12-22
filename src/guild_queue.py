@@ -40,7 +40,7 @@ from src.guild_state import SongQueueEntry
 from src.redis_client import GuildRedisStore
 from src.sources import is_link, unwrap
 from src.util import get_logger
-from src.queue_item import NpCard, QueueObject
+from src.queue_item import NpCard, QueueObject, SearchAsk
 
 log = get_logger(__name__)
 
@@ -159,11 +159,11 @@ def is_persisted(item: Optional[QueueObject]) -> bool:
     return item.persisted if item is not None else True
 
 
-def is_replay_of(item: Optional[QueueObject], webpage_url: str) -> bool:
-    """Whether `item` is a -replay copy of the song at `webpage_url`."""
+def is_restart_of(item: Optional[QueueObject], webpage_url: str) -> bool:
+    """Whether `item` is a -restart copy of the song at `webpage_url`."""
     return (
         item is not None
-        and item.is_replay
+        and item.is_restart
         and bool(webpage_url)
         and item.webpage_url == webpage_url
     )
@@ -865,4 +865,13 @@ class GuildQueue:
             # and the stream attempt fails on it.
             search=entry.search,
             isrc=entry.isrc,
+            resolved_from=(
+                SearchAsk(
+                    term=entry.resolved_term,
+                    isrc=entry.resolved_isrc,
+                    secs=entry.resolved_secs,
+                )
+                if entry.resolved_term
+                else None
+            ),
         )

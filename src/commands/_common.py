@@ -17,7 +17,7 @@ from src.util import (
 )
 
 
-# -now and -replay answer the same idle state, so they answer it identically.
+# -now and -restart answer the same idle state, so they answer it identically.
 NOTHING_PLAYING = "No songs are currently playing."
 
 
@@ -66,3 +66,12 @@ async def await_restore(ctx: commands.Context, mp: MusicPlayer) -> bool:
         )
     )
     return False
+
+
+def join_failed_notice(query: str) -> discord.Embed:
+    """A waiting request's own report of a failed cold-start join: join() reports
+    only into the context of the request that created it."""
+    return notice_embed(
+        f"Couldn't join the voice channel, so your song wasn't queued: {echo(query)}",
+        discord.Color.red(),
+    )

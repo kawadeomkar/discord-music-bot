@@ -39,7 +39,7 @@ from src.guild_state import (
 )
 from src.redis_client import GuildRedisStore
 from src import config, musicplayer
-from src.commands import replay as replay_cmd
+from src.commands import restart as restart_cmd
 from src.queue_rows import advance_walk, queue_row
 from src.musicplayer import (
     MusicPlayer,
@@ -59,11 +59,11 @@ from src.util import (
     fmt_duration,
     trace_id_of,
 )
-from src.queue_item import NpCard, NpHostRef, QueueObject
+from src.queue_item import NpCard, NpHostRef, QueueObject, SearchAsk
 from src.youtube import YTDL
 from tests.helpers import (
     ask_of,
-    REPLAY_ASK,
+    RESTART_ASK,
     described,
     give_queue_object,
     loop_song,
@@ -71,7 +71,7 @@ from tests.helpers import (
     passthrough_warm,
     stub_requester,
     queue_object,
-    replayed_song,
+    restarted_song,
     seed_queue,
     settle,
     stalled_config_reads,
@@ -2266,6 +2266,27 @@ def started(mock_author: MagicMock) -> QueueObject:
         requester=mock_author,
         duration=180,
         thumbnail="https://img/started.jpg",
+    )
+
+
+async def _park(
+    fake_redis: aioredis.Redis,
+    music_player: MusicPlayer,
+    url: str,
+    title: str,
+    **fields: Any,
+) -> None:
+    """Park a song in the guild's state hash as the start transaction does — what
+    a crash mid-song leaves for _restore_state to find."""
+    assert music_player.store is not None
+    entry = SongQueueEntry(
+        webpage_url=url,
+        title=title,
+        requester_id=fields.pop("requester_id", None),
+        **fields,
+    )
+    await fake_redis.hset(
+        music_player.store.state_key(), b"current_song", entry.to_redis()
     )
 
 
@@ -4622,12 +4643,12 @@ class TestEnqueueDepth:
         ]
         assert [t.user_input for t in tails] == [album]
 
-    async def test_a_resume_tail_hosts_its_own_card_and_is_not_a_replay(
+    async def test_a_resume_tail_hosts_its_own_card_and_is_not_a_restart(
         self, music_player: MusicPlayer, mock_author: MagicMock, mock_vc: MagicMock
     ) -> None:
         """The tail is a new queue entry, so the play state of the fragment it
         parks does not come along: the loop hands the frozen card over to it after
-        the interjection, and a replay's tail is an ordinary song. A tail of a
+        the interjection, and a restart's tail is an ordinary song. A tail of a
         tail is where inherited ids would point at a card two fragments back."""
         current = MagicMock()
         current.webpage_url = "https://yt.com/v=parked"
@@ -4639,7 +4660,7 @@ class TestEnqueueDepth:
                 webpage_url=current.webpage_url,
                 title=current.title,
                 requester=mock_author,
-                is_replay=True,
+                is_restart=True,
                 persisted=False,
                 np_card=NpCard(message_id=777, channel_id=888, dedicated=True),
             ),
@@ -4662,7 +4683,7 @@ class TestEnqueueDepth:
             for i in music_player.queue.display_items()
             if isinstance(i, QueueObject) and i.is_resume
         )
-        assert (tail.np_card, tail.is_replay, tail.persisted) == (None, False, True)
+        assert (tail.np_card, tail.is_restart, tail.persisted) == (None, False, True)
 
     async def test_the_under_by_one_window_for_a_repeated_url_is_unchanged(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -4736,6 +4757,23 @@ class TestEnqueueDepth:
         assert out.isrc is None
         assert out.duration == 234
 
+    async def test_the_resolve_keeps_the_search_it_came_from(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        """The term and ISRC clear, but the item keeps them as `resolved_from`, so a
+        video that fails its age check at stream time can be re-asked."""
+        source = unresolved("a song", isrc="GBAHS1600463", duration=233)
+        asked = SearchAsk(term=source.search, isrc="GBAHS1600463", secs=233)
+        resolved = QueueObject(
+            webpage_url="https://youtube.com/watch?v=1",
+            title="One",
+            requester=mock_author,
+            resolved_from=asked,
+        )
+        with patch.object(YTDL, "yt_source", new=AsyncMock(return_value=resolved)):
+            out = await music_player._resolve_source(source)
+        assert out.resolved_from is asked
+
     async def test_resolved_search_passes_its_query_source_through(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
@@ -4760,8 +4798,8 @@ class TestEnqueueDepth:
 
         Everything downstream treats user_input as what the user typed:
         `-remove <album link>` matches the tracks the album queued, and
-        SongQueueEntry.from_song parks it in current_song_user_input, so a
-        recovered head stays removable by the collection link."""
+        SongQueueEntry.from_song parks it with the song, so a recovered head
+        stays removable by the collection link."""
         album = "https://open.spotify.com/album/xyz"
         source = unresolved("Artist - Title", user_input=album)
         resolved = QueueObject(
@@ -4974,14 +5012,7 @@ class TestRestoreCrashedSong:
         mock_author: MagicMock,
     ) -> None:
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed Song"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed Song")
         normal_item = orjson.dumps(
             {
                 "type": "qobj",
@@ -5012,14 +5043,13 @@ class TestRestoreCrashedSong:
         crashed song goes in front of the tails it interrupted, and each tail keeps
         its own absolute position and start."""
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            mapping={
-                b"current_song_url": b"https://yt.com/v=cut3",
-                b"current_song_title": b"Cut 3",
-                b"current_song_interjected": b"1",
-                b"current_song_played_at": b"1752530300.0",
-            },
+        await _park(
+            fake_redis,
+            music_player,
+            "https://yt.com/v=cut3",
+            "Cut 3",
+            interjected=True,
+            played_at=1752530300.0,
         )
         for n, ts in ((2, 90), (1, 60), (0, 30)):
             await fake_redis.rpush(
@@ -5058,21 +5088,13 @@ class TestRestoreCrashedSong:
         self, music_player: MusicPlayer, fake_redis: aioredis.Redis
     ) -> None:
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed Song"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed Song")
         music_player._guild.get_member = MagicMock(return_value=None)
 
         await music_player._restore_state()
 
         state = await fake_redis.hgetall(music_player.store.state_key())
-        assert b"current_song_url" not in state
-        assert b"current_song_title" not in state
+        assert b"current_song" not in state
 
     async def test_crashed_song_restores_duration_and_uploader(
         self,
@@ -5081,19 +5103,13 @@ class TestRestoreCrashedSong:
         mock_author: MagicMock,
     ) -> None:
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed Song"
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_duration", b"240"
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_uploader", b"Test Channel"
+        await _park(
+            fake_redis,
+            music_player,
+            "https://yt.com/v=crash",
+            "Crashed Song",
+            duration=240,
+            uploader="Test Channel",
         )
         music_player._guild.get_member = MagicMock(return_value=mock_author)
 
@@ -5103,21 +5119,14 @@ class TestRestoreCrashedSong:
         assert queue_object(first).duration == 240
         assert queue_object(first).uploader == "Test Channel"
 
-    async def test_crashed_song_url_cleared_even_when_requester_unresolvable(
+    async def test_parked_song_cleared_even_when_requester_unresolvable(
         self, music_player: MusicPlayer, fake_redis: aioredis.Redis
     ) -> None:
         """When guild.me and guild.owner are both None, the crashed song cannot be
-        re-queued — but current_song_url must still be cleared to avoid an infinite
+        re-queued — but the parked song must still be cleared to avoid an infinite
         retry loop on every subsequent restart."""
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Ghost Song"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Ghost Song")
         music_player._guild.get_member = MagicMock(return_value=None)
         mocked(music_player._guild).me = None
         mocked(music_player._guild).owner = None
@@ -5125,8 +5134,7 @@ class TestRestoreCrashedSong:
         await music_player._restore_state()
 
         state = await fake_redis.hgetall(music_player.store.state_key())
-        assert b"current_song_url" not in state
-        assert b"current_song_title" not in state
+        assert b"current_song" not in state
         # Song was not re-queued since requester was unresolvable.
         assert music_player.queue.empty()
 
@@ -5161,21 +5169,15 @@ class TestRestoreCrashedSong:
         fake_redis: aioredis.Redis,
         mock_author: MagicMock,
     ) -> None:
-        """current_song_requester_id (persisted atomically with the song at
+        """The parked requester_id (persisted atomically with the song at
         start-transaction time) resolves to the guild member who requested it."""
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed"
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_requester_id",
-            str(mock_author.id).encode(),
+        await _park(
+            fake_redis,
+            music_player,
+            "https://yt.com/v=crash",
+            "Crashed",
+            requester_id=mock_author.id,
         )
         music_player._guild.get_member = MagicMock(return_value=mock_author)
         music_player.bot.wait_until_ready = AsyncMock()
@@ -5192,17 +5194,10 @@ class TestRestoreCrashedSong:
         fake_redis: aioredis.Redis,
         mock_author: MagicMock,
     ) -> None:
-        """State without current_song_requester_id (or a departed member) falls
+        """A parked song with no requester_id (or a departed member) falls
         back to guild.me so the song is still re-queued."""
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed")
         music_player._guild.get_member = MagicMock(return_value=None)
         bot_member = MagicMock(spec=discord.Member)
         mocked(music_player._guild).me = bot_member
@@ -5224,14 +5219,7 @@ class TestRestoreCrashedSong:
         import time
 
         start = time.time() - 90  # started 90 seconds ago, 10s of pauses
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed")
         await fake_redis.hset(
             music_player.store.state_key(), b"play_start_epoch", str(start).encode()
         )
@@ -5256,14 +5244,7 @@ class TestRestoreCrashedSong:
     ) -> None:
         """When play_start_epoch is absent, ts on the restored QueueObject is None."""
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed")
         music_player._guild.get_member = MagicMock(return_value=None)
         music_player.bot.wait_until_ready = AsyncMock()
 
@@ -5285,14 +5266,7 @@ class TestRestoreCrashedSong:
 
         play_start = time.time() - 90  # song started 90 s ago
         pause_start = time.time() - 20  # paused 20 s ago (still paused at crash)
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Paused Crash"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Paused Crash")
         await fake_redis.hset(
             music_player.store.state_key(),
             b"play_start_epoch",
@@ -5327,12 +5301,12 @@ class TestRestoreCrashedSong:
         sourcing it there capped or did not depending on how long the restart took.
         """
         assert music_player.store is not None
+        await _park(
+            fake_redis, music_player, "https://yt.com/v=crash", "Crashed", duration=60
+        )
         await fake_redis.hset(
             music_player.store.state_key(),
             mapping={
-                b"current_song_url": b"https://yt.com/v=crash",
-                b"current_song_title": b"Crashed",
-                b"current_song_duration": b"60",
                 b"last_position_secs": b"90",
                 b"last_heartbeat_epoch": b"2000",
                 b"play_start_epoch": b"1000",
@@ -5357,12 +5331,12 @@ class TestRestoreCrashedSong:
         """max(0, 0 - 10) is 0, so treating an unknown duration as a real one would
         restart every livestream from the beginning."""
         assert music_player.store is not None
+        await _park(
+            fake_redis, music_player, "https://yt.com/v=live", "Live", duration=0
+        )
         await fake_redis.hset(
             music_player.store.state_key(),
             mapping={
-                b"current_song_url": b"https://yt.com/v=live",
-                b"current_song_title": b"Live",
-                b"current_song_duration": b"0",
                 b"last_position_secs": b"140",
                 b"last_heartbeat_epoch": b"2000",
                 b"play_start_epoch": b"1000",
@@ -5389,14 +5363,7 @@ class TestRestoreCrashedSong:
         import time
 
         start = time.time() - 90
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed")
         await fake_redis.hset(
             music_player.store.state_key(), b"play_start_epoch", str(start).encode()
         )
@@ -5413,7 +5380,7 @@ class TestRestoreCrashedSong:
         assert first.ts is not None
         assert 80 <= first.ts <= 100  # uncapped ≈90s position survives
         state = await fake_redis.hgetall(music_player.store.state_key())
-        assert b"current_song_url" not in state  # restore completed and cleared
+        assert b"current_song" not in state  # restore completed and cleared
 
 
 # ── RestoreCompleteEvent (loop guard) ─────────────────────────────────────────
@@ -5491,14 +5458,7 @@ class TestRestoreCompleteLoopGuard:
         pop_queue(), yet both real queued songs must survive — pop_queue() must not
         fire for the crashed song's own dequeue."""
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed Song"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed Song")
         for i in range(2):
             item = orjson.dumps(
                 {
@@ -5544,14 +5504,7 @@ class TestRestoreCompleteLoopGuard:
         has dequeued it), Redis's queue list must still end up with exactly
         the real queued songs — no phantom entry for the crashed song."""
         assert music_player.store is not None
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
-        await fake_redis.hset(
-            music_player.store.state_key(), b"current_song_title", b"Crashed Song"
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed Song")
         for i in range(4):
             item = orjson.dumps(
                 {
@@ -9351,6 +9304,57 @@ class TestLoop:
         assert len(music_player.history) == 1
         assert music_player.history[0].title == mock_song.title
 
+    async def test_the_ended_song_is_unrecorded_until_its_row_is_written(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """-replay reads ended_unrecorded for the play the loop has stopped
+        advertising but not yet recorded. The window opens at the prefetch await,
+        is still open while history.add runs (the cache append lands before the
+        Redis await), and closes with the iteration."""
+        music_player._restore_complete.set()
+        music_player.bot.wait_until_ready = AsyncMock()
+        mocked(music_player.bot.is_closed).side_effect = [False, True]
+        music_player.bot.loop = asyncio.get_running_loop()
+
+        observed: list[object] = []
+
+        async def observe_at_prefetch_await(_self: object) -> None:
+            observed.append(music_player.ended_unrecorded)
+
+        real_add = type(music_player.history).add
+
+        async def observe_at_add(self_: GuildHistory, entry: HistoryEntry) -> None:
+            observed.append(music_player.ended_unrecorded)
+            await real_add(self_, entry)
+
+        seed_queue(music_player.queue, queue_obj)
+
+        vc = object.__new__(discord.VoiceClient)
+        vc.play = MagicMock()
+        mocked(music_player._guild).voice_client = vc
+
+        music_player.play_next.wait = AsyncMock()
+
+        with (
+            patch.object(
+                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            ),
+            patch.object(
+                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
+            ),
+            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            patch.object(
+                MusicPlayer, "_prefetch_next_song", new=observe_at_prefetch_await
+            ),
+            patch.object(type(music_player.history), "add", new=observe_at_add),
+            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+        ):
+            await music_player.loop()
+
+        assert observed == [mock_song, mock_song]
+        assert music_player.ended_unrecorded is None
+        assert len(music_player.history) == 1
+
     async def test_song_that_produced_no_audio_is_not_treated_as_played(
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
     ) -> None:
@@ -10320,13 +10324,13 @@ class TestLoop:
 
         mocked(music_player._channel.send).assert_awaited()
 
-    async def test_error_path_clears_current_song_url(
+    async def test_error_path_clears_the_parked_song(
         self,
         music_player: MusicPlayer,
         queue_obj: QueueObject,
         fake_redis: aioredis.Redis,
     ) -> None:
-        """When loop() hits an unhandled exception, current_song_url must be cleared so
+        """When loop() hits an unhandled exception, the parked song must be cleared so
         a later process restart does not ghost-replay the failed song."""
         assert music_player.store is not None
         music_player.bot.wait_until_ready = AsyncMock()
@@ -10340,11 +10344,7 @@ class TestLoop:
         mocked(music_player._guild).voice_client = vc
 
         # Seed Redis so a restart would see a crashed song.
-        await fake_redis.hset(
-            music_player.store.state_key(),
-            b"current_song_url",
-            b"https://yt.com/v=crash",
-        )
+        await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed")
 
         with (
             patch.object(
@@ -10357,8 +10357,7 @@ class TestLoop:
             await music_player.loop()
 
         state = await fake_redis.hgetall(music_player.store.state_key())
-        assert state.get(b"current_song_url", b"") == b""
-        assert state.get(b"current_song_title", b"") == b""
+        assert b"current_song" not in state
 
 
 # ── _restore_complete event ───────────────────────────────────────────────────
@@ -10842,7 +10841,7 @@ class TestStreamRetry:
         self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
     ) -> None:
         """The loop neutralizes the prefetch when it decides to retry, but a -shuffle,
-        -remove or -replay can refill the slot before the requeue. A bare put_front
+        -remove or -restart can refill the slot before the requeue. A bare put_front
         lands behind that claim, and the next song plays instead of the retry."""
         behind = QueueObject(
             webpage_url="https://yt.com/v=behind", title="Behind", requester=mock_author
@@ -10852,12 +10851,12 @@ class TestStreamRetry:
         claimed = _loop_song()
         claimed.webpage_url, claimed.title = behind.webpage_url, behind.title
         claimed.requester = mock_author
-        claimed.is_replay = False
+        claimed.is_restart = False
         finished: asyncio.Future[MagicMock] = asyncio.get_running_loop().create_future()
         finished.set_result(claimed)
         music_player._prefetch_task = cast(Any, finished)
         music_player._channel.send = AsyncMock()
-        mock_song.is_replay = False
+        mock_song.is_restart = False
 
         with patch("src.musicplayer.invalidate_stream_cache", new=AsyncMock()):
             await music_player._retry_failed_stream(mock_song)
@@ -11605,19 +11604,16 @@ class TestLoopAdditional:
             except StopIteration:
                 return await real_pop(*args, **kwargs)
 
-        parked: list[bytes] = []
+        parked: list[str] = []
 
         async def _rebuild(*args: Any, **kwargs: Any) -> bool:
             held.append(music_player.queue._mutex.locked())
             ok = await real_rebuild(*args, **kwargs)
             # Read here: the song "ends" at once under the driver, and song end
-            # clears the current_song_* fields.
-            parked.append(
-                cast(
-                    bytes,
-                    await fake_redis.hget(store.state_key(), "current_song_url"),
-                )
-            )
+            # clears the parked song.
+            state = await store.get_guild_state()
+            assert state is not None and state.current_song is not None
+            parked.append(state.current_song.webpage_url)
             return ok
 
         await _drive_one_start(
@@ -11636,7 +11632,7 @@ class TestLoopAdditional:
         mirror = cast(list[bytes], await fake_redis.lrange(key, 0, -1))
         assert len(mirror) == 1
         assert b"v=third" in mirror[0]
-        assert parked == [live_song.webpage_url.encode()]
+        assert parked == [live_song.webpage_url]
 
     async def test_a_stale_mirror_with_nothing_queued_is_deleted_at_the_next_start(
         self,
@@ -11819,7 +11815,7 @@ def interject_obj(mock_author: MagicMock) -> QueueObject:
 
 
 class TestInterject:
-    async def test_a_replay_copy_of_the_song_next_gets_no_resume_tail(
+    async def test_a_restart_copy_of_the_song_next_gets_no_resume_tail(
         self,
         music_player: MusicPlayer,
         interject_obj: QueueObject,
@@ -11828,25 +11824,25 @@ class TestInterject:
         mock_author: MagicMock,
     ) -> None:
         """The copy plays the song again after the interjection already; only a
-        copy of this song counts, since another song's replay is not a resume."""
+        copy of this song counts, since another song's restart is not a resume."""
         live_song.elapsed_secs = 83.0
         music_player.current_song = live_song
         other = QueueObject(
             webpage_url="https://yt.com/v=other",
             title="Other",
             requester=mock_author,
-            is_replay=True,
+            is_restart=True,
         )
         copy = QueueObject(
             webpage_url=live_song.webpage_url,
             title=live_song.title,
             requester=mock_author,
-            is_replay=True,
+            is_restart=True,
         )
 
         await music_player.queue.put([other])
         with_other = await music_player.interject(interject_obj, mock_vc)
-        assert with_other is not None and not with_other.replay_pending
+        assert with_other is not None and not with_other.restart_pending
         assert with_other.resume_position is not None
 
         await music_player.queue_clear()
@@ -11856,7 +11852,7 @@ class TestInterject:
         await music_player.queue.put([copy])
         with_copy = await music_player.interject(interject_obj, mock_vc)
 
-        assert with_copy is not None and with_copy.replay_pending
+        assert with_copy is not None and with_copy.restart_pending
         assert with_copy.resume_position is None
         assert music_player.queue.display_items() == [interject_obj, copy]
 
@@ -12206,7 +12202,7 @@ class TestInterject:
         # It returns, so its history entry waits for the tail rather than being
         # written now — the marker is what defers it.
         assert music_player._skip_history_for is live_song
-        # And the stop is recorded, so a -replay landing before the loop wakes is
+        # And the stop is recorded, so a -restart landing before the loop wakes is
         # declined rather than front-inserting a second copy of the same song.
         assert music_player._stopped_deliberately
         mock_vc.stop.assert_called_once()
@@ -12975,7 +12971,7 @@ class TestNeutralizePrefetch:
             start_paused=True,
             persisted=False,
             played_at=12.5,
-            is_replay=True,
+            is_restart=True,
             queued_at=99.0,
             queue_position=3,
             np_card=NpCard(message_id=11, channel_id=12, dedicated=True),
@@ -13096,7 +13092,7 @@ class TestNeutralizePrefetch:
             query_source="spotify.com",
             played_at=1234.5,
             np_card=NpCard(message_id=77, channel_id=88, dedicated=True),
-            is_replay=True,
+            is_restart=True,
         )
         song.cleanup = MagicMock()
 
@@ -13122,7 +13118,7 @@ class TestNeutralizePrefetch:
             rebuilt.query_source,
             rebuilt.played_at,
             rebuilt.np_card,
-            rebuilt.is_replay,
+            rebuilt.is_restart,
         ) == (
             "https://open.spotify.com/playlist/abc",
             False,
@@ -14314,14 +14310,14 @@ class TestInterjectPostNeutralizeRecheck:
         finally:
             prefetch.cancel()
 
-    async def test_a_song_a_replay_already_stopped_is_not_interjected_over(
+    async def test_a_song_a_restart_already_stopped_is_not_interjected_over(
         self,
         music_player: MusicPlayer,
         live_song: MagicMock,
         interject_obj: QueueObject,
         mock_vc: MagicMock,
     ) -> None:
-        """The mirror image of -replay declining a --now'd song: -replay's
+        """The mirror image of -restart declining a --now'd song: -restart's
         max_concurrency bucket is its own and --now admits through PlayRegistry, so
         neither declines the other, and current_song still names the song the other
         one stopped. Interjecting over it builds a resume tail for a play that is
@@ -14554,32 +14550,32 @@ class TestInterjectOverASongThatIsOver:
         assert music_player._skip_history_for is None
 
 
-class TestReplayQueueCard:
-    async def test_a_replay_card_says_it_replays_from_the_start(
+class TestRestartQueueCard:
+    async def test_a_restart_card_says_it_restarts_from_the_start(
         self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
     ) -> None:
-        """peek_next() is _items[0], so the replay is what the NP block's "Up next"
+        """peek_next() is _items[0], so the restart is what the NP block's "Up next"
         renders while the interrupted song is still current — the same song, in two
         cards, one above the other. Unmarked it reads as a duplicate queue entry
-        rather than as the replay the user just asked for."""
-        replay = QueueObject(
+        rather than as the restart the user just asked for."""
+        restart = QueueObject(
             webpage_url=live_song.webpage_url,
             title=live_song.title,
             requester=mock_author,
             duration=210,
-            is_replay=True,
+            is_restart=True,
         )
-        await music_player.queue.put([replay])
+        await music_player.queue.put([restart])
         music_player.current_song = live_song
 
         block = music_player.np_embed_block()
 
         assert len(block) == 2
         next_up = described(block[1])
-        assert "🔁 Replays from `0:00`" in next_up
+        assert "🔁 Restarts from `0:00`" in next_up
         assert "Resumes at" not in next_up
 
-    async def test_an_ordinary_entry_is_not_marked_as_a_replay(
+    async def test_an_ordinary_entry_is_not_marked_as_a_restart(
         self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
     ) -> None:
         queued = QueueObject(
@@ -14591,25 +14587,25 @@ class TestReplayQueueCard:
         await music_player.queue.put([queued])
         music_player.current_song = live_song
 
-        assert "Replays from" not in described(music_player.np_embed_block()[1])
+        assert "Restarts from" not in described(music_player.np_embed_block()[1])
 
 
-class TestReplayLoopStart:
-    """Loop-level behavior for a -replay, the counterpart to TestInterjectLoopStart:
-    the replay plays from 0:00 unannounced, its two traces link to each other, the
+class TestRestartLoopStart:
+    """Loop-level behavior for a -restart, the counterpart to TestInterjectLoopStart:
+    the restart plays from 0:00 unannounced, its two traces link to each other, the
     interrupted play is recorded under its own played_at, and the card it leaves
     behind is retired rather than finalized."""
 
-    async def _run_replay(
+    async def _run_restart(
         self,
         music_player: MusicPlayer,
         queue_obj: QueueObject,
     ) -> dict[str, Any]:
-        """Drive two loop iterations: song A plays, a -replay lands while the loop
-        waits on it, and the replay plays in the second iteration."""
+        """Drive two loop iterations: song A plays, a -restart lands while the loop
+        waits on it, and the restart plays in the second iteration."""
         first = loop_song("https://yt.com/v=a", "Song A", position=42.0)
-        replay_song = loop_song("https://yt.com/v=a", "Song A", position=0.0)
-        replay_song.is_replay = True  # carried from the copy by yt_stream
+        restart_song = loop_song("https://yt.com/v=a", "Song A", position=0.0)
+        restart_song.is_restart = True  # carried from the copy by yt_stream
 
         music_player._restore_complete.set()
         music_player.bot.wait_until_ready = AsyncMock()
@@ -14626,20 +14622,20 @@ class TestReplayLoopStart:
         mocked(music_player._guild).voice_client = vc
 
         recorded: list[HistoryEntry] = []
-        replayed = False
+        restarted = False
 
-        async def wait_then_replay() -> None:
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                await replay_cmd.replay_current(
+        async def wait_then_restart() -> None:
+            nonlocal restarted
+            if not restarted:
+                restarted = True
+                await restart_cmd.restart_current(
                     music_player,
                     vc,
                     requester=mocked(queue_obj.requester),
-                    **REPLAY_ASK,
+                    **RESTART_ASK,
                 )
 
-        music_player.play_next.wait = AsyncMock(side_effect=wait_then_replay)
+        music_player.play_next.wait = AsyncMock(side_effect=wait_then_restart)
 
         async def fake_prefetch(_self: MusicPlayer) -> MagicMock | None:
             """Stands in for the real prefetch, claim included: the loop's
@@ -14649,7 +14645,7 @@ class TestReplayLoopStart:
             if music_player.queue.empty():
                 return None
             music_player.queue.get_nowait()
-            return replay_song
+            return restart_song
 
         with (
             patch.object(
@@ -14681,7 +14677,7 @@ class TestReplayLoopStart:
         return {
             "exporter": exporter,
             "first": first,
-            "replay": replay_song,
+            "restart": restart_song,
             "recorded": recorded,
             "pause": pause_mock,
             "resume": resume_mock,
@@ -14689,33 +14685,33 @@ class TestReplayLoopStart:
             "vc": vc,
         }
 
-    async def test_the_two_traces_of_a_replay_say_so_and_are_linked(
+    async def test_the_two_traces_of_a_restart_say_so_and_are_linked(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
-        """One song is one trace, so a replay is two, with identical attribute keys
+        """One song is one trace, so a restart is two, with identical attribute keys
         otherwise: "why did this song restart" meant matching them by wall clock."""
-        out = await self._run_replay(music_player, queue_obj)
+        out = await self._run_restart(music_player, queue_obj)
 
-        interrupted, replayed = _iterations(out["exporter"])
-        assert (interrupted.attributes or {})["song.ended_by"] == "replay"
-        assert "song.is_replay" not in (interrupted.attributes or {})
-        assert (replayed.attributes or {})["song.is_replay"] is True
-        assert [link.context.span_id for link in replayed.links] == [
+        interrupted, restarted = _iterations(out["exporter"])
+        assert (interrupted.attributes or {})["song.ended_by"] == "restart"
+        assert "song.is_restart" not in (interrupted.attributes or {})
+        assert (restarted.attributes or {})["song.is_restart"] is True
+        assert [link.context.span_id for link in restarted.links] == [
             interrupted.context.span_id
         ]
-        assert music_player._replay_of is None
+        assert music_player._restart_of is None
 
-    async def test_the_replay_plays_from_the_beginning_and_announces_nothing(
+    async def test_the_restart_plays_from_the_beginning_and_announces_nothing(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
         """ts is unset, so no -ss and no "Starting song at N seconds"; is_resume is
         false, so no "Resuming". The card opening at 0:00 is the whole message."""
-        out = await self._run_replay(music_player, queue_obj)
+        out = await self._run_restart(music_player, queue_obj)
 
-        assert out["replay"].start_offset == 0
-        assert out["replay"].start_paused is False
-        # Cleared at the replay's vc.play(): left set, every later -replay and
-        # --now would read the replay as a song already stopped.
+        assert out["restart"].start_offset == 0
+        assert out["restart"].start_paused is False
+        # Cleared at the restart's vc.play(): left set, every later -restart and
+        # --now would read the restart as a song already stopped.
         assert music_player._stopped_deliberately is False
         out["resume"].assert_not_awaited()
         out["offset"].assert_not_awaited()
@@ -14724,11 +14720,11 @@ class TestReplayLoopStart:
     async def test_the_interrupted_play_is_recorded_under_its_own_start(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
-        """Both fragments are recorded — the replay spans none of what the first one
+        """Both fragments are recorded — the restart spans none of what the first one
         played — and they must carry different played_at values: play_history dedups
         on (guild_id, played_at, webpage_url), so a shared stamp silently drops the
         second row."""
-        out = await self._run_replay(music_player, queue_obj)
+        out = await self._run_restart(music_player, queue_obj)
 
         recorded = cast(list[HistoryEntry], out["recorded"])
         assert len(recorded) == 2
@@ -14739,7 +14735,7 @@ class TestReplayLoopStart:
     async def test_the_interrupted_songs_card_is_retired_not_finalized(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
-        """A bar frozen at 0:42 directly above the replay's own card names the same
+        """A bar frozen at 0:42 directly above the restart's own card names the same
         song twice."""
         host = MagicMock(spec=discord.Message)
         host.id = 999
@@ -14751,15 +14747,15 @@ class TestReplayLoopStart:
             patch.object(MusicPlayer, "_fire_finalize_now_playing") as finalize,
         ):
             music_player._np_host_message = host
-            await self._run_replay(music_player, queue_obj)
+            await self._run_restart(music_player, queue_obj)
 
         assert retire.await_count >= 1
         finalize.assert_not_called()
         assert music_player._retire_np_for is None
 
 
-class TestReplayAgainstTheRealLoop:
-    """-replay awaits its front insert and then writes the prefetch slot, which the
+class TestRestartAgainstTheRealLoop:
+    """-restart awaits its front insert and then writes the prefetch slot, which the
     loop reads and nulls at every song end. A song that ends inside that await must
     not leave two tasks claiming items: loop() settles only the one it reads, so
     the other's claim drifts _cursor for good."""
@@ -14818,7 +14814,7 @@ class TestReplayAgainstTheRealLoop:
             return landed
 
         async def _stream(source: QueueObject, **_: Any) -> MagicMock:
-            return replayed_song(source)
+            return restarted_song(source)
 
         with (
             patch.object(
@@ -14840,8 +14836,8 @@ class TestReplayAgainstTheRealLoop:
             with patch.object(
                 GuildRedisStore, "push_queue_front", new=_push_while_the_song_ends
             ):
-                outcome = await replay_cmd.replay_current(
-                    music_player, vc, requester=mock_author, **REPLAY_ASK
+                outcome = await restart_cmd.restart_current(
+                    music_player, vc, requester=mock_author, **RESTART_ASK
                 )
             async with asyncio.timeout(5):
                 await loop
@@ -14861,7 +14857,7 @@ class TestReplayAgainstTheRealLoop:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        replayer: MagicMock,
+        restarter: MagicMock,
     ) -> None:
         music_player.current_song = live_song
         other = asyncio.create_task(asyncio.sleep(3600))
@@ -14875,10 +14871,10 @@ class TestReplayAgainstTheRealLoop:
         try:
             with (
                 patch.object(GuildQueue, "put_front", new=_put_front_then_fill),
-                patch("src.commands.replay._REPLAY_RESOLVE_TIMEOUT", 0.01),
+                patch("src.commands.restart._RESTART_RESOLVE_TIMEOUT", 0.01),
             ):
-                await replay_cmd.replay_current(
-                    music_player, mock_vc, requester=replayer, **REPLAY_ASK
+                await restart_cmd.restart_current(
+                    music_player, mock_vc, requester=restarter, **RESTART_ASK
                 )
             assert music_player._prefetch_task is other
         finally:
@@ -16018,3 +16014,34 @@ class TestQueuePutNextClearsAClaimThatArrivedLate:
             )
 
         assert len(calls) == 1
+
+
+class TestEndedUnrecorded:
+    """What the property offers -replay from the window the loop test above opens:
+    only a play the loop will record."""
+
+    def test_an_ended_song_that_will_be_recorded(
+        self, music_player: MusicPlayer
+    ) -> None:
+        song = loop_song("https://yt.com/v=ended", "Ended", position=30.0)
+        music_player._ended_song = song
+        assert music_player.ended_unrecorded is song
+
+    def test_a_parked_song_is_not_unrecorded(self, music_player: MusicPlayer) -> None:
+        """Its resume tail records it; replaying it would play it twice."""
+        song = loop_song("https://yt.com/v=parked", "Parked", position=30.0)
+        music_player._ended_song = song
+        music_player._skip_history_for = song
+        assert music_player.ended_unrecorded is None
+
+    def test_a_song_nobody_heard_is_not_unrecorded(
+        self, music_player: MusicPlayer
+    ) -> None:
+        """No audio means no row (or a retry): there is nothing to replay."""
+        song = loop_song("https://yt.com/v=silent", "Silent", position=0.0)
+        song.produced_audio = False
+        music_player._ended_song = song
+        assert music_player.ended_unrecorded is None
+
+    def test_nothing_ended(self, music_player: MusicPlayer) -> None:
+        assert music_player.ended_unrecorded is None
