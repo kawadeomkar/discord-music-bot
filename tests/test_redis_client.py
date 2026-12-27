@@ -361,15 +361,17 @@ class TestPopQueue:
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
         await fake_redis.rpush(store.queue_key(), b"first", b"second")
-        await store.pop_queue()
+        assert await store.pop_queue() is True
         remaining = await fake_redis.lrange(store.queue_key(), 0, -1)
         assert remaining == [b"second"]
 
     async def test_noop_on_empty_queue(self, store: GuildRedisStore) -> None:
-        await store.pop_queue()  # must not raise
+        assert await store.pop_queue() is True  # nothing to pop still landed
 
     async def test_swallows_redis_error(self, broken_store: GuildRedisStore) -> None:
-        await broken_store.pop_queue()  # must not raise
+        """Swallowed, and reported: False is the caller's only signal that the
+        list kept an entry memory dropped."""
+        assert await broken_store.pop_queue() is False
 
 
 class TestDeleteQueue:

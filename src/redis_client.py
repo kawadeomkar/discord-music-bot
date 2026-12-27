@@ -891,11 +891,15 @@ class GuildRedisStore:
         await pipe.execute()
         return True
 
-    @_guild_op(default=None)
-    async def pop_queue(self) -> None:
+    @_guild_op(default=False)
+    async def pop_queue(self) -> bool:
+        """LPOP the queue head. Reports whether it landed, like push_queue: a
+        swallowed failure leaves the list one entry ahead of memory, and the
+        False is what lets finish_failed_dequeue mark the mirror stale."""
         # At-most-once: LPOP has no ack, so a crash after this loses the song
         # from Redis. Accepted — the in-memory deque is the source of truth.
         await self.redis.lpop(self.queue_key())
+        return True
 
     def _now_playing_state_mapping(
         self,
