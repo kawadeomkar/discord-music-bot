@@ -256,6 +256,30 @@ class TestCommandHelp:
         assert "SoundCloud" in fields["DESCRIPTION"]
         assert "-play never gonna give you up" in fields["EXAMPLES"]
 
+    async def test_over_long_copy_is_clipped_rather_than_dropping_the_send(
+        self, help_command: MusicHelpCommand, ctx: MagicMock, bot: commands.Bot
+    ) -> None:
+        """Discord 400s a send whose field value passes 1,024, so `-help` would
+        answer "Command failed" and show nothing at all. The metadata test holds
+        the shipped copy under the cap; this is the render refusing to be the way
+        a miss there reaches a user."""
+        command = bot.get_command("remove")
+        assert command is not None
+        long_copy = "x" * 2000
+        original_help, original_note = command.help, command.extras.get("note")
+        command.help = long_copy
+        command.extras["note"] = long_copy
+        try:
+            await help_command.command_callback(ctx, command="remove")
+        finally:
+            command.help = original_help
+            command.extras["note"] = original_note
+
+        fields = {f.name: f.value or "" for f in sent_embed(ctx).fields}
+        assert len(fields["DESCRIPTION"]) == FIELD_LIMIT
+        assert fields["DESCRIPTION"].endswith("…")
+        assert len(fields["NOTES"]) == FIELD_LIMIT
+
     async def test_synopsis_lists_every_form(
         self, help_command: MusicHelpCommand, ctx: MagicMock
     ) -> None:
