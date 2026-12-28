@@ -24,7 +24,7 @@ The tier boundary is a rule, not a preference, and it governs reads in BOTH mode
 | Task runner | `just` (justfile is the index of every dev command) |
 | Discord | discord.py 2.7.1 (exact pin), prefix commands (`-`), voice via PyNaCl/FFmpeg |
 | Extraction | yt-dlp 2026.11.23 (exact pin; extras `[default, deno]`) in a **ProcessPoolExecutor** |
-| Runtime state | Redis 7 (redis-py asyncio), orjson as the project-wide wire codec |
+| Runtime state | Redis 7 (redis-py asyncio); stdlib `json`, written through `src/wire.py`, as the project-wide wire codec |
 | Durable history | Postgres 18 + asyncpg (no ORM); migrations in `migrations/`, applied by `src/db_migrate.py` |
 | Observability | structlog JSON always; OpenTelemetry (OTLP gRPC) + a Grafana LGTM stack in compose, **opt-in, default OFF** (`OBSERVABILITY_ENABLED`) |
 | Tests | pytest + pytest-asyncio (`asyncio_mode = "auto"`) + fakeredis + pytest-timeout; ~6,670 passing tests (this figure is always the PASSING count, not the collected one) plus three opt-in integration tiers: a 99-test `pg` and a 60-test `redis` tier (testcontainers), and a 28-test `ffmpeg` tier that spawns the real binary; coverage gate `fail_under = 80` (actual ~97%) |
@@ -295,8 +295,11 @@ Per-guild synchronization primitives and what they protect are tabled in the
 - **Dataclasses**: schema/value objects are `frozen=True, slots=True, kw_only=True`;
   `kw_only` is deliberately load-bearing where adjacent same-type params could transpose
   (see `ExtractRequest`).
-- **Serialization**: orjson everywhere on the wire (snowflake IDs must stay native ints —
-  never route them through float); ujson only as aiohttp's `json_serialize` in spotify.py.
+- **Serialization**: stdlib `json` only. Everything stored in Redis or hashed is
+  written by `src.wire.dumps`, whose bytes `tests/test_wire.py` pins (queue entries are
+  LREMed by value); reads call `json.loads`. Snowflake IDs stay native ints — never
+  route them through float. Add no third-party JSON library: discord.py encodes gateway
+  traffic with orjson whenever it is importable, and `test_wire.py` fails if it is.
 - **Errors to users**: commands wrap their body in try/except → `self._command_error(ctx,
   e, title=...)`, which logs with traceback, records the span, and renders an embed with
   a trace-id footer. `ExtractionError.user_message` is the only yt-dlp text safe to show

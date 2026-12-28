@@ -10,6 +10,7 @@ the column it is stored in (HistoryEntry.__post_init__). No runtime imports from
 the rest of the project.
 """
 
+import json
 import logging
 import math
 import re
@@ -28,7 +29,7 @@ from typing import (
     get_args,
 )
 
-import orjson
+from src import wire
 
 if TYPE_CHECKING:
     from src.queue_item import QueueObject
@@ -677,7 +678,7 @@ class SongQueueEntry:
     src.queue_item.QueueObject — resolved, or still a search when `search` is
     non-empty. requester is an ID (a live discord.Member cannot exist at rest;
     GuildQueue rehydrates it), None only for the crashed-head entry. Snowflakes
-    stay exact end-to-end: orjson native ints, never floats."""
+    stay exact end-to-end: JSON native ints, never floats."""
 
     webpage_url: str
     title: str
@@ -839,10 +840,10 @@ class SongQueueEntry:
             fields[QueueEntryField.RESOLVED_ISRC] = self.resolved_isrc
             fields[QueueEntryField.RESOLVED_SECS] = self.resolved_secs
         fields.update(_identity_fields(self.source_id, self.collection_id))
-        return orjson.dumps(fields)
+        return wire.dumps(fields)
 
 
-# `bytes | str` matches orjson.loads() and redis-py's declared LRANGE return;
+# `bytes | str` matches json.loads() and redis-py's declared LRANGE return;
 # narrowing to bytes forces a cast at every caller (parse_history_entry likewise).
 def read_queue_entry(data: bytes | str) -> tuple[SongQueueEntry | None, str]:
     """Deserialize one queue-list entry, logging nothing: (entry, "") when it
@@ -850,7 +851,7 @@ def read_queue_entry(data: bytes | str) -> tuple[SongQueueEntry | None, str]:
     this one and reports the drops once — a straggler collection is one bad
     entry per track."""
     try:
-        d = orjson.loads(data)
+        d = json.loads(data)
         # Every writer of this list stamps "type" as "qobj"; an entry carrying
         # anything else is a shape this reader does not know, and takes the
         # corrupt path whatever other keys it names.
@@ -1021,9 +1022,9 @@ class HistoryEntry:
         means a producer stopped stamping guild_id.
 
         Range tests rather than paired bound checks: a chained comparison is
-        False for NaN, which lands NaN on the sentinel. Everything else the
-        columns could refuse (lone surrogates, non-finite floats, >64-bit ints)
-        orjson already refuses to encode.
+        False for NaN, which lands NaN on the sentinel. A lone surrogate, the one
+        value the columns refuse that no arm here clamps, never reaches Redis:
+        src.wire refuses to encode it.
         """
         for name in _TEXT_FIELDS:
             value: str = getattr(self, name)
@@ -1107,7 +1108,7 @@ class HistoryEntry:
     def to_redis(self) -> bytes:
         """Serialize to the wire format; the table pins the schema to
         HistoryEntryField, not to attribute names."""
-        return orjson.dumps(
+        return wire.dumps(
             {
                 HistoryEntryField.GUILD_ID: self.guild_id,
                 HistoryEntryField.TITLE: self.title,
@@ -1137,7 +1138,7 @@ def parse_history_entry(data: bytes | str) -> HistoryEntry | None:
     warning. Unknown keys are ignored and missing keys default, so mixed-build
     readers stay tolerant in both directions."""
     try:
-        entry = orjson.loads(data)
+        entry = json.loads(data)
         if not isinstance(entry, dict):
             log.warning(
                 f"guild_state: corrupt history entry dropped: unexpected JSON type ({type(entry).__name__})"
@@ -1229,7 +1230,7 @@ class GuildRecoveryGate:
 
 # ── -analytics: the render worker's boundary payload ──────────────────────────
 # Unpickling a dataclass imports its defining module, so their home decides what
-# a chart worker drags in — this module is stdlib + orjson. Every field
+# a chart worker drags in — this module is the stdlib and src.wire. Every field
 # defaults, so an entry written by an older build still decodes.
 # See docs/ARCHITECTURE.md#analytics-rendering.
 

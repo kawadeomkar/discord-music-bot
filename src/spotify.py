@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Optional, Union, cast
 from collections.abc import Awaitable, Callable, Iterator
 
 import aiohttp
-import ujson
 
 import redis.asyncio as aioredis
 
@@ -154,8 +153,8 @@ _CACHE_ROWS_CHUNK = 1000
 
 
 def _playlist_to_cache(playlist: SpotifyPlaylist) -> dict[str, Any]:
-    """Plain dict for orjson. Keys spelled out so a field rename cannot silently
-    change the cached shape."""
+    """Plain dict for the JSON cache. Keys spelled out so a field rename cannot
+    silently change the cached shape."""
     return {
         "name": playlist.name,
         "titles": playlist.titles,
@@ -197,8 +196,9 @@ async def _playlist_from_cache(raw: object) -> Optional[SpotifyPlaylist]:
 
 
 def _track_to_cache(track: SpotifyTrack) -> list[Any]:
-    """One row for orjson. Positional, so a walk's rows cost five values rather
-    than five keys each; every key that reads them is versioned by this shape."""
+    """One row for the JSON cache. Positional, so a walk's rows cost five values
+    rather than five keys each; every key that reads them is versioned by this
+    shape."""
     return [
         track.name,
         track.artists,
@@ -564,9 +564,7 @@ class Spotify:
         if self._session is None or self._session.closed:
             self._session = cast(
                 aiohttp.ClientSession,
-                self._session_factory(
-                    json_serialize=ujson.dumps, timeout=_HTTP_TIMEOUT
-                ),
+                self._session_factory(timeout=_HTTP_TIMEOUT),
             )
         return self._session
 

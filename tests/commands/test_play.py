@@ -4,15 +4,15 @@ import asyncio
 import contextlib
 import dataclasses
 from collections.abc import AsyncIterator, Coroutine
+import json
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
-import orjson
 import pytest
 import redis.asyncio as aioredis
 
-from src import config, play_pipeline
+from src import config, play_pipeline, wire
 from src.guild_state import OFF_SECS, GuildConfig
 from src.queue_item import QueueObject
 from src.help import CATEGORY_COMMANDS
@@ -1102,7 +1102,7 @@ class TestPlayFrontInsertion:
         for title in ("Persisted One", "Persisted Two"):
             await fake_redis.rpush(
                 music_player.store.queue_key(),
-                orjson.dumps(
+                wire.dumps(
                     {
                         "type": "qobj",
                         "webpage_url": f"https://yt.com/v={title}",
@@ -1137,7 +1137,7 @@ class TestPlayFrontInsertion:
         assert titles.count("New Song") == 1
 
         stored = [
-            orjson.loads(raw)["title"]
+            json.loads(raw)["title"]
             for raw in await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         ]
         assert stored == ["New Song", "Persisted One", "Persisted Two"]

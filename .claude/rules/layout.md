@@ -63,7 +63,9 @@ src/
 ├── db_migrate.py     # SQL migration runner (`python -m src.db_migrate`, EXPECTED_SCHEMA_VERSION)
 ├── backfill_history.py # ONE-SHOT operator script: pre-archive Redis history → Postgres, direct
 │                     # (not via the outbox). Run BEFORE deploying this build — see rules/state-and-recovery.md
-├── guild_state.py    # Pure Redis schema: frozen value objects, field constants, orjson wire formats
+├── guild_state.py    # Pure Redis schema: frozen value objects, field constants, JSON wire formats
+├── wire.py           # dumps(): the one JSON encoder for Redis payloads and digests; its bytes
+│                     # are pinned by tests/test_wire.py (stdlib only, so guild_state stays light)
 ├── redis_client.py   # Connection pool, GuildRedisStore (@_guild_op), cache helpers, recovery lock
 ├── youtube.py        # yt-dlp integration: caches, stream probe/heal, YTDL audio source, worker fn
 ├── ytdlp_pool.py     # ProcessPoolExecutor lifecycle: lazy spawn, break-healing, worker recycling,

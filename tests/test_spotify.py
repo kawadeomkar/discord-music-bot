@@ -1,5 +1,6 @@
 """Tests for src/spotify.py — Spotify API auth, response parsing, and Redis cache."""
 
+import json
 import redis.asyncio as aioredis
 import time
 import asyncio
@@ -8,13 +9,12 @@ from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
-import orjson
 import pytest
 
 from tests.helpers import settle
 from redis.asyncio import Redis
 
-from src import config
+from src import config, wire
 from src import spotify as spotify_module
 from src.spotify import (
     _HTTP_TIMEOUT,
@@ -1641,7 +1641,7 @@ class TestSpotifyPlaylistPaging:
     ) -> None:
         """The key names the value's shape, so a v2 entry — a bare list of titles
         — is never read back as a playlist."""
-        await fake_redis.set("spotify:playlist:v2:pid_v3", orjson.dumps(["Stale"]))
+        await fake_redis.set("spotify:playlist:v2:pid_v3", wire.dumps(["Stale"]))
         with patch.object(spotify, "http_call", new=AsyncMock(side_effect=_pages(10))):
             playlist = await spotify.playlist("pid_v3")
 
@@ -1771,7 +1771,7 @@ class TestSpotifyPlaylistCache:
         self, spotify: Spotify, fake_redis: Redis
     ) -> None:
         await fake_redis.set(
-            "spotify:playlist:v5:pid_partial", orjson.dumps({"titles": ["Only"]})
+            "spotify:playlist:v5:pid_partial", wire.dumps({"titles": ["Only"]})
         )
         with patch.object(spotify, "http_call", new=AsyncMock()) as call:
             playlist = await spotify.playlist("pid_partial")
@@ -1798,14 +1798,14 @@ class TestSpotifyPlaylistCache:
         self, spotify: Spotify, fake_redis: Redis, entry: Any
     ) -> None:
         key = "spotify:playlist:v5:pid_unreadable"
-        await fake_redis.set(key, orjson.dumps(entry))
+        await fake_redis.set(key, wire.dumps(entry))
         responses = [*_pages(1), {"name": "Fresh"}]
         with patch.object(spotify, "http_call", new=AsyncMock(side_effect=responses)):
             playlist = await spotify.playlist("pid_unreadable")
 
         assert playlist.name == "Fresh"
         assert (raw := await fake_redis.get(key)) is not None
-        assert orjson.loads(raw)["name"] == "Fresh"
+        assert json.loads(raw)["name"] == "Fresh"
 
 
 def _album_tracks_page(
@@ -2306,7 +2306,7 @@ class TestSpotifyTrackRows:
         """The titles still queue; they just have nothing to show."""
         await fake_redis.set(
             "spotify:album_tracks:v3:aid_badrows",
-            orjson.dumps({"titles": ["One A", "Two A"], "tracks": rows}),
+            wire.dumps({"titles": ["One A", "Two A"], "tracks": rows}),
         )
         with patch.object(spotify, "http_call", new=AsyncMock()) as call:
             album = await spotify.album("aid_badrows")
@@ -2642,7 +2642,7 @@ class TestSpotifyAlbumWalkSlot:
         async def _call(*_: Any, **__: Any) -> dict[str, Any]:
             await fake_redis.set(
                 "spotify:album_tracks:v3:aid_shared",
-                orjson.dumps(spotify_module._playlist_to_cache(finished)),
+                wire.dumps(spotify_module._playlist_to_cache(finished)),
             )
             return first
 
@@ -2825,7 +2825,7 @@ class TestSpotifyAlbumCache:
         """Entries written before the album fields existed carry neither."""
         await fake_redis.set(
             "spotify:playlist:v5:pid_old",
-            orjson.dumps({"titles": ["T"], "duration_partial": False}),
+            wire.dumps({"titles": ["T"], "duration_partial": False}),
         )
         with patch.object(spotify, "http_call", new=AsyncMock()) as call:
             playlist = await spotify.playlist("pid_old")

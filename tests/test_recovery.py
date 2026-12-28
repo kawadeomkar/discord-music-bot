@@ -13,13 +13,13 @@ from collections.abc import Coroutine
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
-import orjson
 from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 import pytest
 import redis.asyncio as aioredis
 from discord.ext import commands
 from redis.asyncio import Redis
 
+from src import wire
 from src.guild_state import GuildConfig
 from src.musicbot import MusicBot
 import src.recovery as recovery
@@ -274,7 +274,7 @@ class TestRestoreGuildLock:
         await store.set_connection(100, 200)
         await fake_redis_bot.rpush(
             store.queue_key(),
-            orjson.dumps(
+            wire.dumps(
                 {
                     "webpage_url": "https://yt.com/v=1",
                     "title": "Song",

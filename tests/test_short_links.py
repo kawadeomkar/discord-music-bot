@@ -5,12 +5,12 @@ from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
-import orjson
+import json
 import pytest
 from redis.asyncio import Redis
 
 import src.short_links as short_links
-from src import config
+from src import config, wire
 from src.guild_queue import RemoveMode, remove_matcher
 from src.short_links import (
     Outcome,
@@ -56,7 +56,7 @@ def _failing_session(error: BaseException) -> MagicMock:
 
 async def _cached(redis: Redis, key: str) -> Any:
     raw = await redis.get(key)
-    return None if raw is None else orjson.loads(raw)
+    return None if raw is None else json.loads(raw)
 
 
 class TestShortLink:
@@ -314,7 +314,7 @@ class TestResolveCache:
         """What the marker is for: the next paste of the same code inside the
         minute makes no request at all."""
         await fake_redis.set(
-            "shortlink:v1:spotify.link/AbC12", orjson.dumps({"refused": True})
+            "shortlink:v1:spotify.link/AbC12", wire.dumps({"refused": True})
         )
         session = _session()
         with patch.object(short_links, "_get_session", return_value=session):
@@ -339,7 +339,7 @@ class TestResolveCache:
         re-checked, so a withdrawn host is re-requested rather than played."""
         await fake_redis.set(
             "shortlink:v1:spotify.link/AbC12",
-            orjson.dumps({"target": stored}),
+            wire.dumps({"target": stored}),
         )
         session = _session()
         with patch.object(short_links, "_get_session", return_value=session):
@@ -362,7 +362,7 @@ class TestResolveCache:
         stored: dict[str, Any],
         expected: tuple[Outcome, Optional[str]],
     ) -> None:
-        await fake_redis.set("shortlink:v1:spotify.link/AbC12", orjson.dumps(stored))
+        await fake_redis.set("shortlink:v1:spotify.link/AbC12", wire.dumps(stored))
         session = _session()
         with patch.object(short_links, "_get_session", return_value=session):
             assert await resolve("spotify.link", "AbC12", redis=fake_redis) == expected
@@ -370,7 +370,7 @@ class TestResolveCache:
 
     async def test_the_code_keeps_its_case_in_the_key(self, fake_redis: Redis) -> None:
         await fake_redis.set(
-            "shortlink:v1:spotify.link/abc12", orjson.dumps({"target": _SPOTIFY_TARGET})
+            "shortlink:v1:spotify.link/abc12", wire.dumps({"target": _SPOTIFY_TARGET})
         )
         session = _session(200, None)
         with patch.object(short_links, "_get_session", return_value=session):

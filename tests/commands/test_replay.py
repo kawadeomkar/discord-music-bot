@@ -2,13 +2,13 @@
 
 import asyncio
 import contextlib
+import json
 import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
-import orjson
 import pytest
 from discord.ext import commands
 from opentelemetry.sdk.trace import TracerProvider
@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from redis.asyncio import Redis
 
-from src import play_pipeline
+from src import play_pipeline, wire
 from src.commands import replay as replay_cmd
 from src.commands.replay import (
     NOTHING_TO_REPLAY,
@@ -684,7 +684,7 @@ class TestReplayWarmPath:
             "url": "https://rr1.googlevideo.com/b?expire=9999999999",
             **fields,
         }
-        await redis.set(f"ytdl:stream:{_B}", orjson.dumps(entry), ex=1800)
+        await redis.set(f"ytdl:stream:{_B}", wire.dumps(entry), ex=1800)
 
     async def test_a_freshly_probed_song_replays_with_no_probe_and_no_yt_dlp_call(
         self,
@@ -741,7 +741,7 @@ class TestReplayWarmPath:
         extract.assert_not_called()
         raw = await fake_redis.get(f"ytdl:stream:{_B}")
         assert raw is not None
-        assert time.time() - orjson.loads(raw)["probed_at"] < 5
+        assert time.time() - json.loads(raw)["probed_at"] < 5
 
     async def test_a_revoked_url_that_cannot_be_replaced_stops_nothing(
         self,

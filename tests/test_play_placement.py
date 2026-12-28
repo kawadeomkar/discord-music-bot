@@ -7,7 +7,6 @@ import time
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
 import redis.asyncio as aioredis
 
 import pytest
@@ -18,7 +17,7 @@ import discord
 from discord.ext import commands
 
 from src.musicbot import MusicBot
-from src import util
+from src import util, wire
 from src.util import channel_claim
 from src import config
 from src.play_placement import (
@@ -618,7 +617,7 @@ class TestResolveConcurrency:
         music_bot.redis = fake_redis
         await fake_redis.set(
             "ytdl:source:https://yt.com/v=warm",
-            orjson.dumps(
+            wire.dumps(
                 {
                     "webpage_url": "https://yt.com/v=warm",
                     "title": "Already Resolved",

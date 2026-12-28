@@ -202,7 +202,7 @@ CREATE INDEX IF NOT EXISTS play_history_recent
 -- poison vector (docs/HISTORY_SCHEMA_FIRST_FINDINGS.md §3.2) and jsonb
 -- ("unsupported Unicode escape sequence") and text ("null character not
 -- permitted") both REFUSE it — so either would fail to store the exact class of
--- row this table exists to capture. bytea takes the raw orjson bytes, which is
+-- row this table exists to capture. bytea takes the raw wire bytes, which is
 -- also what makes replay exact. Inspect with encode(payload, 'escape'), never
 -- convert_from(payload, 'UTF8') — that raises on invalid UTF-8.
 --

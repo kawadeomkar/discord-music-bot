@@ -7,13 +7,12 @@ from types import SimpleNamespace
 from typing import Any, cast, get_args
 
 import discord
-import orjson
 from zoneinfo import ZoneInfo
 
 import pytest
 from unittest.mock import MagicMock
 
-from src import config, guild_state
+from src import config, guild_state, wire
 
 from src.redis_client import GuildRedisStore
 from src.queue_item import NpCard, QueueObject, SearchAsk
@@ -374,7 +373,7 @@ class TestNowPlayingDataImmutability:
 
 # ── Queue-entry value objects ─────────────────────────────────────────────────
 
-# Golden wire fixtures — byte literals of the exact orjson output, pinning the
+# Golden wire fixtures — byte literals of the exact src.wire output, pinning the
 # writer and the reader against each other. _PRE_INTERJECTION pins the reader
 # against entries written before the interjection flags existed.
 
@@ -571,7 +570,7 @@ class TestIdentityOnTheWire:
             "requester_id": 4,
         }
 
-        parsed = parse_queue_entry(orjson.dumps(raw))
+        parsed = parse_queue_entry(wire.dumps(raw))
 
         assert parsed is not None
         assert (parsed.source_id, parsed.collection_id) == ("", "")
@@ -1120,7 +1119,7 @@ class TestHistoryEntryWire:
     def test_unknown_keys_ignored_and_missing_keys_default(self) -> None:
         # Forward/backward tolerance: a newer writer's extra field must not
         # break this reader, and absent fields become zero-values.
-        raw = orjson.dumps({"title": "x", "future_field": 1})
+        raw = wire.dumps({"title": "x", "future_field": 1})
         assert parse_history_entry(raw) == HistoryEntry(title="x")
 
     @pytest.mark.parametrize(
@@ -1266,8 +1265,8 @@ class TestHistoryEntryDomain:
     def test_int8_columns_clamp_at_the_signed_bigint_ceiling(
         self, field: str, value: int
     ) -> None:
-        # The gap the earlier proposal missed: orjson happily encodes anything
-        # up to 2**64-1, but the column is a SIGNED bigint. Both of these are
+        # The gap the earlier proposal missed: src.wire happily encodes any
+        # int, but the column is a SIGNED bigint. Both of these are
         # wire-legal and would be refused by Postgres.
         entry = _entry_with(**{field: value})
         assert getattr(entry, field) == 2**63 - 1
@@ -1355,12 +1354,12 @@ class TestHistoryEntryDomain:
             assert parse_history_entry(serialize_history_entry(entry)) == entry
 
 
-def test_orjson_refuses_what_post_init_cannot_clamp() -> None:
+def test_wire_refuses_what_post_init_cannot_clamp() -> None:
     """The wire codec is the first half of the validator, and it is documented
     nowhere a reader would find it. A lone surrogate cannot be encoded, so it
     can never reach Redis — which is why __post_init__ has no surrogate arm and
     why the residual poison set is only four vectors wide."""
-    with pytest.raises(TypeError):
+    with pytest.raises(UnicodeEncodeError):
         serialize_history_entry(HistoryEntry(guild_id=1, title="a\ud800b"))
 
 

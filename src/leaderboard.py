@@ -61,8 +61,8 @@ def cache_key(guild_id: int, days: int, top_n: int) -> str:
 
 
 def to_cache(board: Leaderboard) -> dict:
-    """Plain dicts for orjson. Field names spelled out so a dataclass rename
-    cannot silently change the cache shape."""
+    """Plain dicts for the JSON cache. Field names spelled out so a dataclass
+    rename cannot silently change the cache shape."""
     return {
         "requesters": [
             {

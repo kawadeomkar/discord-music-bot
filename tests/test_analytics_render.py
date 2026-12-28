@@ -444,7 +444,7 @@ class TestProcessBoundaryContract:
 
     def test_importing_the_renderer_drags_in_no_bot_graph(self) -> None:
         """Unpickling a dataclass imports its DEFINING module, which is why
-        AnalyticsMetrics lives in guild_state (stdlib + orjson) rather than beside the
+        AnalyticsMetrics lives in guild_state (stdlib + src.wire) rather than beside the
         archive or the command. A subprocess, because the parent test process has all
         four imported already and could never observe this.
 

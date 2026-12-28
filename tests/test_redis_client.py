@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import inspect
+import json
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -10,7 +11,6 @@ from zoneinfo import ZoneInfo
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
 import pytest
 import redis.asyncio as aioredis
 from redis.asyncio.connection import Connection as RedisConnection
@@ -24,7 +24,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.exceptions import WatchError
 
 import src.redis_client as redis_client
-from src import config
+from src import config, wire
 from src.guild_state import (
     CONFIG_WRITER_FIELD,
     ConfigField,
@@ -184,7 +184,7 @@ class TestCacheGet:
     async def test_returns_decoded_value_on_hit(
         self, fake_redis: aioredis.Redis
     ) -> None:
-        await fake_redis.set("mykey", orjson.dumps({"x": 1}))
+        await fake_redis.set("mykey", wire.dumps({"x": 1}))
         result = await cache_get(fake_redis, "mykey")
         assert result == {"x": 1}
 
@@ -200,7 +200,7 @@ class TestCacheSet:
         await cache_set(fake_redis, "ck", [1, 2, 3], 3600)
         raw = await fake_redis.get("ck")
         assert raw is not None
-        assert orjson.loads(raw) == [1, 2, 3]
+        assert json.loads(raw) == [1, 2, 3]
         ttl = await fake_redis.ttl("ck")
         assert 3595 <= ttl <= 3600
 
@@ -528,7 +528,7 @@ class TestPushHistory:
     ) -> None:
         # A key written by an old build carries the 24h idle expiry; the first
         # new-build push must remove it, not let history evaporate.
-        await fake_redis.lpush(store.history_key(), orjson.dumps("old entry"))
+        await fake_redis.lpush(store.history_key(), wire.dumps("old entry"))
         await fake_redis.expire(store.history_key(), 3600)
         await store.push_history(_hentry(1))
         assert await fake_redis.ttl(store.history_key()) == -1
@@ -1516,8 +1516,8 @@ class TestGetHistory:
     ) -> None:
         await fake_redis.lpush(store.history_key(), _hentry(1).to_redis())
         await fake_redis.lpush(store.history_key(), b"not json")
-        await fake_redis.lpush(store.history_key(), orjson.dumps([1, 2]))
-        await fake_redis.lpush(store.history_key(), orjson.dumps("a bare string"))
+        await fake_redis.lpush(store.history_key(), wire.dumps([1, 2]))
+        await fake_redis.lpush(store.history_key(), wire.dumps("a bare string"))
         assert await store.get_history() == [_hentry(1)]
 
     async def test_returns_empty_list_when_missing(
@@ -2549,7 +2549,7 @@ class TestGetPlaybackSnapshot:
         put one WARNING per track on stdout and OTLP. The read reports the guild
         and the count once instead."""
         retired = [
-            orjson.dumps({"type": "ytsource", "ytsearch": f"ytsearch:t{n}"})
+            wire.dumps({"type": "ytsource", "ytsearch": f"ytsearch:t{n}"})
             for n in range(20)
         ]
         await fake_redis.rpush(store.queue_key(), *retired, _entry(1).to_redis())
@@ -2574,8 +2574,8 @@ class TestGetPlaybackSnapshot:
         that is not JSON, and only the first tells them a straggler was met."""
         await fake_redis.rpush(
             store.queue_key(),
-            orjson.dumps({"type": "ytsource", "ytsearch": "ytsearch:a"}),
-            orjson.dumps({"type": "ytsource", "ytsearch": "ytsearch:b"}),
+            wire.dumps({"type": "ytsource", "ytsearch": "ytsearch:a"}),
+            wire.dumps({"type": "ytsource", "ytsearch": "ytsearch:b"}),
             b"not json",
         )
 
@@ -3897,7 +3897,7 @@ class TestGuildConfigStore:
 
 class TestAnalyticsPngCache:
     """Raw bytes in and out. Deliberately not cache_get/cache_set: those
-    orjson-encode, which would base64 a PNG for a 33% penalty."""
+    JSON-encode, which cannot carry raw bytes."""
 
     async def test_round_trip_preserves_the_bytes_exactly(
         self, fake_redis: Redis

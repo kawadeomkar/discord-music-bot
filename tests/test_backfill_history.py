@@ -9,11 +9,10 @@ import sys
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from redis.asyncio import Redis
 
-from src import backfill_history
+from src import backfill_history, wire
 from src.backfill_history import backfill
 from src.guild_state import HistoryEntry, serialize_history_entry
 from src.redis_client import GUILD_HISTORY_KEY, HISTORY_OUTBOX_KEY
@@ -201,7 +200,7 @@ class TestBackfill:
         backstop and this tool does not — if the clamp weakens, this must fail."""
         key = GUILD_HISTORY_KEY.format(guild_id=1)
         await fake_redis.lpush(
-            key, orjson.dumps({"title": "bad\x00title", "played_at": 1e18})
+            key, wire.dumps({"title": "bad\x00title", "played_at": 1e18})
         )
         archive = CollectingArchive()
         await backfill(fake_redis, archive)
@@ -417,7 +416,7 @@ class TestBackfill:
         # One of every other key family in the Redis schema.
         await fake_redis.hset("guild:1:state", "volume", "50")
         await fake_redis.rpush(
-            "guild:1:queue", orjson.dumps({"webpage_url": "https://yt.com/v=q"})
+            "guild:1:queue", wire.dumps({"webpage_url": "https://yt.com/v=q"})
         )
         await fake_redis.hset("guild:1:now_playing", "title", "x")
         await fake_redis.set("ytdl:source:whatever", b"{}")

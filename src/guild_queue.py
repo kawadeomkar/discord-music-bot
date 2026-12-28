@@ -1145,7 +1145,7 @@ class GuildQueue:
         if requester is None:
             return None
         # Interned: a restored 10,000-track playlist repeats one collection id, one
-        # pasted link and one query source, and orjson hands each row its own copy.
+        # pasted link and one query source, and json.loads hands each row its own copy.
         collection_id = sys.intern(entry.collection_id)
         user_input = (
             sys.intern(entry.user_input) if entry.user_input is not None else None

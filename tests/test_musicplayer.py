@@ -1,5 +1,6 @@
 """Tests for src/musicplayer.py — queue operations, embed building, and Redis integration."""
 
+import json
 import redis.asyncio as aioredis
 import asyncio
 import contextlib
@@ -15,7 +16,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequ
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
-import orjson
 import pytest
 from opentelemetry import trace as trace_api
 from opentelemetry.sdk.trace import TracerProvider
@@ -38,7 +38,7 @@ from src.guild_state import (
     parse_queue_entry,
 )
 from src.redis_client import GuildRedisStore
-from src import config, musicplayer
+from src import config, musicplayer, wire
 from src.commands import restart as restart_cmd
 from src.queue_rows import advance_walk, queue_row
 from src.musicplayer import (
@@ -311,7 +311,7 @@ class TestQueuePut:
         await music_player.queue_put(queue_obj)
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         assert len(items) == 1
-        data = orjson.loads(items[0])
+        data = json.loads(items[0])
         assert data["type"] == "qobj"
         assert data["title"] == queue_obj.title
         assert data["webpage_url"] == queue_obj.webpage_url
@@ -325,7 +325,7 @@ class TestQueuePut:
         await music_player.queue_put(src)
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         assert len(items) == 1
-        data = orjson.loads(items[0])
+        data = json.loads(items[0])
         assert data["type"] == "qobj"
         assert data["ytsearch"] == "ytsearch:Never Gonna Give You Up"
 
@@ -570,7 +570,7 @@ class TestQueuePutNext:
         )
 
         stored = [
-            orjson.loads(raw)["title"]
+            json.loads(raw)["title"]
             for raw in await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         ]
         assert stored == ["X", "B"]
@@ -1466,7 +1466,7 @@ class TestQueueShuffle:
 
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         assert len(items) == 5
-        urls = {orjson.loads(item)["webpage_url"] for item in items}
+        urls = {json.loads(item)["webpage_url"] for item in items}
         assert urls == {f"https://yt.com/watch?v={i}" for i in range(5)}
 
     async def test_shuffle_excludes_non_persisted_item_from_redis(
@@ -1496,7 +1496,7 @@ class TestQueueShuffle:
         await music_player.queue_shuffle()
 
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
-        urls = {orjson.loads(item)["webpage_url"] for item in items}
+        urls = {json.loads(item)["webpage_url"] for item in items}
         assert "https://yt.com/v=crashed" not in urls
         assert len(items) == 4
 
@@ -1717,7 +1717,7 @@ class TestQueueRemove:
 
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         assert len(items) == 2
-        urls = [orjson.loads(item)["webpage_url"] for item in items]
+        urls = [json.loads(item)["webpage_url"] for item in items]
         assert "https://yt.com/v=1" not in urls
 
     async def test_remove_excludes_non_persisted_item_from_redis(
@@ -1751,7 +1751,7 @@ class TestQueueRemove:
 
         assert positions == [2]  # crashed(1), a(2), b(3) — 1-indexed
         items = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
-        urls = {orjson.loads(item)["webpage_url"] for item in items}
+        urls = {json.loads(item)["webpage_url"] for item in items}
         assert "https://yt.com/v=crashed" not in urls
         assert urls == {"https://yt.com/v=b"}
 
@@ -4900,7 +4900,7 @@ class TestQueuePutFront:
             "Old",
         ]
         stored = [
-            orjson.loads(raw)["title"]
+            json.loads(raw)["title"]
             for raw in await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
         ]
         assert stored == ["Track 0", "Track 1", "Track 2", "Old"]
@@ -5293,7 +5293,7 @@ class TestStateRestore:
         mock_author: MagicMock,
     ) -> None:
         assert music_player.store is not None
-        item = orjson.dumps(
+        item = wire.dumps(
             {
                 "type": "qobj",
                 "webpage_url": "https://yt.com/v=abc",
@@ -5481,7 +5481,7 @@ class TestRestoreCrashedSong:
     ) -> None:
         assert music_player.store is not None
         await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed Song")
-        normal_item = orjson.dumps(
+        normal_item = wire.dumps(
             {
                 "type": "qobj",
                 "webpage_url": "https://yt.com/v=normal",
@@ -5613,7 +5613,7 @@ class TestRestoreCrashedSong:
         mock_author: MagicMock,
     ) -> None:
         assert music_player.store is not None
-        normal_item = orjson.dumps(
+        normal_item = wire.dumps(
             {
                 "type": "qobj",
                 "webpage_url": "https://yt.com/v=abc",
@@ -5837,7 +5837,7 @@ class TestRestoreCrashedSong:
         )
         await fake_redis.set(
             "ytdl:stream:https://yt.com/v=crash",
-            orjson.dumps({"duration": "not-a-number"}),
+            wire.dumps({"duration": "not-a-number"}),
         )
         music_player._guild.get_member = MagicMock(return_value=mock_author)
         music_player.bot.wait_until_ready = AsyncMock()
@@ -5928,7 +5928,7 @@ class TestRestoreCompleteLoopGuard:
         assert music_player.store is not None
         await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed Song")
         for i in range(2):
-            item = orjson.dumps(
+            item = wire.dumps(
                 {
                     "type": "qobj",
                     "webpage_url": f"https://yt.com/v={i}",
@@ -5974,7 +5974,7 @@ class TestRestoreCompleteLoopGuard:
         assert music_player.store is not None
         await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed Song")
         for i in range(4):
-            item = orjson.dumps(
+            item = wire.dumps(
                 {
                     "type": "qobj",
                     "webpage_url": f"https://yt.com/v={i}",
@@ -5993,7 +5993,7 @@ class TestRestoreCompleteLoopGuard:
         await music_player.queue_shuffle()
 
         remaining = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
-        urls = {orjson.loads(item)["webpage_url"] for item in remaining}
+        urls = {json.loads(item)["webpage_url"] for item in remaining}
         assert "https://yt.com/v=crash" not in urls
         assert len(remaining) == 4
 
@@ -9251,7 +9251,7 @@ class TestRestoreStateTtlRefresh:
         mock_author: MagicMock,
     ) -> None:
         assert music_player.store is not None
-        valid = orjson.dumps(
+        valid = wire.dumps(
             {
                 "type": "qobj",
                 "webpage_url": "https://yt.com/v=ok",
@@ -9604,7 +9604,7 @@ class TestLoop:
             await music_player.loop()
 
         remaining = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
-        urls = {orjson.loads(item)["webpage_url"] for item in remaining}
+        urls = {json.loads(item)["webpage_url"] for item in remaining}
         assert urls == {"https://yt.com/v=real"}
 
     async def test_plays_song_and_updates_history(
@@ -11562,7 +11562,7 @@ class TestStreamRetry:
         await self._run_failed_iteration(music_player, queue_obj, mock_song)
 
         assert await fake_redis.llen(key) == 1
-        entry = orjson.loads(cast(bytes, await fake_redis.lindex(key, 0)))
+        entry = json.loads(cast(bytes, await fake_redis.lindex(key, 0)))
         assert entry["webpage_url"] == mock_song.webpage_url
 
 
