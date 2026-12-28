@@ -315,6 +315,7 @@ class MusicPlayer:
         "_restore_read_failed",
         "_retired",
         "_stopped_deliberately",
+        "_song_started",
         "_playback_gate",
         "_playback_holds",
         "_background_tasks",
@@ -463,6 +464,10 @@ class MusicPlayer:
         # before its first frame; this is the half that says which. Also a liveness
         # term: see still_live().
         self._stopped_deliberately = False
+        # Whether current_song has reached vc.play(), cleared at each iteration's
+        # start. Until then the loop owns the prefetch slot: it fills the slot after
+        # its commit, and a commit a clear() refuses never reads it.
+        self._song_started = False
         # The gate stays shut until a command establishes a voice connection, so a
         # player built by a command that never connects cannot walk the queue and
         # discard it. holds > 0 while an in-flight command owns the opening.
@@ -1237,9 +1242,10 @@ class MusicPlayer:
 
     def _restart_prefetch(self) -> None:
         """Refill the prefetch slot a bulk mutation emptied, while a song plays.
-        Never on a retired player: an orphan prefetch whose resolve failed would
-        LPOP the queue the teardown saved."""
-        if not self.retired and self.current_song is not None:
+        Never before vc.play(): a commit refused by a clear() skips the slot read,
+        stranding whatever the refill claims. Never on a retired player: an orphan
+        prefetch whose resolve failed would LPOP the queue the teardown saved."""
+        if not self.retired and self.current_song is not None and self._song_started:
             self.ensure_prefetch()
 
     # ── Embed building ────────────────────────────────────────────────────────
@@ -2658,6 +2664,7 @@ class MusicPlayer:
 
         while not self.bot.is_closed():
             self.play_next.clear()
+            self._song_started = False
             # True while this iteration holds a claim the commit has not settled, so
             # the outer handler can settle it. Cleared at the commit, not at song
             # end — the release it guards deletes an item.
@@ -2823,6 +2830,7 @@ class MusicPlayer:
 
                                 self._stopped_deliberately = False
                                 vc.play(song, after=_after_play)
+                                self._song_started = True
                                 if song.start_paused:
                                     # Park the player thread SYNCHRONOUSLY, before
                                     # any await, so a song returning paused leaks

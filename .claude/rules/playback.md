@@ -269,6 +269,8 @@ Rules encoded in the class (violating any of these corrupts the queue or Redis):
   the claimed head matches (`_claimed_head_matches`, which also tries the head's
   requeued form), and both refill the slot in a `finally` unless the player is
   `retired`: an orphan prefetch on a torn-down player can LPOP the saved queue.
+  Nor before the loop's song reaches `vc.play()` (`_song_started`): the loop fills
+  the slot after its commit, and a commit a `clear()` refuses never reads the slot.
 - `clear()` invalidates in-flight work through the generation counter and the cursor
   reset ALONE — a prefetched song the loop is holding is discarded because
   `commit_dequeue` refuses (nothing is claimed once the cursor is 0). There was once

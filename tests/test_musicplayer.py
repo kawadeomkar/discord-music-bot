@@ -1195,7 +1195,7 @@ class TestQueueShuffle:
                     requester=mock_author,
                 )
             )
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
         spawned: list[str] = []
 
         async def _prefetch(_self: Any) -> None:
@@ -1243,7 +1243,7 @@ class TestQueueShuffle:
         song = ytdl_instance({"webpage_url": "https://yt.com/watch?v=0"})
         song.cleanup = MagicMock()
         finished = _completed_prefetch(music_player, song)
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
 
         result = await music_player.queue_shuffle()
 
@@ -1265,7 +1265,7 @@ class TestQueueShuffle:
                     requester=mock_author,
                 )
             )
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
         music_player.mark_retired()
 
         assert await music_player.queue_shuffle() == "Shuffled!"
@@ -1332,6 +1332,84 @@ class TestQueueShuffle:
         assert shuffled[0] is not None and in_slot == shuffled
         queue = music_player.queue
         assert queue.display_size() - queue.qsize() == 1
+
+    async def test_a_shuffle_while_the_song_resolves_leaves_the_slot_to_the_loop(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+    ) -> None:
+        """current_song is set before the commit; the loop prefetches after it."""
+        for i in range(4):
+            await music_player.queue_put(
+                QueueObject(
+                    webpage_url=f"https://yt.com/watch?v={i}",
+                    title=f"Song {i}",
+                    requester=mock_author,
+                )
+            )
+        music_player.current_song = live_song
+
+        assert await music_player.queue_shuffle() == "Shuffled!"
+        assert music_player._prefetch_task is None
+
+    async def test_a_commit_refused_after_a_shuffle_leaves_nothing_claimed(
+        self, music_player: MusicPlayer, mock_author: MagicMock, mock_song: MagicMock
+    ) -> None:
+        """A -clear lands while the head resolves, and a -shuffle waits on the mutex
+        with the loop's commit behind it. The refused commit never reads the slot, so
+        a prefetch the shuffle started would hold its claim with no reader."""
+        music_player._restore_complete.set()
+        music_player.bot.wait_until_ready = AsyncMock()
+        mocked(music_player.bot.is_closed).side_effect = [False, True]
+        music_player.bot.loop = asyncio.get_running_loop()
+        await music_player.queue_put(
+            QueueObject(
+                webpage_url="https://yt.com/v=head", title="Head", requester=mock_author
+            )
+        )
+        refill = [
+            QueueObject(
+                webpage_url=f"https://yt.com/v={i}",
+                title=f"Song {i}",
+                requester=mock_author,
+            )
+            for i in range(4)
+        ]
+        spawned: list[str] = []
+        background: list[asyncio.Task[Any]] = []
+
+        async def _prefetch(_self: Any) -> None:
+            spawned.append("prefetch")
+
+        async def clear_then_shuffle_behind_the_mutex(
+            _self: MusicPlayer, _source: Any
+        ) -> MagicMock:
+            await music_player.queue_clear()
+            await music_player.queue_put(refill)
+            mutex = music_player.queue._mutex
+            await mutex.acquire()
+            background.append(asyncio.create_task(music_player.queue_shuffle()))
+            await asyncio.sleep(0)  # the shuffle queues on the mutex first
+            asyncio.get_running_loop().call_soon(mutex.release)
+            return mock_song
+
+        with (
+            patch.object(
+                MusicPlayer, "_resolve_source", new=AsyncMock(side_effect=lambda s: s)
+            ),
+            patch.object(
+                MusicPlayer, "_stream_source", new=clear_then_shuffle_behind_the_mutex
+            ),
+            patch.object(MusicPlayer, "_prefetch_next_song", new=_prefetch),
+            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+        ):
+            await music_player.loop()
+            assert await background[0] == "Shuffled!"
+
+        assert music_player._prefetch_task is None and spawned == []
+        assert music_player.queue._cursor == 0
+        assert music_player.queue.display_size() == 4
 
     async def test_shuffle_empty_queue_returns_error(
         self, music_player: MusicPlayer
@@ -1740,6 +1818,12 @@ class TestQueueRemove:
         assert len(items) == 1
 
 
+def _playing(music_player: MusicPlayer, song: Any) -> None:
+    """The state loop() leaves once `song` has reached vc.play()."""
+    music_player.current_song = song
+    music_player._song_started = True
+
+
 def _completed_prefetch(music_player: MusicPlayer, song: Any) -> asyncio.Future[Any]:
     """A prefetch that finished: its claim on the head is open and its task done,
     which is the state it holds for nearly the whole current song."""
@@ -1805,7 +1889,7 @@ class TestQueueRemoveWithAPrefetch:
         song = ytdl_instance({"webpage_url": "https://yt.com/v=0", "title": "Song 0"})
         song.cleanup = MagicMock()
         _completed_prefetch(music_player, song)
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
 
         outcome = await music_player.queue_remove("https://yt.com/v=0")
 
@@ -1838,7 +1922,7 @@ class TestQueueRemoveWithAPrefetch:
         song = ytdl_instance({"webpage_url": "https://yt.com/v=0", "title": "Song 0"})
         song.cleanup = MagicMock()
         finished = _completed_prefetch(music_player, song)
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
 
         outcome = await music_player.queue_remove("https://yt.com/v=5")
 
@@ -1930,7 +2014,7 @@ class TestQueueRemoveWithAPrefetch:
         )
         song.cleanup = MagicMock()
         _completed_prefetch(music_player, song)
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
         assert music_player.store is not None
         calls = _spy_mirror_calls(music_player.store)
 
@@ -1977,7 +2061,7 @@ class TestQueueRemoveWithAPrefetch:
         song = ytdl_instance({"webpage_url": "https://yt.com/v=head", "title": "Head"})
         song.cleanup = MagicMock()
         _completed_prefetch(music_player, song)
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
 
         outcome = await music_player.queue_remove("https://yt.com/v=head")
 
@@ -2001,7 +2085,7 @@ class TestQueueRemoveWithAPrefetch:
         song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
         song.cleanup = MagicMock()
         _completed_prefetch(music_player, song)
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
         music_player.mark_retired()
 
         await music_player.queue_remove("https://yt.com/v=0")
@@ -2021,7 +2105,7 @@ class TestQueueRemoveWithAPrefetch:
         song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
         song.cleanup = MagicMock()
         _completed_prefetch(music_player, song)
-        music_player.current_song = live_song
+        _playing(music_player, live_song)
 
         with (
             patch.object(
