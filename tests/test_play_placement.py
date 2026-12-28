@@ -726,6 +726,83 @@ class TestRetirePlayerFence:
         assert not elsewhere.settled.is_set()
 
 
+class TestBetweenPuts:
+    """between_puts holds the place lock, so no request is between its checks and
+    its put while -remove scores."""
+
+    async def test_it_waits_for_a_put_in_progress(self, music_bot: MusicBot) -> None:
+        plays = _GuildPlays()
+        music_bot._plays._guilds[7] = plays
+        await plays.lock.acquire()
+        entered = asyncio.Event()
+
+        async def _score() -> None:
+            async with music_bot._plays.between_puts(7):
+                entered.set()
+
+        task = asyncio.create_task(_score())
+        await settle()
+        assert not entered.is_set()
+
+        plays.lock.release()
+        await task
+        assert entered.is_set()
+        assert not plays.lock.locked()
+
+    async def test_a_stalled_put_does_not_hold_the_removal_forever(
+        self, music_bot: MusicBot
+    ) -> None:
+        """Past the put's own bound the removal scores anyway, as the retire
+        stamps anyway: a stalled Redis must not hang the command."""
+        plays = _GuildPlays()
+        music_bot._plays._guilds[7] = plays
+        await plays.lock.acquire()  # never released
+        entered = False
+
+        with patch("src.play_placement.PLACE_TIMEOUT_SECS", 0.01):
+            async with asyncio.timeout(5):
+                async with music_bot._plays.between_puts(7):
+                    entered = True
+
+        assert entered
+        plays.lock.release()
+
+    async def test_a_guild_with_no_requests_scores_without_a_lock(
+        self, music_bot: MusicBot
+    ) -> None:
+        async with music_bot._plays.between_puts(999):
+            assert 999 not in music_bot._plays._guilds
+
+    async def test_a_guild_that_went_idle_is_held_by_its_new_lock(
+        self, music_bot: MusicBot
+    ) -> None:
+        """The entry is dropped once the guild has no requests, and the next
+        -play makes a new one. A removal that waited on the old lock must then
+        wait on the lock that request places under. The mutation this kills is
+        scoring under whichever lock it acquired first."""
+        old = _GuildPlays()
+        music_bot._plays._guilds[7] = old
+        await old.lock.acquire()
+        entered = asyncio.Event()
+
+        async def _score() -> None:
+            async with music_bot._plays.between_puts(7):
+                entered.set()
+
+        task = asyncio.create_task(_score())
+        await settle()
+        new = _GuildPlays()
+        await new.lock.acquire()
+        old.lock.release()
+        music_bot._plays._guilds[7] = new
+        await settle()
+        assert not entered.is_set()
+
+        new.lock.release()
+        await task
+        assert entered.is_set()
+
+
 class TestPlacedMeansLanded:
     """`placed` is what -stop/-clear/-remove read to decide whether a request is
     past dropping. It is set once the checks pass, so a command arriving during the

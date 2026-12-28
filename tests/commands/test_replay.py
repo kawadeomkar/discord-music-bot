@@ -26,7 +26,7 @@ from src.commands.replay import (
     songs_to_pass_over,
 )
 from src.guild_history import GuildHistory
-from src.guild_queue import matches_origin
+from src.guild_queue import RemoveMode, remove_matcher
 from src.guild_state import HistoryEntry
 from src.musicbot import MusicBot
 from src.musicplayer import InterjectOutcome
@@ -549,8 +549,11 @@ class TestReplayCommand:
         async def warm_then_remove(
             qo: QueueObject, *, redis: Any = None, confirm: bool = False
         ) -> QueueObject:
+            needle = remove_matcher(_B)
             music_bot._plays.inflight(
-                play_key(mock_ctx), "remove", lambda r: matches_origin(_B, r.query)
+                play_key(mock_ctx),
+                "remove",
+                lambda r: needle.tier_of_ask(r.query, r.source) is RemoveMode.ORIGIN,
             )
             return qo
 

@@ -684,6 +684,29 @@ class PlayRegistry:
         plays = self._guilds.get(guild_id)
         return plays is not None and plays.join is not None
 
+    @contextlib.asynccontextmanager
+    async def between_puts(self, guild_id: int) -> AsyncGenerator[None]:
+        """Hold the guild's place lock, so no request is between its checks and
+        its put: a placed request's songs are in the queue, and every other one is
+        still resolving, where scan() reads it. Given up past PLACE_TIMEOUT_SECS,
+        the bound the put it waits on runs under, as retire_player gives up."""
+        deadline = asyncio.get_running_loop().time() + PLACE_TIMEOUT_SECS
+        while (plays := self._guilds.get(guild_id)) is not None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await plays.lock.acquire()
+            except TimeoutError:
+                break
+            try:
+                # A guild that went idle during the wait has a new entry, whose
+                # lock is the one a newer request places under.
+                if self._guilds.get(guild_id) is plays:
+                    yield
+                    return
+            finally:
+                plays.lock.release()
+        yield
+
     async def retire_player(self, guild_id: int, mp: MusicPlayer) -> None:
         """Mark a player retired without landing mid-placement: the put writes the
         deque and then the mirror, and a flag set between the two leaves the song
@@ -703,6 +726,20 @@ class PlayRegistry:
         for req in plays.inflight:
             if req.mp is mp and not req.placed:
                 req.settled.set()
+
+    def scan(
+        self,
+        guild_id: int,
+        matches: Callable[[PlayRequest], bool] = lambda _r: True,
+    ) -> list[PlayRequest]:
+        """The guild's resolving requests, READ and left alone — `-remove` scores
+        them before it knows which tier it removes at, and a request it decides
+        against must keep resolving. Synchronous, like inflight(), so the two see
+        one state of the world."""
+        plays = self._guilds.get(guild_id)
+        if plays is None:
+            return []
+        return [r for r in plays.inflight if not r.placed and matches(r)]
 
     def inflight(
         self,
@@ -813,10 +850,11 @@ class PlayRegistry:
                     yield PlaceResult(verdict=PlaceVerdict.VOICE, refusal=refusal)
                     return
                 span.set_attribute("play.verdict", PlaceVerdict.PLACE.value)
-                # Before the put: a command arriving while it runs waits on the queue
-                # mutex behind it and acts on what it inserted, so it must neither
-                # stamp this request nor report it stopped. A put that raised or was
-                # cut short gives the request back.
+                # Before the put: a command arriving while it runs waits behind it
+                # (-remove on this lock, the rest on the queue mutex) and acts on
+                # what it inserted, so it must neither stamp this request nor
+                # report it stopped. A put that raised or was cut short gives the
+                # request back.
                 req.placed = True
                 try:
                     yield PlaceResult(verdict=PlaceVerdict.PLACE)

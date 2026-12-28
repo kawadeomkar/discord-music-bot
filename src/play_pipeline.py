@@ -374,7 +374,7 @@ def collection_note(
         if head_playing
         else f"the whole {noun} back out."
     )
-    # -remove compares links literally, so the command has to be copyable as-is.
+    # -remove matches this link at ORIGIN, so the command has to be copyable as-is.
     command = verbatim_code(f"-remove {url}", ECHO_MAX)
     if command is None:
         command = "`-remove` followed by the link you pasted"
@@ -964,8 +964,9 @@ async def _resolve_interjection_source(
     """Resolve an interjection's input into (head, everything behind it). The
     head must be resolved to interrupt with; the tail may hold items that are
     still searches. The interrupted song returns after the whole playlist, and
-    one `-remove <the link>` takes it all back out. `origin` is the raw command
-    argument — for a playlist the link, not the generated titles."""
+    one `-remove <the link>` takes it all back out (ORIGIN, on this `origin`).
+    `origin` is the raw command argument — for a playlist the link, not the
+    generated titles."""
     # Ask-time analytics: the snowflake time, depth 0 for the head. Tracks behind
     # it derive 1, 2, … from that base; the caller re-mints the head's own depth.
     queued_at = ctx.message.created_at.timestamp()
