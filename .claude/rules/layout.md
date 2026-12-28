@@ -29,7 +29,11 @@ src/
 │                     # in-flight set and the place lock its inserts serialize on (the cog
 │                     # keeps the commands; the grammar and the registry are tested in
 │                     # test_play_placement.py, the placement itself in commands/test_play.py)
-├── guild_queue.py    # GuildQueue — one deque + cursor, the mirror writer, bulk-mutation mutex
+├── guild_queue.py    # GuildQueue — one deque + cursor, the mirror writer, bulk-mutation
+│                     # mutex; and everything `-remove` DECIDES: the tier rule, the needle
+│                     # a paste parses to, and its `--pos` argument grammar, as
+│                     # play_placement.py holds `-play`'s (the command body keeps the
+│                     # replies, and the grammar is tested in test_guild_queue.py)
 ├── queue_item.py     # the live queue item: QueueObject (resolved or still a search), and
 │                     # NpCard/NpHostRef, the card a resume tail disposes of; pure data —
 │                     # guild_state.py owns its bytes at rest
@@ -95,7 +99,8 @@ src/
 └── util.py           # logger factory, embed helpers (safe_label, verbatim_code),
                       # fmt_duration/fmt_seconds, progress_bar/progress_line (the NP bar and
                       # the card's), task helpers (spawn_background, cancel_task, join_task,
-                      # set_within), channel_claim, ProgressFn, PoolSlotUnavailable,
+                      # set_within), channel_claim, near_flag (the did-you-mean every
+                      # command with `--` flags shares), ProgressFn, PoolSlotUnavailable,
                       # is_operator (the owner check -debug and -ping share)
 
 scripts/              # run by hand, never imported by the bot — so the runtime image
