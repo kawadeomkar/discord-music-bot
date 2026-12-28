@@ -17,6 +17,17 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.60.2 — 2026-12-27
+
+**A `-shuffle` or `-remove` as a song starts no longer leaves the bot idle.** Between
+looking a song up and starting it, the bot checks that the queue was not cleared in the
+meantime. If a `-clear` and then one of those commands landed in that moment, the bot
+could set aside the next song queued and sit idle with it still in the queue. It needed
+four commands within one Redis round trip, so it was rare unless Redis was slow.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.60.0 — 2026-12-27
 
 **`-replay` now plays the song before the one playing, and the old `-replay` is
