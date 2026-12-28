@@ -183,6 +183,7 @@ class TestReplayItem:
         assert item.query_source == "open.spotify.com"
         # -remove <link> matches it, as for a -play of the link.
         assert item.user_input == _A
+        assert (item.source_id, item.collection_id) == ("aaaaaaaaaaa", "")
         # A new ask, by this caller, from the top: nothing of the old play rides
         # along — not its requester, its stamps, its depth or how far it got.
         assert item.requester is mock_author

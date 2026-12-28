@@ -2114,6 +2114,8 @@ class MusicPlayer:
             query_source=source.query_source,
             queued_at=source.queued_at,
             queue_position=source.queue_position,
+            source_id=source.source_id,
+            collection_id=source.collection_id,
             user_input=source.user_input,
             # What the ask knows about the recording: the walk's ISRC and its
             # length, which pick the album master over the music video.
