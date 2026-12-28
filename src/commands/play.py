@@ -18,6 +18,8 @@ from src.play_placement import (
     PlaceStalled,
     PlaceVerdict,
     ResolveWaitExpired,
+    live_voice_client,
+    place_stalled_notice,
     resolve_mode_for,
     slow_resolve_notice,
     Placement,
@@ -26,8 +28,13 @@ from src.play_placement import (
     PlayRequest,
     split_play_args,
 )
+from src.commands._common import join_failed_notice
 from src.musicplayer import RESTORE_WAIT_SECS
-from src.recovery import abandon_cold_start, join_succeeded
+from src.recovery import (
+    abandon_cold_start,
+    cold_start_left_something_playable,
+    join_succeeded,
+)
 from src.sources import (
     SoundcloudSource,
     SpotifySource,
@@ -41,7 +48,6 @@ from src.util import (
     get_logger,
     notice_embed,
 )
-from src.commands._common import echo
 from src.queue_progress import EnqueueProgress, enqueue_progress, is_collection
 
 # Stage functions resolve through the module per call: the test seam is the name
@@ -101,7 +107,7 @@ async def run(
     except PlaceStalled as stall:
         # The interject route only: _resolve_and_place reports its own, and
         # there is no gate hold to unwind here and nothing to abandon.
-        await ctx.send(embed=_place_stalled_notice(before_the_put=stall.before_the_put))
+        await ctx.send(embed=place_stalled_notice(before_the_put=stall.before_the_put))
     except ResolveWaitExpired:
         # Reported here rather than at the resolve: the cold path's handler around
         # queue_source unwinds a join, and reporting a full pool as a failed join
@@ -185,16 +191,7 @@ async def _run_placed(
         # The player the registry admitted this request against, so every
         # failure path below tears down the one abandon_cold_start was given.
         mp = req.mp
-        vc = ctx.voice_client
-        # A narrowed Optional: VoiceProtocol carries neither is_playing nor
-        # is_paused, so a bool would leave vc unnarrowed at both use sites.
-        live_vc = (
-            vc
-            if isinstance(vc, discord.VoiceClient)
-            and mp.current_song is not None
-            and (vc.is_playing() or vc.is_paused())
-            else None
-        )
+        live_vc = live_voice_client(ctx, mp)
         # Decided BEFORE the resolve, which is where whether a song is live
         # can change.
         if live_vc is not None:
@@ -381,7 +378,7 @@ async def _resolve_and_place(
                 await abandon_cold_start(cog, ctx, mp)
                 # The creator was told by join() itself. Returned, not sent: no
                 # await may land between the teardown decision and the release.
-                return None if owns_join else _join_failed_notice(url)
+                return None if owns_join else join_failed_notice(url)
         else:
             qobj = await play_pipeline.queue_source(
                 ctx,
@@ -459,14 +456,14 @@ async def _resolve_and_place(
                     cog=cog,
                 )
         except PlaceStalled as stall:
-            if cold_start and not _cold_start_left_something_playable(ctx, mp):
+            if cold_start and not cold_start_left_something_playable(ctx, mp):
                 await abandon_cold_start(cog, ctx, mp)
-            return _place_stalled_notice(before_the_put=stall.before_the_put)
+            return place_stalled_notice(before_the_put=stall.before_the_put)
         if cold_start and not req.placed:
             # Refused at the lock, with the join already in the channel: tear
             # down like the other exits, unless a sibling or a restore left
             # something playable there.
-            if not _cold_start_left_something_playable(ctx, mp):
+            if not cold_start_left_something_playable(ctx, mp):
                 await abandon_cold_start(cog, ctx, mp)
             return None
     return None
@@ -477,23 +474,6 @@ def _placement_note(mode: PlayMode) -> str:
     _resolve_and_place only with nothing to interrupt, so both flags mean the
     same thing here."""
     return "" if mode is PlayMode.NORMAL else "Plays next once it's queued."
-
-
-def _cold_start_left_something_playable(ctx: commands.Context, mp: MusicPlayer) -> bool:
-    """Whether a cold start refused AFTER its join should leave the session up:
-    with the connection up and the queue not empty, the songs are a sibling's
-    or a restored queue's, and a teardown would disconnect a working session.
-    Synchronous, so the caller decides before its gate release."""
-    return join_succeeded(ctx) and mp.queue.display_size() > 0
-
-
-def _join_failed_notice(query: str) -> discord.Embed:
-    """A waiting request's own report of a failed cold-start join: join() reports
-    only into the context of the request that created it."""
-    return notice_embed(
-        f"Couldn't join the voice channel, so your song wasn't queued: {echo(query)}",
-        discord.Color.red(),
-    )
 
 
 def _restore_unreachable_notice() -> discord.Embed:
@@ -512,23 +492,6 @@ def _resolve_wait_notice() -> discord.Embed:
     return notice_embed(
         "This server has too many songs being looked up right now, so yours "
         "wasn't queued — try again in a moment.",
-        discord.Color.red(),
-    )
-
-
-def _place_stalled_notice(*, before_the_put: bool) -> discord.Embed:
-    """What a stalled placement may claim. Waiting for the lock nothing was written
-    and the song is honestly absent; inside the put the deque is appended before the
-    mirror write, so the song may be queued and a "try again" would duplicate it."""
-    if before_the_put:
-        return notice_embed(
-            "This server's queue is busy right now, so your song wasn't queued — "
-            "try again in a moment.",
-            discord.Color.red(),
-        )
-    return notice_embed(
-        "This server's queue is busy right now, so your song may not have been "
-        "queued — check `-queue` before trying again.",
         discord.Color.red(),
     )
 
