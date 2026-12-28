@@ -643,15 +643,31 @@ class GuildQueue:
         mirror between them. The LPOP is GATED on the settle: nothing claimed
         means a clear() already retired this item, so the mirror holds only what
         was queued afterwards. `persisted` overrides what `item` says about
-        itself — see redis_pop_for."""
-        async with self._mutex:
+        itself — see redis_pop_for.
+
+        A cancel while waiting for the mutex gives the claim back, as a cancelled
+        prefetch does: neither leg has moved, and the canceller (-remove, a front
+        insert) needs the item pending. One after the settle marks the list stale."""
+        try:
+            await self._mutex.acquire()
+        except asyncio.CancelledError:
+            if self._cursor:
+                self.requeue_front(self._items[0])
+            raise
+        try:
             if not self.try_release():
                 log.warning(
                     f"song_queue was empty on {context} in guild {self._guild.id}; "
                     "leaving the mirror alone"
                 )
                 return
-            await self.redis_pop_for(item, persisted=persisted)
+            with self._mirror_write():
+                landed = await self.redis_pop_for(item, persisted=persisted)
+            # Never cleared here: an LPOP that lands on a stale list leaves it stale.
+            if not landed:
+                self._mirror_dirty = True
+        finally:
+            self._mutex.release()
 
     @contextlib.asynccontextmanager
     async def commit_dequeue(self, generation: int) -> AsyncGenerator[bool]:
@@ -701,17 +717,19 @@ class GuildQueue:
 
     async def redis_pop_for(
         self, item: Optional[QueueObject], *, persisted: Optional[bool] = None
-    ) -> None:
+    ) -> bool:
         """Mirror one in-memory dequeue to Redis via LPOP — unless the entry was
         never on the list (persisted=False), where an LPOP would delete an
         unrelated, still-queued song. `persisted` is for the playback loop, which
         settles a claim it took as a prefetched YTDL; that claim can be
         unpersisted (a cold-start -play front-inserts ahead of a crash-recovered
-        head, so the prefetch takes that head) and item=None defaults to popping."""
+        head, so the prefetch takes that head) and item=None defaults to popping.
+        Reports whether the list agrees afterwards: nothing to pop is a landed pop."""
         if persisted is None:
             persisted = is_persisted(item)
         if self._store is not None and persisted:
-            await self._store.pop_queue()
+            return await self._store.pop_queue()
+        return True
 
     # ── Internal ──────────────────────────────────────────────────────────────
 

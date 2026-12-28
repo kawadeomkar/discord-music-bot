@@ -1848,6 +1848,49 @@ class TestQueueRemoveWithAPrefetch:
         song.cleanup.assert_not_called()
         assert spawned == []
 
+    async def test_a_head_whose_prefetch_failed_is_removable_mid_retirement(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        fake_redis: aioredis.Redis,
+    ) -> None:
+        """The prefetch's stream failed and its retirement waits on the mutex a
+        -play put holds when -remove cancels it. The claim must come back with the
+        cancel: left standing, remove() skips the head as claimed and the next
+        commit settles it in place of its own song, so every later song stays
+        queued once it has played."""
+        await self._queue(music_player, mock_author)
+        stream = AsyncMock(side_effect=RuntimeError("stream failed"))
+        with (
+            patch.object(
+                MusicPlayer,
+                "_resolve_source",
+                new=AsyncMock(side_effect=lambda source: source),
+            ),
+            patch.object(MusicPlayer, "_stream_source", new=stream),
+        ):
+            async with music_player.queue._mutex:  # the -play put
+                prefetch = music_player.ensure_prefetch()
+                while not stream.await_count:
+                    await asyncio.sleep(0)
+                removal = asyncio.create_task(
+                    music_player.queue_remove("https://yt.com/v=0")
+                )
+                while not prefetch.done():
+                    await asyncio.sleep(0)
+            outcome = await removal
+
+        assert prefetch.cancelled()
+        assert outcome.positions == [1]
+        assert [i.webpage_url for i in music_player.queue.display_items()] == [
+            f"https://yt.com/v={n}" for n in range(1, 8)
+        ]
+        assert music_player.queue._cursor == 0
+        assert not music_player.queue.mirror_dirty
+        assert music_player.store is not None
+        stored = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
+        assert stored == [e.to_redis() for e in music_player.queue.mirror_entries()]
+
     @pytest.mark.parametrize("kind", ["lazy", "flat"])
     async def test_a_resolved_head_is_removed_by_the_link_it_plays_as(
         self,
@@ -8665,9 +8708,9 @@ class TestLoopClaimAccounting:
         popped: list[int] = []
         original = music_player.store.pop_queue
 
-        async def spy_pop() -> None:
+        async def spy_pop() -> bool:
             popped.append(1)
-            await original()
+            return await original()
 
         music_player.store.pop_queue = spy_pop
 

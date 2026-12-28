@@ -17,6 +17,24 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.59.2 — 2026-12-27
+
+**A song that fails to load no longer leaves the saved queue out of step.** The bot drops
+such a song from its queue in memory and then from the copy in Redis that a restart reads
+back. When Redis refused that second step, or a queue command such as `-play --next`,
+`-play --now` or `-remove` landed in between, the Redis copy kept the song and nothing
+noticed. Every later song then removed the entry ahead of its own, so a restart
+could replay a song that had already played; after an interrupted `-remove`, songs could
+stay in the queue once played until a `-clear`. The saved copy is now marked stale and
+rewritten by the next change to the queue or the next song.
+
+- **One thing you may see:** a song that failed to load while one of those commands
+  interrupted the bot now goes back in the queue instead of vanishing. When its turn
+  comes it is tried again, and if it still fails the usual "Failed to load the next song"
+  notice says so. `-remove` naming that song still removes it.
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.59.1 — 2026-12-04
 
 **`just build` no longer runs out of memory on a small Docker VM.** 2.58.7 moved the image

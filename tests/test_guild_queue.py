@@ -504,9 +504,9 @@ class TestReleaseVsFinishFailedDequeue:
         held: list[bool] = []
         original = store.pop_queue
 
-        async def spy() -> None:
+        async def spy() -> bool:
             held.append(gq._mutex.locked())
-            await original()
+            return await original()
 
         first = _qobj(1, mock_author)
         await gq.put([first, _qobj(2, mock_author)])
@@ -540,6 +540,135 @@ class TestReleaseVsFinishFailedDequeue:
 
         assert gq.display_items() == [replacement]
         assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 1
+
+
+class TestAFailedDequeueCutShort:
+    """finish_failed_dequeue settles memory, then LPOPs. A refused LPOP, a cancel
+    during it, or a cancel while it waits for the mutex must each leave the list
+    agreeing with memory or marked stale: unmarked and one entry ahead, every
+    later LPOP retires the entry before its own and a restart replays a song."""
+
+    async def test_a_refused_lpop_marks_the_list_and_the_next_put_repairs_it(
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        fake_redis: aioredis.Redis,
+        mock_author: MagicMock,
+    ) -> None:
+        first = _qobj(1, mock_author)
+        await gq.put([first, _qobj(2, mock_author)])
+        await gq.get()
+
+        async def _refused() -> bool:
+            return False
+
+        store.pop_queue = _refused
+        await gq.finish_failed_dequeue(first, context="test")
+
+        assert gq.mirror_dirty
+        assert gq.display_size() == 1
+        assert await fake_redis.llen(store.queue_key()) == 2
+
+        del store.pop_queue
+        await gq.put([_qobj(3, mock_author)])
+        assert not gq.mirror_dirty
+        await _assert_mirror_matches(gq, fake_redis, store)
+
+    async def test_a_cancel_during_the_lpop_marks_the_list_stale(
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        fake_redis: aioredis.Redis,
+        mock_author: MagicMock,
+    ) -> None:
+        """-play --next cancels the prefetch mid-LPOP. Memory has dropped the song
+        and the LPOP may or may not have run, so the front insert that follows
+        must rebuild: an LPUSH would land the new song ahead of the ghost."""
+        first = _qobj(1, mock_author)
+        await gq.put([first, _qobj(2, mock_author)])
+        await gq.get()
+        sent = asyncio.Event()
+
+        async def _stalls() -> bool:
+            sent.set()
+            await asyncio.Event().wait()
+            return True
+
+        store.pop_queue = _stalls
+        task = asyncio.create_task(gq.finish_failed_dequeue(first, context="test"))
+        await sent.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert gq.mirror_dirty
+        assert not gq.claim_outstanding()
+        assert gq.display_size() == 1
+        assert not gq._mutex.locked()
+
+        del store.pop_queue
+        await gq.put_front([_qobj(9, mock_author)])
+        await _assert_mirror_matches(gq, fake_redis, store)
+
+    async def test_a_cancel_before_the_settle_gives_the_claim_back(
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        fake_redis: aioredis.Redis,
+        mock_author: MagicMock,
+    ) -> None:
+        """-remove cancels the prefetch while -play holds the mutex for its put.
+        Neither leg has moved, so the claim goes back as a cancelled prefetch's
+        does. Left open, nothing settles it until the next commit settles it in
+        place of its own song, and each song after that stays queued once played."""
+        first = _qobj(1, mock_author)
+        await gq.put([first, _qobj(2, mock_author)])
+        await gq.get()
+
+        async with gq._mutex:
+            task = asyncio.create_task(gq.finish_failed_dequeue(first, context="test"))
+            await asyncio.sleep(0)  # queued on the mutex
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert not gq.claim_outstanding()
+        assert not gq.mirror_dirty
+        assert not gq._mutex.locked()
+        await _assert_mirror_matches(gq, fake_redis, store)
+        assert gq.get_nowait() is first
+
+    async def test_a_cancel_before_the_settle_with_nothing_claimed(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """A -clear already retired the claim: nothing to give back, and an empty
+        deque has no head to index."""
+        await gq.put([_qobj(1, mock_author)])
+        await gq.get()
+        await gq.clear()
+
+        async with gq._mutex:
+            task = asyncio.create_task(gq.finish_failed_dequeue(None, context="test"))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert gq.display_items() == []
+        assert not gq.claim_outstanding()
+
+    async def test_a_landed_lpop_leaves_a_stale_list_stale(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """The LPOP answers for one entry, not for the list."""
+        first = _qobj(1, mock_author)
+        await gq.put([first, _qobj(2, mock_author)])
+        await gq.get()
+        gq._mirror_dirty = True
+
+        await gq.finish_failed_dequeue(first, context="test")
+
+        assert gq.mirror_dirty
 
 
 def test_the_lrem_cap_stays_under_the_measured_crossover() -> None:
@@ -2550,7 +2679,7 @@ class TestDequeueBookkeeping:
         mock_author: MagicMock,
     ) -> None:
         await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
-        await gq.redis_pop_for(_qobj(1, mock_author))
+        assert await gq.redis_pop_for(_qobj(1, mock_author)) is True
         redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
         assert len(redis_items) == 1
 
@@ -2562,7 +2691,8 @@ class TestDequeueBookkeeping:
         mock_author: MagicMock,
     ) -> None:
         await gq.put([_qobj(1, mock_author)])
-        await gq.redis_pop_for(_qobj(99, mock_author, persisted=False))
+        # Nothing to pop is a landed pop: the list already agrees.
+        assert await gq.redis_pop_for(_qobj(99, mock_author, persisted=False)) is True
         redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
         assert len(redis_items) == 1  # untouched
 

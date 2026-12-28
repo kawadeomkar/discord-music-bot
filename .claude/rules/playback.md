@@ -273,9 +273,11 @@ Rules encoded in the class (violating any of these corrupts the queue or Redis):
   never were on the Redis list, respectively).
 - Redis rebuilds (`rebuild_queue`) are MULTI DELETE+RPUSH so a concurrent LPOP never
   observes an empty-window queue.
-- Every mirror write **from a bulk mutation** — `clear`, `shuffle`, `remove`,
-  `finish_failed_dequeue` — goes through `_write_mirror(items, *, removed=())`, which
-  owns the rebuild / DELETE / LREM choice. The APPEND paths deliberately do not:
+- Every mirror write **from a bulk mutation** — `clear`, `shuffle`, `remove` — goes
+  through `_write_mirror(items, *, removed=())`, which owns the rebuild / DELETE / LREM
+  choice. `finish_failed_dequeue` LPOPs its one entry through `redis_pop_for` and marks
+  `mirror_dirty` when that LPOP is refused or cut short. The APPEND paths do not use
+  `_write_mirror` either, deliberately:
   `put`/`put_front` call `push_queue`/`push_queue_batch`/`push_queue_front` directly,
   because routing an append through `_write_mirror` turns an O(1) RPUSH into a full
   rebuild under the mutex on every `-play`. They join it only while `mirror_dirty`
