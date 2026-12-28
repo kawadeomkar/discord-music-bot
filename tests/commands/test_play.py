@@ -43,7 +43,7 @@ from src.play_pipeline import (
 )
 from src.sources import (
     YTSource,
-    YTType,
+    SourceType,
 )
 from src.queue_progress import EnqueueProgress
 from src.spotify import SpotifyPlaylist
@@ -1019,7 +1019,9 @@ class TestPlayFrontInsertion:
             )
             for i in range(3)
         ]
-        source = YTSource(url="https://yt.com/playlist?list=X", type=YTType.PLAYLIST)
+        source = YTSource(
+            url="https://yt.com/playlist?list=X", type=SourceType.PLAYLIST
+        )
         mp = mock_mp()
         mock_ctx.message.add_reaction = AsyncMock()
 
@@ -2672,7 +2674,9 @@ class TestPlacementInsertsAndConfirmations:
             )
             for i in range(3)
         ]
-        source = YTSource(url="https://yt.com/playlist?list=X", type=YTType.PLAYLIST)
+        source = YTSource(
+            url="https://yt.com/playlist?list=X", type=SourceType.PLAYLIST
+        )
         mp = mock_mp()
         mock_ctx.message.add_reaction = AsyncMock()
 
@@ -2713,7 +2717,9 @@ class TestPlacementInsertsAndConfirmations:
             )
             for i in range(2)
         ]
-        source = YTSource(url="https://yt.com/playlist?list=X", type=YTType.PLAYLIST)
+        source = YTSource(
+            url="https://yt.com/playlist?list=X", type=SourceType.PLAYLIST
+        )
         mp = mock_mp()
         queue = GuildQueue(MagicMock(spec=discord.Guild), None)
         mp.queue = queue
@@ -2753,7 +2759,9 @@ class TestPlacementInsertsAndConfirmations:
             )
             for i in range(2)
         ]
-        source = YTSource(url="https://yt.com/playlist?list=X", type=YTType.PLAYLIST)
+        source = YTSource(
+            url="https://yt.com/playlist?list=X", type=SourceType.PLAYLIST
+        )
         mp = mock_mp()
         queue = GuildQueue(MagicMock(spec=discord.Guild), None)
         mp.queue = queue
@@ -2806,7 +2814,9 @@ class TestPlacementInsertsAndConfirmations:
             )
             for i in range(3)
         ]
-        source = YTSource(url="https://yt.com/playlist?list=X", type=YTType.PLAYLIST)
+        source = YTSource(
+            url="https://yt.com/playlist?list=X", type=SourceType.PLAYLIST
+        )
         mp = mock_mp()
         mock_ctx.message.add_reaction = AsyncMock()
 
@@ -4955,8 +4965,8 @@ class TestTheGateHoldEndsAtTheInsert:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLx",
             process=False,
-            type=YTType.PLAYLIST,
-            list_id="PLx",
+            type=SourceType.PLAYLIST,
+            collection_id="PLx",
         )
         with (
             no_typing("src.commands.play.background_typing"),
@@ -6375,7 +6385,7 @@ class TestTheTimestampFlag:
         seams.queue_source.return_value = ResolvedPlaylist(
             tracks=[
                 QueueObject(
-                    webpage_url="https://yt.com/v=v4",
+                    webpage_url="https://yt.com/v=vid00000004",
                     title="S4",
                     requester=mock_ctx.author,
                     duration=210,
@@ -6388,7 +6398,7 @@ class TestTheTimestampFlag:
         await self._play(
             music_bot,
             mock_ctx,
-            "-ts 1:32 https://youtube.com/watch?v=v4&list=PL1&index=4",
+            "-ts 1:32 https://youtube.com/watch?v=vid00000004&list=PL1&index=4",
         )
 
         seams.command_error.assert_not_awaited()

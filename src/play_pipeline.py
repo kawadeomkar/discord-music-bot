@@ -37,10 +37,9 @@ from src.play_placement import (
 from src.sources import (
     QUERY_SOURCE_SPOTIFY,
     SoundcloudSource,
+    SourceType,
     SpotifySource,
-    SpotifyType,
     YTSource,
-    YTType,
     CollectionNoun,
     collection_noun,
     parse_input,
@@ -231,11 +230,11 @@ def _apply_playlist_timestamp(
     `--timestamp` that overrode it — only when that track is the `v=` video the
     link names: without a matching `index=` the queue starts at track 1, usually
     a different song."""
-    if not ts or not source.video_id or not tracks:
+    if not ts or not source.source_id or not tracks:
         return
     # Substring, not equality: yt_playlist takes the entry's own `url` when it
     # has one, so the shape is not guaranteed.
-    if source.video_id in tracks[0].webpage_url:
+    if source.source_id in tracks[0].webpage_url:
         tracks[0] = replace(tracks[0], ts=ts)
 
 
@@ -259,7 +258,7 @@ def start_offset_refusal(
     carrying `&list=`, which names its `v=` video and is taken exactly like the
     `t=` on the same link. Answered off the PARSED source, so the refusal lands
     before the join and before any extraction."""
-    if not is_collection(source) or (isinstance(source, YTSource) and source.video_id):
+    if not is_collection(source) or (isinstance(source, YTSource) and source.source_id):
         return None
     return (
         f"⚠️ `{TIMESTAMP_FLAG}` starts one song, and that link queues a "
@@ -328,8 +327,8 @@ def _is_spotify_collection(
     source: Union[SpotifySource, YTSource, SoundcloudSource],
 ) -> TypeGuard[SpotifySource]:
     return isinstance(source, SpotifySource) and source.type in (
-        SpotifyType.PLAYLIST,
-        SpotifyType.ALBUM,
+        SourceType.PLAYLIST,
+        SourceType.ALBUM,
     )
 
 
@@ -339,7 +338,7 @@ async def _spotify_collection(
     """Walk a Spotify playlist or album. Raises on an empty one: the enqueue would
     otherwise confirm it queued with 👍 over nothing queued."""
     spotify = cog._require_spotify()
-    walk = spotify.album if source.type is SpotifyType.ALBUM else spotify.playlist
+    walk = spotify.album if source.type is SourceType.ALBUM else spotify.playlist
     collection = await walk(source.id, on_progress=on_progress)
     if not collection.titles:
         raise EmptyPlaylistError(collection_noun(source))
@@ -629,9 +628,9 @@ async def queue_source(
             rows=playlist.tracks,
         )
         return ResolvedPlaylist.from_spotify(playlist, searches, link=source.url)
-    if isinstance(source, YTSource) and source.type == YTType.PLAYLIST:
-        if source.list_id is None:
-            raise ValueError("YTSource with type=PLAYLIST must have list_id set")
+    if isinstance(source, YTSource) and source.type is SourceType.PLAYLIST:
+        if not source.collection_id:
+            raise ValueError("YTSource with type=PLAYLIST must have collection_id set")
         playlist = await YTDL.yt_playlist(
             source.playlist_url,
             ctx.author,
@@ -965,7 +964,7 @@ async def _resolve_interjection_source(
             expected_duration=tracks[0].duration,
         )
         return head, list(tracks[1:])
-    if isinstance(source, YTSource) and source.type is YTType.PLAYLIST:
+    if isinstance(source, YTSource) and source.type is SourceType.PLAYLIST:
         playlist = await YTDL.yt_playlist(
             source.playlist_url,
             ctx.author,

@@ -27,10 +27,9 @@ from src import config
 from src.dashboard import LiveMessage
 from src.sources import (
     SoundcloudSource,
+    SourceType,
     SpotifySource,
-    SpotifyType,
     YTSource,
-    YTType,
     CollectionNoun,
     collection_noun,
     is_mix,
@@ -183,9 +182,9 @@ def is_collection(source: Source) -> bool:
     slow_resolve_notice owns the rest: two messages for one -play is worse than
     either alone."""
     if isinstance(source, SpotifySource):
-        return source.type in (SpotifyType.PLAYLIST, SpotifyType.ALBUM)
+        return source.type in (SourceType.PLAYLIST, SourceType.ALBUM)
     if isinstance(source, YTSource):
-        return source.type is YTType.PLAYLIST
+        return source.type is SourceType.PLAYLIST
     return False
 
 
@@ -193,9 +192,9 @@ def _playlist_label(source: Source) -> str:
     """What the card calls the collection, or "". Built from the parsed list id, not
     the pasted link, which overruns the row and is cut inside the id. An id that is
     not a YouTube id is not rendered, and a Spotify source carries no name."""
-    if not isinstance(source, YTSource) or source.type is not YTType.PLAYLIST:
+    if not isinstance(source, YTSource) or source.type is not SourceType.PLAYLIST:
         return ""
-    list_id = source.list_id or ""
+    list_id = source.collection_id
     if not _LIST_ID.fullmatch(list_id):
         return ""
     return "YouTube Mix" if is_mix(list_id) else f"Playlist `{list_id}`"
