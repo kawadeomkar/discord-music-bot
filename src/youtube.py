@@ -29,7 +29,7 @@ from src import config
 from src.guild_state import LoudnessMode
 from src.queue_item import NpCard, QueueObject, SearchAsk
 from src.redis_client import cache_del, cache_get, cache_set
-from src.sources import YTSource, is_link, is_mix, parse_input
+from src.sources import YTSource, is_link, is_mix, parse_input, played_id_of
 from src.telemetry import get_tracer
 from src.util import (
     LoopSemaphore,
@@ -2255,6 +2255,8 @@ def _queue_object_from_flat_entry(
     queued_at: float,
     queue_position: int,
     user_input: Optional[str],
+    source_id: str,
+    collection_id: str,
     ts: Optional[int] = None,
 ) -> Optional[QueueObject]:
     """Build a QueueObject from a flat search entry, or None when the entry cannot be
@@ -2269,6 +2271,8 @@ def _queue_object_from_flat_entry(
         queued_at=queued_at,
         queue_position=queue_position,
         user_input=user_input,
+        source_id=source_id,
+        collection_id=collection_id,
         ts=ts,
     )
 
@@ -2281,10 +2285,16 @@ def _queue_object_from_identity(
     queued_at: float,
     queue_position: int,
     user_input: Optional[str],
+    source_id: str,
+    collection_id: str,
     ts: Optional[int] = None,
 ) -> QueueObject:
     """The one place a resolved identity becomes a queue entry — shared by the flat
-    path, the full path and a source-cache hit, so all three build the same object."""
+    path, the full path and a source-cache hit, so all three build the same object.
+
+    The ids are keyword-only with NO default, here and in every stamping helper: a
+    cache entry is shared across asks, so they can only come from the caller's own
+    parse, and a default would let a call site write a plausible empty one."""
     return QueueObject(
         webpage_url=identity.webpage_url,
         title=identity.title,
@@ -2297,6 +2307,8 @@ def _queue_object_from_identity(
         query_source=query_source,
         queued_at=queued_at,
         queue_position=queue_position,
+        source_id=source_id,
+        collection_id=collection_id,
     )
 
 
@@ -3083,6 +3095,20 @@ class YTDL(discord.FFmpegOpusAudio):
         return self.queued.resolved_from
 
     @property
+    def source_id(self) -> str:
+        return self.queued.source_id
+
+    @property
+    def collection_id(self) -> str:
+        return self.queued.collection_id
+
+    @property
+    def played_id(self) -> str:
+        """What this song plays as, off its own resolved URL — the queue object's
+        property reads webpage_url, which is empty until the resolve lands."""
+        return played_id_of(self.webpage_url or "")
+
+    @property
     def played_at(self) -> float:
         return self.queued.played_at
 
@@ -3552,6 +3578,8 @@ class YTDL(discord.FFmpegOpusAudio):
         queued_at: float,
         queue_position: int,
         user_input: Optional[str],
+        source_id: str,
+        collection_id: str,
         download: bool = False,
         ts: Optional[int] = None,
         redis: Optional[aioredis.Redis] = None,
@@ -3566,10 +3594,13 @@ class YTDL(discord.FFmpegOpusAudio):
         call, and no stream URL, which the prefetch fills later; anything else
         takes the full extraction. query_source, queued_at, queue_position and
         user_input are REQUIRED so the QueueObject leaves complete — a default
-        would let a call site write a plausible zero. user_input None falls back
-        to `search`, which is what the user typed only for a direct -play of one
-        song; for an expanded collection `search` is a generated title, not the
-        link -remove matches.
+        would let a call site write a plausible zero — and so are
+        `source_id`/`collection_id`, the ids of the PARSE this resolve serves
+        (docs/ARCHITECTURE.md#source-identity): they cannot be read off the result,
+        and the source cache is shared across asks, so a cache hit must take them
+        from this caller. user_input None falls back to `search`, which is what the
+        user typed only for a direct -play of one song; for an expanded collection
+        `search` is a generated title, not the link -remove matches.
 
         `isrc` and `expected_duration` are what a Spotify track knows about itself,
         and they decide WHICH term resolves: see _search_terms. Each term caches
@@ -3587,6 +3618,8 @@ class YTDL(discord.FFmpegOpusAudio):
             queued_at=queued_at,
             queue_position=queue_position,
             user_input=user_input,
+            source_id=source_id,
+            collection_id=collection_id,
             download=download,
             ts=ts,
             redis=redis,
@@ -3764,6 +3797,8 @@ class YTDL(discord.FFmpegOpusAudio):
                 query_source=qo.query_source,
                 queued_at=qo.queued_at,
                 queue_position=qo.queue_position,
+                source_id=qo.source_id,
+                collection_id=qo.collection_id,
                 redis=redis,
             ),
             # The first term of both ladders the ask could have taken (flat for a
@@ -3809,6 +3844,8 @@ class YTDL(discord.FFmpegOpusAudio):
         queued_at: float,
         queue_position: int,
         user_input: Optional[str],
+        source_id: str,
+        collection_id: str,
         download: bool = False,
         ts: Optional[int] = None,
         redis: Optional[aioredis.Redis] = None,
@@ -3821,7 +3858,15 @@ class YTDL(discord.FFmpegOpusAudio):
         video with a duration — no watch page, no player call, and no stream URL,
         which the prefetch fills later; anything else takes the full extraction.
         `expected_duration` chooses between the entries of a multi-result search
-        (see select_search_entry)."""
+        (see select_search_entry). query_source, queued_at, queue_position and
+        user_input are REQUIRED so the QueueObject leaves complete — a default would
+        let a call site write a plausible zero — and so are
+        `source_id`/`collection_id`, the ids of the PARSE this resolve serves
+        (docs/ARCHITECTURE.md#source-identity): they cannot be read off the result,
+        and the source cache is shared across asks, so a cache hit must take them
+        from this caller. user_input None falls back to `search`, which is what the
+        user typed only for a direct -play of one song; for an expanded collection
+        `search` is a generated title, not the link -remove matches."""
         origin = user_input if user_input is not None else search
         trace.get_current_span().set_attribute("ytdl.search", search)
         # ts is excluded — a per-request playback offset, not part of the identity.
@@ -3865,6 +3910,8 @@ class YTDL(discord.FFmpegOpusAudio):
                     queued_at=queued_at,
                     queue_position=queue_position,
                     user_input=origin,
+                    source_id=source_id,
+                    collection_id=collection_id,
                     ts=ts,
                 )
 
@@ -3898,6 +3945,8 @@ class YTDL(discord.FFmpegOpusAudio):
                     queued_at=queued_at,
                     queue_position=queue_position,
                     user_input=origin,
+                    source_id=source_id,
+                    collection_id=collection_id,
                     ts=ts,
                 )
                 if flat_entry is not None
@@ -4008,6 +4057,8 @@ class YTDL(discord.FFmpegOpusAudio):
             queued_at=queued_at,
             queue_position=queue_position,
             user_input=origin,
+            source_id=source_id,
+            collection_id=collection_id,
             ts=ts,
         )
 
@@ -4021,6 +4072,7 @@ class YTDL(discord.FFmpegOpusAudio):
         queued_at: float,
         queue_position: int,
         user_input: str,
+        collection_id: str,
         redis: Optional[aioredis.Redis] = None,
         on_progress: Optional[ProgressFn] = None,
         pool_slot: Optional[contextlib.AbstractAsyncContextManager[Any]] = None,
@@ -4031,7 +4083,10 @@ class YTDL(discord.FFmpegOpusAudio):
         query_source, queued_at, queue_position and user_input are REQUIRED (see
         yt_source). `queue_position` is the head's — track positions are derived
         per kept track below. `user_input` is the playlist link the user pasted,
-        carried onto every track so -remove can match it.
+        carried onto every track so -remove can match it, and `collection_id` is the
+        list id that link named, stamped on every track for the same reason. A
+        track's own `source_id` is read from the canonical `webpage_url` the walk
+        returned, so a cached walk stamps exactly what a fresh one does.
 
         Cached and single-flighted: this is the most expensive resolve in the system
         (99s at 5,547 entries), and two users pasting one collection used to run two
@@ -4100,6 +4155,8 @@ class YTDL(discord.FFmpegOpusAudio):
                     queued_at=queued_at,
                     queue_position=queue_position + offset,
                     user_input=user_input,
+                    source_id=played_id_of(track.webpage_url),
+                    collection_id=collection_id,
                 )
                 for offset, track in enumerate(tracks)
             ],

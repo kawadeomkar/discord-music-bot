@@ -157,6 +157,18 @@ def parse_number_fields(
     return numbers
 
 
+def _identity_fields(source_id: str, collection_id: str) -> dict[str, str]:
+    """The identity keys to write, omitting each empty one. An unstamped entry
+    round-trips byte-identical this way, so an LREM keeps hitting entries queued
+    before the fields existed — see QueueEntryField.SOURCE_ID."""
+    fields: dict[str, str] = {}
+    if source_id:
+        fields[QueueEntryField.SOURCE_ID] = source_id
+    if collection_id:
+        fields[QueueEntryField.COLLECTION_ID] = collection_id
+    return fields
+
+
 def _parked_song(raw: dict[bytes, bytes], owner: str) -> SongQueueEntry | None:
     """The song that was playing, as its queue entry; None when none is parked
     (docs/ARCHITECTURE.md#the-parked-song). A blob that does not read is no
@@ -635,6 +647,12 @@ class QueueEntryField:
     NP_MESSAGE_ID: Final[str] = "np_message_id"
     NP_CHANNEL_ID: Final[str] = "np_channel_id"
     NP_DEDICATED: Final[str] = "np_dedicated"
+    # What the ask NAMED. Written ONLY when non-empty, the one exception to
+    # writing every field: an entry queued before they existed has to serialize to
+    # the bytes already on the list, or its LREM misses it and the whole mirror is
+    # rebuilt. Absent → "".
+    SOURCE_ID: Final[str] = "source_id"
+    COLLECTION_ID: Final[str] = "collection_id"
     # The term an unresolved item still owes yt-dlp, written only while non-empty.
     YTSEARCH: Final[str] = "ytsearch"
     # The recording an unresolved item names, written only while it has one.
@@ -683,6 +701,10 @@ class SongQueueEntry:
     # interrupted by an interjection or recovered from a crash records the start
     # of the play, not of its last fragment.
     played_at: float = 0.0
+    # What the ask named (QueueEntryField.SOURCE_ID). "" = a search, or a link
+    # naming neither.
+    source_id: str = ""
+    collection_id: str = ""
     # The interrupted fragment's frozen NP card, flat. The live host ref cannot
     # be serialized, so a rehydrated tail can only DELETE a dedicated card.
     np_message_id: int = 0
@@ -722,6 +744,8 @@ class SongQueueEntry:
             queued_at=item.queued_at,
             queue_position=item.queue_position,
             query_source=item.query_source,
+            source_id=item.source_id,
+            collection_id=item.collection_id,
             played_at=item.played_at,
             np_message_id=card.message_id if card is not None else 0,
             np_channel_id=card.channel_id if card is not None else 0,
@@ -780,7 +804,8 @@ class SongQueueEntry:
 
     def to_redis(self) -> bytes:
         """Serialize to the wire format; the table pins the schema to
-        QueueEntryField, not to attribute names."""
+        QueueEntryField, not to attribute names. The two identity keys are the
+        exception to writing every field — see QueueEntryField.SOURCE_ID."""
         fields = {
             QueueEntryField.TYPE: _ENTRY_TYPE_SONG,
             QueueEntryField.WEBPAGE_URL: self.webpage_url,
@@ -813,6 +838,7 @@ class SongQueueEntry:
             fields[QueueEntryField.RESOLVED_TERM] = self.resolved_term
             fields[QueueEntryField.RESOLVED_ISRC] = self.resolved_isrc
             fields[QueueEntryField.RESOLVED_SECS] = self.resolved_secs
+        fields.update(_identity_fields(self.source_id, self.collection_id))
         return orjson.dumps(fields)
 
 
@@ -850,6 +876,10 @@ def read_queue_entry(data: bytes | str) -> tuple[SongQueueEntry | None, str]:
             # behind the str annotation and raise in HistoryEntry.__post_init__'s
             # slug clamp when the song ends.
             query_source=d.get(QueueEntryField.QUERY_SOURCE) or "",
+            # `or ""` for the same reason: an older build's rebuild can write these
+            # two keys back as JSON null, which is not a str.
+            source_id=d.get(QueueEntryField.SOURCE_ID) or "",
+            collection_id=d.get(QueueEntryField.COLLECTION_ID) or "",
             played_at=d.get(QueueEntryField.PLAYED_AT, 0.0),
             np_message_id=d.get(QueueEntryField.NP_MESSAGE_ID, 0),
             np_channel_id=d.get(QueueEntryField.NP_CHANNEL_ID, 0),

@@ -416,6 +416,8 @@ class TestYtStreamCarriesTheQueueObjectsFields:
             ts=45,
             user_input="typed",
             query_source="search",
+            source_id="test",
+            collection_id="PLtest123",
             interjected=True,
             is_resume=True,
             start_paused=True,
@@ -711,6 +713,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert isinstance(result, QueueObject)
@@ -734,6 +738,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         assert result.thumbnail == "https://img.yt.com/test123.jpg"
 
@@ -747,6 +753,8 @@ class TestYTSource:
                     query_source="youtube.com",
                     **_ANALYTICS,
                     user_input=None,
+                    source_id="",
+                    collection_id="",
                 )
 
     async def test_yt_source_unsupported_url_gives_friendly_error(
@@ -774,6 +782,8 @@ class TestYTSource:
                     query_source="youtube.com",
                     **_ANALYTICS,
                     user_input=None,
+                    source_id="",
+                    collection_id="",
                 )
 
     async def test_yt_source_reraises_non_unsupported_extraction_error(
@@ -795,6 +805,8 @@ class TestYTSource:
                     query_source="youtube.com",
                     **_ANALYTICS,
                     user_input=None,
+                    source_id="",
+                    collection_id="",
                 )
         assert caught.value.unsupported is False
         assert "unable to download webpage" in caught.value.message
@@ -825,6 +837,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert result.title == "Entry One"
@@ -855,6 +869,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert result.title == "Real Video"
@@ -875,6 +891,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         assert result.user_input == "my search query"
 
@@ -900,6 +918,8 @@ class TestYTSource:
             query_source="youtube.com",
             **_ANALYTICS,
             user_input=None,
+            source_id="",
+            collection_id="",
         )
         assert result.user_input == "cached search"
 
@@ -926,8 +946,70 @@ class TestYTSource:
             query_source="youtube.com",
             **_ANALYTICS,
             user_input=None,
+            source_id="",
+            collection_id="",
         )
         assert result.thumbnail == "https://img.yt.com/cached.jpg"
+
+    async def test_a_resolved_song_carries_the_ids_of_the_ask(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """Stamped from the caller's own parse. Nothing downstream can rebuild
+        them: the resolved URL does not name what was asked for whenever the ask
+        was a search, a Spotify link or a short link."""
+        fake_data = {
+            "webpage_url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+            "title": "Extracted Title",
+        }
+        with patch("src.youtube.youtube_dl.YoutubeDL") as mock_cls:
+            mock_cls.return_value.extract_info.return_value = fake_data
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:test song",
+                query_source="spotify.com",
+                **_ANALYTICS,
+                user_input=None,
+                source_id="4cOdK2wGLETKBW3PvgPWqT",
+                collection_id="37i9dQZF1DXcBWIGoYBM5M",
+            )
+        assert (result.source_id, result.collection_id) == (
+            "4cOdK2wGLETKBW3PvgPWqT",
+            "37i9dQZF1DXcBWIGoYBM5M",
+        )
+
+    async def test_a_cache_hit_takes_the_ids_from_this_caller(
+        self, mock_ctx: MagicMock, fake_redis: Redis
+    ) -> None:
+        """One ytdl:source entry answers every ask for that term, so the ids are
+        not stored beside it — a second ask reaching the same song through its own
+        link has to stay removable by that link."""
+        cached = {
+            "webpage_url": "https://yt.com/v=cached",
+            "title": "Cached Song",
+            "duration": 120,
+            "uploader": "Chan",
+        }
+        await fake_redis.set("ytdl:source:shared term", orjson.dumps(cached), ex=3600)
+
+        result = await YTDL.yt_source(
+            mock_ctx.author,
+            "shared term",
+            redis=fake_redis,
+            query_source="spotify.com",
+            **_ANALYTICS,
+            user_input=None,
+            source_id="secondAskTrack",
+            collection_id="secondAskList",
+        )
+
+        assert (result.source_id, result.collection_id) == (
+            "secondAskTrack",
+            "secondAskList",
+        )
+        entry = orjson.loads(
+            cast(bytes, await fake_redis.get("ytdl:source:shared term"))
+        )
+        assert "source_id" not in entry and "collection_id" not in entry
 
     async def test_yt_source_caches_thumbnail_for_next_lookup(
         self, mock_ctx: MagicMock, fake_redis: Redis
@@ -947,6 +1029,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         result = await YTDL.yt_source(
@@ -956,6 +1040,8 @@ class TestYTSource:
             query_source="youtube.com",
             **_ANALYTICS,
             user_input=None,
+            source_id="",
+            collection_id="",
         )
         assert result.thumbnail == "https://img.yt.com/fresh.jpg"
 
@@ -973,6 +1059,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert result.ts == 45
@@ -992,6 +1080,8 @@ class TestYTSource:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         # download rides on the request object, not a positional bool
         req = mock_extract.call_args[0][0]
@@ -1029,6 +1119,7 @@ class TestYTPlaylistAnalytics:
                 queued_at=1752529000.5,
                 queue_position=2,
                 user_input="https://yt.com/playlist?list=PL1",
+                collection_id="",
             )
         tracks = playlist.tracks
         assert [t.queue_position for t in tracks] == [2, 3, 4]
@@ -1052,11 +1143,40 @@ class TestYTPlaylistAnalytics:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input="https://yt.com/playlist?list=PL1",
+                collection_id="",
             )
         tracks = playlist.tracks
         assert [t.title for t in tracks] == ["Ta", "Tb", "Tc"]
         assert playlist.unavailable == 2
         assert [t.queue_position for t in tracks] == [0, 1, 2]
+
+
+class TestYtPlaylistStampsIdentity:
+    """Every track of one collection carries the collection's id and its own. A
+    track's id is READ off the canonical URL the walk returned, so a cached walk
+    stamps exactly what a fresh one does."""
+
+    async def test_each_track_carries_its_own_video_id(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """Off each row's own URL, never the head's: tracks that all claimed the
+        first one's id would hand the whole playlist to one song's link."""
+        ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
+        with patch(
+            "src.youtube._ytdlp_extract",
+            return_value={"entries": [{"id": i, "title": f"T{i}"} for i in ids]},
+        ):
+            playlist = await YTDL.yt_playlist(
+                "https://yt.com/playlist?list=X",
+                mock_ctx.author,
+                query_source="youtube.com",
+                **_ANALYTICS,
+                user_input="https://yt.com/playlist?list=PLtest123",
+                collection_id="PLtest123",
+            )
+
+        assert [t.source_id for t in playlist.tracks] == ids
+        assert all(t.collection_id == "PLtest123" for t in playlist.tracks)
 
 
 class TestExtractSingleflight:
@@ -1399,6 +1519,8 @@ class TestSearchEntrySelection:
                 query_source="search",
                 **_ANALYTICS,
                 user_input="some song",
+                source_id="",
+                collection_id="",
             )
 
     async def test_an_entry_without_a_stream_url_is_passed_over(
@@ -1471,6 +1593,8 @@ class TestYTSourceTermLadder:
                 **_ANALYTICS,
                 user_input=None,
                 isrc="GBAHS1600463",
+                source_id="",
+                collection_id="",
             )
 
         assert asked == ['ytsearch:"GBAHS1600463"']
@@ -1493,6 +1617,8 @@ class TestYTSourceTermLadder:
                 **_ANALYTICS,
                 user_input=None,
                 isrc="GBAHS1600463",
+                source_id="",
+                collection_id="",
             )
 
         assert asked == [
@@ -1521,6 +1647,8 @@ class TestYTSourceTermLadder:
                 **_ANALYTICS,
                 user_input=None,
                 isrc="GBAHS1600463",
+                source_id="",
+                collection_id="",
             )
 
     async def test_each_term_caches_under_its_own_key(
@@ -1544,6 +1672,8 @@ class TestYTSourceTermLadder:
                     user_input=None,
                     isrc="GBAHS1600463",
                     redis=fake_redis,
+                    source_id="",
+                    collection_id="",
                 )
 
         # The ISRC miss is not cached — only a resolve writes an entry — so it is
@@ -1575,6 +1705,8 @@ class TestYTSourceTermLadder:
                 isrc="GBAHS1600463",
                 flat=True,
                 expected_duration=233,
+                source_id="",
+                collection_id="",
             )
 
         assert asked.count('ytsearch:"GBAHS1600463"') == 1
@@ -1603,6 +1735,8 @@ class TestYTSourceTermLadder:
                 user_input=None,
                 flat=True,
                 expected_duration=233,
+                source_id="",
+                collection_id="",
             )
 
         widened = f"ytsearch{youtube._DURATION_MATCH_RESULTS}:Shape of You Ed Sheeran"
@@ -1642,7 +1776,8 @@ class TestIsrcLength:
         with patch("src.youtube._extract_for_source", new=extract):
             return await YTDL.yt_source(
                 mock_ctx.author, self._TERM, query_source="spotify", **_ANALYTICS,
-                user_input=None, isrc="INS172203702", expected_duration=expected, **kw,
+                user_input=None, isrc="INS172203702", expected_duration=expected,
+                source_id="", collection_id="", **kw,
             )  # fmt: skip
 
     @pytest.mark.parametrize(
@@ -1766,6 +1901,8 @@ class TestMusicSearchFallback:
                 **_ANALYTICS,
                 user_input=None,
                 flat=flat,
+                source_id="",
+                collection_id="",
             )
 
         assert result.title == "XVI"
@@ -1778,6 +1915,35 @@ class TestMusicSearchFallback:
         candidate = [r for _k, r in requests if "kSAEcjWWuew" in r.url]
         assert len(candidate) == 1
         assert candidate[0].opts is youtube._YTDL_STREAM_SEARCH_OPTS
+
+    async def test_the_candidate_carries_the_asks_ids_not_its_own(
+        self, mock_ctx: MagicMock
+    ) -> None:
+        """This path resolves a URL nobody typed, so it is the one place the two
+        could diverge silently: `source_id` stays the Spotify track the ask named,
+        while `played_id` reads the watch URL music search found. A `-remove` of
+        the pasted link has to reach the song whatever it resolved to."""
+        asked: list[str] = []
+        answers = {
+            self._MUSIC_URL: self._MUSIC_RESULT,
+            "https://www.youtube.com/watch?v=kSAEcjWWuew": self._FOUND,
+        }
+        with patch(
+            "src.youtube._extract_for_source", new=self._extract(answers, asked)
+        ):
+            result = await YTDL.yt_source(
+                mock_ctx.author,
+                "ytsearch:xvi akiaura",
+                query_source="spotify.com",
+                **_ANALYTICS,
+                user_input="https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+                source_id="4cOdK2wGLETKBW3PvgPWqT",
+                collection_id="",
+            )
+
+        assert result.source_id == "4cOdK2wGLETKBW3PvgPWqT"
+        assert result.collection_id == ""
+        assert result.played_id == "kSAEcjWWuew"
 
     async def test_a_song_music_search_found_is_cached_under_the_ask(
         self, mock_ctx: MagicMock, fake_redis: Any
@@ -1800,6 +1966,8 @@ class TestMusicSearchFallback:
                 **_ANALYTICS,
                 user_input=None,
                 redis=fake_redis,
+                source_id="",
+                collection_id="",
             )
             asked.clear()
             again = await YTDL.yt_source(
@@ -1809,6 +1977,8 @@ class TestMusicSearchFallback:
                 **_ANALYTICS,
                 user_input=None,
                 redis=fake_redis,
+                source_id="",
+                collection_id="",
             )
 
         assert asked == []
@@ -1835,6 +2005,8 @@ class TestMusicSearchFallback:
                 query_source="search",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert result.title == "XVI"
@@ -1995,6 +2167,8 @@ class TestMusicSearchFallback:
                 query_source="search",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         # The candidate was never resolved — only the ytsearch term and the music ask.
@@ -2035,6 +2209,8 @@ class TestMusicSearchFallback:
                 **_ANALYTICS,
                 user_input=None,
                 expected_duration=expected,
+                source_id="",
+                collection_id="",
             )
             if kept:
                 assert (await ask).title == "XVI"
@@ -2058,6 +2234,8 @@ class TestMusicSearchFallback:
                 query_source="link",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert asked == ["https://www.youtube.com/watch?v=gone1234567"]
@@ -2092,6 +2270,8 @@ class TestMusicSearchFallback:
                 query_source="search",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert "cookies" not in str(raised.value)
@@ -2143,6 +2323,8 @@ class TestMusicSearchFallback:
                 query_source="search",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert must_not_leak not in str(caught.value)
@@ -2166,6 +2348,8 @@ class TestMusicSearchFallback:
                 query_source="search",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         kinds = [
@@ -2214,6 +2398,8 @@ class TestMusicSearchFallback:
                 **_ANALYTICS,
                 user_input="xvi akiaura",
                 expected_duration=300,
+                source_id="",
+                collection_id="",
             )
 
         assert self._attributes(span, "ytdl.search_kind")[-1] != "music"
@@ -2292,6 +2478,8 @@ class TestMusicSearchFallback:
                 query_source="search",
                 **_ANALYTICS,
                 user_input="xvi akiaura",
+                source_id="",
+                collection_id="",
             )
 
     @pytest.mark.parametrize(
@@ -2323,6 +2511,8 @@ class TestMusicSearchFallback:
                 query_source="search",
                 **_ANALYTICS,
                 user_input=user_input,
+                source_id="",
+                collection_id="",
             )
 
         assert result.webpage_url == "https://www.youtube.com/watch?v=kSAEcjWWuew"
@@ -2352,6 +2542,8 @@ class TestMusicSearchFallback:
                 flat=True,
                 isrc="GBAHS1600463",
                 expected_duration=244,
+                source_id="",
+                collection_id="",
             )
 
         assert result.title == "XVI"
@@ -2901,7 +3093,7 @@ class TestAgeRestrictedSearch:
         ):
             got = await YTDL.yt_source(
                 mock_ctx.author, self._ASK, query_source="search", **_ANALYTICS,
-                user_input="夜に駆ける",
+                user_input="夜に駆ける", source_id="", collection_id="",
             )  # fmt: skip
 
         assert got.webpage_url == self._ATV
@@ -2919,7 +3111,7 @@ class TestAgeRestrictedSearch:
         ):
             await YTDL.yt_source(
                 mock_ctx.author, self._ASK, query_source="search", **_ANALYTICS,
-                user_input=None, redis=fake_redis,
+                user_input=None, redis=fake_redis, source_id="", collection_id="",
             )  # fmt: skip
             await _settle_stream_warms()
         raw = await fake_redis.get(_source_cache_key(self._ASK))
@@ -2938,7 +3130,7 @@ class TestAgeRestrictedSearch:
         ):
             await YTDL.yt_source(
                 mock_ctx.author, self._ASK, query_source="search", **_ANALYTICS,
-                user_input=None,
+                user_input=None, source_id="", collection_id="",
             )  # fmt: skip
         err = raised.value
         assert err.age_restricted is True
@@ -2960,7 +3152,7 @@ class TestAgeRestrictedSearch:
         ):
             await YTDL.yt_source(
                 mock_ctx.author, link, query_source="youtube.com", **_ANALYTICS,
-                user_input=None,
+                user_input=None, source_id="", collection_id="",
             )  # fmt: skip
         assert asked == [link]
 
@@ -2980,7 +3172,7 @@ class TestAgeRestrictedSearch:
         ):
             await YTDL.yt_source(
                 mock_ctx.author, self._ASK, query_source="search", **_ANALYTICS,
-                user_input=None,
+                user_input=None, source_id="", collection_id="",
             )  # fmt: skip
         assert raised.value is broken
         assert asked == [self._ASK]
@@ -2998,7 +3190,7 @@ class TestAgeRestrictedSearch:
         ):
             got = await YTDL.yt_source(
                 mock_ctx.author, self._ASK, query_source="spotify", **_ANALYTICS,
-                user_input=None, isrc="JPU902000123",
+                user_input=None, isrc="JPU902000123", source_id="", collection_id="",
             )  # fmt: skip
         assert got.webpage_url == self._ATV
         assert asked == ['ytsearch:"JPU902000123"', self._ASK]
@@ -3256,7 +3448,7 @@ class TestSpotifyAgeRescue:
             got = await YTDL.yt_source(
                 mock_ctx.author, self._TERM, query_source="open.spotify.com",
                 **_ANALYTICS, user_input="https://open.spotify.com/track/abc",
-                flat=flat, isrc=self._ISRC, expected_duration=258,
+                flat=flat, isrc=self._ISRC, expected_duration=258, source_id="", collection_id="",
             )  # fmt: skip
         assert got.resolved_from == SearchAsk(
             term=self._TERM, isrc=self._ISRC, secs=258
@@ -3276,7 +3468,7 @@ class TestSpotifyAgeRescue:
             got = await YTDL.yt_source(
                 mock_ctx.author, self._TERM, query_source="open.spotify.com",
                 **_ANALYTICS, user_input=None, isrc=self._ISRC,
-                expected_duration=258,
+                expected_duration=258, source_id="", collection_id="",
             )  # fmt: skip
         assert got.webpage_url == self._ATV
         assert got.resolved_from is not None
@@ -3296,7 +3488,7 @@ class TestSpotifyAgeRescue:
         ):
             got = await YTDL.yt_source(
                 mock_ctx.author, search, query_source="search", **_ANALYTICS,
-                user_input=search,
+                user_input=search, source_id="", collection_id="",
             )  # fmt: skip
         assert got.resolved_from is None
 
@@ -3400,6 +3592,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         req = mock_extract.call_args[0][0]
         assert req.opts is _YTDL_STREAM_SEARCH_OPTS
@@ -3426,6 +3620,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="ytsearch",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert seen == ["ytdl:source:some song|full"]
@@ -3445,6 +3641,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         # The source entry is written on the reply path; the stream entry lands
@@ -3482,6 +3680,8 @@ class TestYTSourceUnifiedExtraction:
                     **_ANALYTICS,
                     user_input=None,
                     flat=flat,
+                    source_id="",
+                    collection_id="",
                 )
 
         assert "playable" in excinfo.value.user_message
@@ -3513,6 +3713,8 @@ class TestYTSourceUnifiedExtraction:
                     query_source="youtube.com",
                     **_ANALYTICS,
                     user_input=None,
+                    source_id="",
+                    collection_id="",
                 )
         assert await fake_redis.keys("ytdl:source:*") == []
 
@@ -3530,6 +3732,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         with patch("src.youtube._ytdlp_extract") as mock_extract:
             await YTDL.prefetch_stream(qobj, redis=fake_redis)
@@ -3551,6 +3755,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert isinstance(result, QueueObject)
@@ -3578,6 +3784,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="soundcloud.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         assert isinstance(result, QueueObject)
         assert (
@@ -3599,6 +3807,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         playable_urls.assert_not_awaited()
 
@@ -3615,6 +3825,8 @@ class TestYTSourceUnifiedExtraction:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
         assert result.duration == 180
         assert result.uploader == "Test Channel"
@@ -6051,6 +6263,8 @@ class TestFlatEntryMapper:
             query_source="search",
             **_ANALYTICS,
             user_input="take on me",
+            source_id="",
+            collection_id="",
         )
 
     def test_maps_a_plain_result(self, mock_ctx: MagicMock) -> None:
@@ -6085,6 +6299,8 @@ class TestFlatEntryMapper:
             **_ANALYTICS,
             user_input=None,
             ts=42,
+            source_id="",
+            collection_id="",
         )
         assert qobj is not None and qobj.ts == 42
 
@@ -6151,6 +6367,8 @@ class TestFlatYtSource:
                 **_ANALYTICS,
                 user_input=None,
                 flat=True,
+                source_id="",
+                collection_id="",
             )
 
         mock_extract.assert_called_once()
@@ -6201,6 +6419,8 @@ class TestFlatYtSource:
                 **_ANALYTICS,
                 user_input=None,
                 flat=True,
+                source_id="",
+                collection_id="",
             )
         mock_extract.assert_not_called()
         assert qobj.title == "Warm"
@@ -6233,6 +6453,8 @@ class TestFlatYtSource:
                 **_ANALYTICS,
                 user_input=None,
                 flat=True,
+                source_id="",
+                collection_id="",
             )
 
         assert mock_extract.call_count == 2
@@ -6263,7 +6485,11 @@ class TestFlatYtSource:
             return _fake_ytdl_data(webpage_url="https://yt.com/v=shared")
 
         kwargs: dict[str, Any] = dict(
-            query_source="search", **_ANALYTICS, user_input=None
+            query_source="search",
+            **_ANALYTICS,
+            user_input=None,
+            source_id="",
+            collection_id="",
         )
         with patch("src.youtube._run_extract", new=_slow):
             tasks = [
@@ -6309,6 +6535,8 @@ class TestFlatYtSource:
                     **_ANALYTICS,
                     user_input=None,
                     flat=True,
+                    source_id="",
+                    collection_id="",
                 )
 
     async def test_a_flat_resolved_song_still_streams(
@@ -6336,6 +6564,8 @@ class TestFlatYtSource:
                 **_ANALYTICS,
                 user_input=None,
                 flat=True,
+                source_id="",
+                collection_id="",
             )
 
         stream = _fake_ytdl_data(
@@ -6378,6 +6608,8 @@ class TestTheStreamWarmIsSharedNotAwaited:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         assert qobj.webpage_url == "https://yt.com/v=slowprobe"
@@ -6409,6 +6641,8 @@ class TestTheStreamWarmIsSharedNotAwaited:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         with patch("src.youtube._ytdlp_extract") as mock_extract:
@@ -6477,6 +6711,8 @@ class TestTheStreamWarmIsSharedNotAwaited:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input=None,
+                source_id="",
+                collection_id="",
             )
 
         prefetch = asyncio.ensure_future(YTDL.prefetch_stream(qobj, redis=fake_redis))
@@ -6656,6 +6892,8 @@ class TestSourceCacheRevalidation:
             user_input=None,
             flat=flat,
             expected_duration=expected_duration,
+            source_id="",
+            collection_id="",
         )
 
     @staticmethod
@@ -6917,6 +7155,7 @@ class TestYtPlaylistEntries:
                 query_source="youtube.com",
                 **_ANALYTICS,
                 user_input="https://www.youtube.com/playlist?list=PL1",
+                collection_id="",
             )
         return playlist.tracks
 
@@ -7035,6 +7274,7 @@ class TestMixRepeats:
                 **_ANALYTICS,
                 user_input=url,
                 redis=redis,
+                collection_id="",
             )
         return playlist.tracks
 
@@ -7072,6 +7312,7 @@ class TestMixRepeats:
                 **_ANALYTICS,
                 user_input=url,
                 redis=fake_redis,
+                collection_id="",
             )
         extract.assert_not_called()
         assert self._urls(again.tracks) == ["a", "b"]
@@ -7228,6 +7469,7 @@ class TestPlaylistCache:
             **ask,
             user_input=url,
             redis=redis,
+            collection_id="",
         )
 
     async def _fetch(
@@ -7422,6 +7664,7 @@ class TestPlaylistCache:
                 queue_position=7,
                 user_input="the second paste",
                 redis=fake_redis,
+                collection_id="",
             )
 
         assert [q.requester for q in second.tracks] == [mock_author, mock_author]
@@ -8143,6 +8386,8 @@ class TestTheFlatMapperDeclinesWhatItCannotDescribe:
             query_source="search",
             **_ANALYTICS,
             user_input=None,
+            source_id="",
+            collection_id="",
         )
 
     def test_a_titleless_entry_declines(self, mock_author: MagicMock) -> None:
@@ -8468,6 +8713,7 @@ class TestYtPlaylistProgress:
                 queue_position=0,
                 user_input="https://www.youtube.com/playlist?list=PLkeymatch",
                 on_progress=lambda done, total: seen.append((done, total)),
+                collection_id="",
             )
 
         assert seen == [(7, 100)]
@@ -8632,6 +8878,7 @@ class TestYtPlaylistProgress:
                 queued_at=0.0,
                 queue_position=0,
                 user_input="https://www.youtube.com/playlist?list=PL1",
+                collection_id="",
             )
 
         opts = extract.call_args.args[1].opts
@@ -8657,6 +8904,7 @@ class TestYtPlaylistProgress:
                 queue_position=0,
                 user_input="https://www.youtube.com/playlist?list=PL1",
                 on_progress=lambda d, t: seen.append((d, t)),
+                collection_id="",
             )
 
         assert seen == [(0, 1671), (25, None)]

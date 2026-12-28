@@ -11,6 +11,8 @@ from typing import Optional, Union
 
 import discord
 
+from src.sources import played_id_of
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NpHostRef:
@@ -49,7 +51,7 @@ class SearchAsk:
 
 
 # slots: a 10,000-track Spotify playlist holds one of these per track while its
-# searches wait to resolve — 216 B each by sys.getsizeof on this interpreter,
+# searches wait to resolve — 232 B each by sys.getsizeof on this interpreter,
 # against 344 B for the same instance carrying a __dict__. Keep the class off
 # asdict (it deep-copies requester), vars (it raises) and any pickle path.
 # eq=False: an item is one ask, so it compares and hashes by identity — two asks
@@ -128,9 +130,23 @@ class QueueObject:
     # The search this item resolved through, when `user_input` cannot rebuild it.
     # Set by YTDL.yt_source for a Spotify-shaped ask; None on everything else.
     resolved_from: Optional[SearchAsk] = None
+    # What the ask NAMED, stamped once at enqueue from the parse of what the user
+    # typed: the one item a link points at, and the collection a link -play
+    # expanded into many items. "" = a search, or a link naming neither. Nothing
+    # derives these later — a resolved URL cannot rebuild what was asked for.
+    # See docs/ARCHITECTURE.md#source-identity.
+    source_id: str = ""
+    collection_id: str = ""
 
     @property
     def unresolved(self) -> bool:
         """True while this item is a search: nothing may stream it, and its Redis
         entry carries the term under `ytsearch`."""
         return bool(self.search)
+
+    @property
+    def played_id(self) -> str:
+        """The id this item PLAYS as, read from its resolved URL rather than
+        stored. It differs from `source_id` whenever the ask was a search, a
+        Spotify link or a short link, and is "" until the resolve lands."""
+        return played_id_of(self.webpage_url)

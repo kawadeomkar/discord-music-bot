@@ -27,6 +27,7 @@ from src.recovery import (
     cold_start_left_something_playable,
     join_succeeded,
 )
+from src.sources import played_id_of
 from src.util import background_typing, notice_embed, refund_cooldown
 
 if TYPE_CHECKING:
@@ -95,6 +96,7 @@ def replay_item(
         requester=requester,
         # What a `-play <link>` of it stores, so `-remove <link>` takes it back out.
         user_input=entry.webpage_url,
+        source_id=played_id_of(entry.webpage_url),
         duration=entry.duration_secs or None,
         uploader=entry.uploader or None,
         thumbnail=entry.thumbnail or None,

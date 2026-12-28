@@ -10,10 +10,12 @@ because nothing outside this pipeline constructs them.
 
 import asyncio
 import contextlib
+import re
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
+    Final,
     Optional,
     Self,
     TypeGuard,
@@ -382,6 +384,25 @@ def collection_note(
     )
 
 
+# A walk row's own link, which the Web API gives as the canonical track URL.
+# Matched here rather than parsed: this runs once per track, and a 10,000-track
+# album is one unyielded pass (docs/ARCHITECTURE.md#source-identity).
+_SPOTIFY_TRACK_URL: Final = re.compile(
+    r"https://open\.spotify\.com/track/([A-Za-z0-9]+)(?:[?#].*)?"
+)
+
+
+def _spotify_track_id(url: Optional[str]) -> str:
+    """The track id inside a walk row's own Spotify link — "" when the walk gave no
+    link, or gave one in any other shape: one odd row must not fail the whole
+    enqueue, and a track without an id is still removable by its collection link.
+    The link is already cached with the row, so nothing asks Spotify again."""
+    if not url:
+        return ""
+    match = _SPOTIFY_TRACK_URL.fullmatch(url)
+    return match.group(1) if match else ""
+
+
 async def _searches_for(
     titles: Sequence[str],
     *,
@@ -389,13 +410,16 @@ async def _searches_for(
     queued_at: float,
     queue_position: int,
     origin: str,
+    collection_id: str,
     rows: Sequence[SpotifyTrack] = (),
 ) -> list[QueueObject]:
     """A Spotify collection's titles as queue items still to resolve, yielding the
     loop every chunk so 10,000 of them do not hold it. Positions count on from
     `queue_position` across chunks, as they would in one pass. The Spotify token, the
-    pasted collection link and the requester are set here, the last point that
-    knows where these came from.
+    pasted collection link, the requester and both ids are set here, the last point
+    that knows where these came from: a track's id comes off the link its own row
+    carries, and a row without one (a local file) stamps "" and is removable by the
+    collection link alone.
 
     `rows` is the walk's display rows, one per title, which is what a listing shows
     until the search resolves; a set that does not pair up is dropped whole, because
@@ -439,6 +463,8 @@ async def _searches_for(
                 isrc=row.isrc if row else None,
                 queued_at=queued_at,
                 queue_position=queue_position + offset,
+                source_id=_spotify_track_id(row.url) if row else "",
+                collection_id=collection_id,
             )
         )
     return tracks
@@ -626,6 +652,7 @@ async def queue_source(
             queue_position=queue_position,
             origin=origin,
             rows=playlist.tracks,
+            collection_id=source.collection_id,
         )
         return ResolvedPlaylist.from_spotify(playlist, searches, link=source.url)
     if isinstance(source, YTSource) and source.type is SourceType.PLAYLIST:
@@ -638,6 +665,7 @@ async def queue_source(
             queued_at=queued_at,
             queue_position=queue_position,
             user_input=origin,
+            collection_id=source.collection_id,
             redis=cog.redis,
             on_progress=on_progress,
             pool_slot=pool_slot,
@@ -678,6 +706,10 @@ async def queue_source(
         search,
         ts=ts,
         redis=cog.redis,
+        # The parse's ids, not the result's: a Spotify link resolves to a YouTube
+        # URL, and what -remove has to match is the link that was typed.
+        source_id=source.source_id,
+        collection_id=source.collection_id,
         query_source=query_source_of(source),
         queued_at=queued_at,
         queue_position=queue_position,
@@ -948,6 +980,7 @@ async def _resolve_interjection_source(
             queue_position=0,
             origin=origin,
             rows=playlist.tracks,
+            collection_id=source.collection_id,
         )
         # The head takes the full path — it has to be playable to interrupt
         # with. The rest stay searches, resolved at dequeue.
@@ -959,6 +992,8 @@ async def _resolve_interjection_source(
             queued_at=queued_at,
             queue_position=0,
             user_input=origin,
+            source_id=tracks[0].source_id,
+            collection_id=tracks[0].collection_id,
             pool_slot=pool_slot,
             isrc=tracks[0].isrc,
             expected_duration=tracks[0].duration,
@@ -972,6 +1007,7 @@ async def _resolve_interjection_source(
             queued_at=queued_at,
             queue_position=0,
             user_input=origin,
+            collection_id=source.collection_id,
             redis=cog.redis,
             on_progress=on_progress,
             pool_slot=pool_slot,
@@ -1033,6 +1069,10 @@ async def interject_flow(
     rejected offset leaves the current song playing.
     """
     source = parse_input(url)
+    # The same stamp `-play`'s other entry point makes, for the same reason: an
+    # interjection is in flight for as long as any request, and a removal scores
+    # it off this parse rather than re-parsing the query.
+    req.source = source
     if start_offset is not None:
         refusal = start_offset_refusal(source)
         if refusal is not None:
