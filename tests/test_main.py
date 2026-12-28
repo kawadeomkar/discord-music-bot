@@ -536,6 +536,34 @@ class TestClose:
 
         shutdown.assert_called_once()
 
+    async def test_closes_the_short_link_session(self, app: MusicBotApp) -> None:
+        """Like the probe session, it lives for the process, and close() is the only
+        thing that releases it and latches it closed."""
+        import src.short_links as short_links
+
+        session = short_links._get_session()
+        app._redis_pool = None
+        with patch.object(commands.AutoShardedBot, "close", new=AsyncMock()):
+            await app.close()
+
+        assert session.closed
+        assert short_links._session is None
+        assert short_links._session_closed
+
+    async def test_a_failing_short_link_close_does_not_skip_telemetry(
+        self, app: MusicBotApp
+    ) -> None:
+        app._redis_pool = None
+        with patch(
+            "src.short_links.close_session",
+            new=AsyncMock(side_effect=OSError("already gone")),
+        ):
+            with patch("src.telemetry.shutdown_telemetry") as shutdown:
+                with patch.object(commands.AutoShardedBot, "close", new=AsyncMock()):
+                    await app.close()  # must not raise
+
+        shutdown.assert_called_once()
+
     async def test_a_failing_chart_pool_close_does_not_cost_the_span_flush(
         self, app: MusicBotApp
     ) -> None:
