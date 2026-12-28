@@ -293,9 +293,9 @@ graph TD
 | `QueueObject` | `queue_item.py` | Frozen, slotted, keyword-only dataclass, compared and hashed by identity (`eq=False`): `webpage_url`, `title`, `requester`, `ts` (seek secs), `user_input`, `duration`, `uploader`, `thumbnail`, `persisted` (False only for the crash-recovered current song), `search` (the `ytsearch:` term while the item is unresolved — [one queue item](#one-queue-item)) |
 | `NpCard` | `queue_item.py` | Frozen, slotted, keyword-only dataclass: `message_id`, `channel_id` (from `message.channel.id`, never the home channel), `dedicated` — the authorization for the by-id delete — and a runtime-only `host_ref` (`NpHostRef`: the `Message` and its own embeds, the only thing that can strip-edit a response host). None on an item with nothing to clean up |
 | `YTDL` | `youtube.py` | `FFmpegOpusAudio` subclass with full song metadata; holds the `QueueObject` it plays (`queued`) and answers the ask off it ([the ask a playing song holds](#the-ask-a-playing-song-holds)); counts its own `read()` calls → `elapsed_secs`/`position_secs`; the object passed to `voice_client.play()` |
-| `YTSource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `url`, `ytsearch`, `ts`, `process`, `type` (`YTType.TRACK`/`PLAYLIST`), `list_id`, `index` (the playlist's 1-based start position) and `video_id` (the link's `v=`, kept only to tell whether `ts` belongs to the queued head) — a parse result, never a queue item |
-| `SpotifySource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `type` (`SpotifyType.TRACK`/`PLAYLIST`/`ALBUM`), `id`; `url` is the canonical open.spotify.com link |
-| `SoundcloudSource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `url` |
+| `YTSource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `url`, `ytsearch`, `ts`, `process`, `type` (`SourceType.TRACK`/`PLAYLIST`), `index` (the playlist's 1-based start position), and `source_id`/`collection_id` — a parse result, never a queue item. The two ids are [the parse's identity](#source-identity), and `source_id` also tells whether `ts` belongs to the queued head. |
+| `SpotifySource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `type` (`SourceType.TRACK`/`PLAYLIST`/`ALBUM`), `id`; `url` is the canonical open.spotify.com link, and `source_id`/`collection_id` are properties over the two of them. |
+| `SoundcloudSource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `url`; `source_id` is a property read from its path. |
 | `GuildQueue` | `guild_queue.py` | Queue domain class; every live item is a `QueueObject`, resolved or not ([one queue item](#one-queue-item)) |
 | `SongQueueEntry` | `guild_state.py` | The at-rest queue entry (`"qobj"`), one shape for every item. It carries `search`, the term an unresolved item resolves through — `ytsearch` on the wire only when non-empty, so a resolved entry's bytes are unchanged — and `GuildQueue._rehydrate` restores such an item unresolved. A resolved Spotify item's `resolved_from` (the search it came from) rides flat as `resolved_term` / `resolved_isrc` / `resolved_secs`, likewise only when set. It also carries the interjection fields `interjected` / `is_resume` / `start_paused`, the play's start `played_at`, the `np_message_id` / `np_channel_id` / `np_dedicated` pointer a resume tail disposes its fragment's card by, the ask-time analytics `queued_at` / `queue_position` (the item's own two fields, flat on the wire too), the parse-time `query_source`, and `user_input` — what the user typed, which `-remove` matches on. For an unresolved Spotify-playlist track that field is the **only** surviving record of the playlist link: its `ytsearch` is a title the expansion generated, and the YouTube URL it resolves to names neither. `GuildQueue._rehydrate` makes a user of `requester_id` at restore — this guild's member, else the bot's user cache (a member who left keeps their plays), else the caller's fallback requester, else `guild.owner`, else the entry is dropped |
 | `GuildStateData` / `NowPlayingData` / `GuildPlaybackSnapshot` | `guild_state.py` | Typed snapshots of the state hash, now-playing hash, and the full restore read |
@@ -359,7 +359,7 @@ Every command that touches playback is gated by `@commands.before_invoke(validat
 | YouTube short URL | `https://youtu.be/...` | `YTSource(process=False)` |
 | YouTube URL with timestamp | `?t=120` | `YTSource(ts=120)` → seeks via FFmpeg `-ss` |
 | `--timestamp` / `-ts` flag | `-p -ts 1:32 <url\|search>` | A leading option, taken off by `split_play_args` before `parse_input` sees it, so the origin `-remove` matches on is the song alone. `parse_start_offset` accepts the clock form (`1:32`, `2:04:30`) on top of everything `t=` takes — a second parser, so widening the flag cannot change what a pasted `?t=` means. Applied in `queue_source`, and the only start offset a search, a Spotify track or a SoundCloud link can carry. Beats the link's own `t=` (`effective_start_offset`), is refused at or past the resolved song's duration, and is refused for a collection that names no track (`start_offset_refusal`) |
-| YouTube playlist URL | `.../playlist?list=...`, or any `watch?v=…&list=…` | `YTSource(type=PLAYLIST, list_id=...)` → `YTDL.yt_playlist` (flat extraction) → N `QueueObject`s. `_YTDL_PLAYLIST_OPTS` uses `extract_flat="in_playlist"`, not `True`: a watch URL resolves to a `url_result` pointing at the playlist, and `True` stops at it with no entries |
+| YouTube playlist URL | `.../playlist?list=...`, or any `watch?v=…&list=…` | `YTSource(type=PLAYLIST, collection_id=...)` → `YTDL.yt_playlist` (flat extraction) → N `QueueObject`s. `_YTDL_PLAYLIST_OPTS` uses `extract_flat="in_playlist"`, not `True`: a watch URL resolves to a `url_result` pointing at the playlist, and `True` stops at it with no entries |
 | …carrying `&index=N` | `watch?v=…&list=…&index=4` | 1-based start position — `_apply_playlist_index` drops the N−1 tracks ahead of it. N past the end raises `PlaylistIndexError`, whose `user_message` names both the requested index and the real length (rendered by `_command_error`, like the yt-dlp user-facing errors) rather than enqueueing nothing. `--now` starts the playlist at that track instead of the first. A `t=` on the same link — or a `--timestamp` beside it — applies to the queued head only when it is the `v=` video (`_apply_playlist_timestamp`), since one offset cannot belong to N tracks |
 | YouTube search string | `never gonna give you up` | `YTSource(ytsearch="ytsearch:...", process=True)` → `yt_source(flat=True)` for an ordinary placement: one search POST for identity, the stream URL extracted later by the enqueue prefetch |
 | Spotify track URL | `https://open.spotify.com/track/...` | `SpotifySource(type=TRACK)` → `Spotify.track()` → YouTube search |
@@ -768,7 +768,7 @@ flowchart TD
     IsLink -->|No| YTS_S["YTSource(ytsearch='ytsearch:...', process=True)"]
     IsLink -->|Yes| Host
     Host -->|"youtube.com, youtu.be"| IsPL
-    IsPL -->|Yes| YTPL["YTSource(type=PLAYLIST, list_id=...)"]
+    IsPL -->|Yes| YTPL["YTSource(type=PLAYLIST, collection_id=...)"]
     IsPL -->|"No (?t= honored)"| YTS["YTSource(url=..., ts=..., process=False)"]
     Host -->|"open. / play. / spotify.com"| SPKind
     SPKind -->|track| SPS_T["SpotifySource(type=TRACK, id=...)"]
@@ -811,6 +811,43 @@ What counts as a link:
 **One verdict.** `is_link` answers for `_source_cache_key`, whose key keeps a link's case
 because YouTube ids are case-sensitive, and for `-remove`'s fold. Neither can call a token
 a link that `-play` searched for, or the reverse.
+
+#### Source identity
+
+Every parse carries two ids, each `""` when the link names none: `source_id`, the one item
+it points at, and `collection_id`, the list `-play` expands it into. `YTSource` stores both;
+`SpotifySource` and `SoundcloudSource` derive them as properties from what they already
+store. Identity follows the route, so a link that queues one song never carries a
+collection, whatever its query holds.
+
+| Link | `source_id` | `collection_id` |
+|---|---|---|
+| YouTube, routed YouTube | the first `v`, or the path id of `youtu.be`, `/shorts/`, `/live/`, `/embed/`, `/v/`, `/e/` | the first `list`, when it is 2–64 id characters |
+| a YouTube host routed OTHER (`m.`, `music.`, `youtube-nocookie.com`, `youtubekids.com`) | the video id, read the same way | `""`: the link queues one song |
+| Spotify | a track's id | a playlist's id |
+| SoundCloud | `user/slug`, or `user/sets/slug` for a set, lowercased, without a private link's `s-` token | `""`: a set queues only its first track |
+| `m.soundcloud.com`, routed OTHER | the SoundCloud id, read the same way | `""` |
+| any other site | the page: host without `www.`, path without a trailing `/`, the query sorted and without tracking keys, no scheme or fragment | `""` |
+| a search | `""` | `""` |
+
+The rules that keep an id honest:
+
+- **A YouTube video id is exactly 11 characters.** yt-dlp plays the first 11 of a longer
+  `v`, but that is not what the link names. `embed/videoseries` and `embed/live_stream` are
+  11 characters and neither is a video.
+- **The first `v` and the first `list` win**, because they are what yt-dlp plays and
+  expands, and what `_playlist_cache_key` reads. The playlist route follows `collection_id`:
+  a `list` that is not a list id queues the video alone.
+- **Case.** YouTube and Spotify ids are case-sensitive and keep their case; SoundCloud
+  resolves paths case-insensitively, so its ids are lowercased; another site's path keeps
+  its case.
+- **Tracking keys.** For other sites only `utm_*`, `si`, `fbclid`, `gclid`, `igsh`, `ref`,
+  `is_from_webapp` and `sender_device` are dropped. Anything else can be access rather than
+  noise, like Vimeo's `h=`.
+
+`test_yt_dlp_reads_the_same_video_id` compares the video id with `YoutubeIE.get_temp_id` on
+canonical links only. A disagreement is an xfail rather than a failure, since a yt-dlp bump
+is usually urgent and an id read differently need not change what plays.
 
 Spotify sources are converted to YouTube searches before any audio work:
 
