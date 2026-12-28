@@ -1,5 +1,5 @@
 [tool.poetry]
-version = "2.60.0"
+version = "2.60.1"
 requires-poetry = '>=2.0'
 
 packages = [
@@ -52,7 +52,7 @@ matplotlib = { version = "^3.11", optional = true }
 #
 # `--only=` is unaffected by this flag — it selects groups explicitly — so the
 # Dockerfile stages and CI's composite action keep resolving exactly as before.
-tzdata = "^2026.5"
+tzdata = "^2026.6"
 
 # One extra, named by every install path that wants charts. The runtime image is
 # published in both shapes (`:<tag>` with, `:<tag>-slim` without); the test image and
@@ -64,7 +64,7 @@ charts = ["matplotlib"]
 optional = true
 
 [tool.poetry.group.test.dependencies]
-pytest = ">=9.0.3,<10"
+pytest = ">=9.2.0,<10"
 pytest-asyncio = ">=0.25"
 # Floor is 2.36, not 2.26: that is where fakeredis models the Redis-7 deleted-ID
 # list, so XAUTOCLAIM over a trimmed-but-pending entry hands back the (id, {})
@@ -119,7 +119,7 @@ pyright = { version = "1.1.414", extras = ["nodejs"] }
 # ruff from its own isolated environment. Under a caret range any `poetry update`
 # moved this side silently and the hook then formatted to a different version
 # than `just lint` and CI checked. Bump both in the same commit.
-ruff = "0.17.6"
+ruff = "0.17.8"
 pre-commit = "^4.6.2"
 
 [tool.poetry.group.dev]
