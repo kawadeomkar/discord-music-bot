@@ -17,6 +17,7 @@ from src.guild_queue import (
 )
 from src.musicplayer import MusicPlayer
 from src.play_placement import PlayRequest, play_key
+from src.short_links import Outcome, UnresolvedShortLinkError, resolve_needle
 from src.sources import URLSource, unquote_argument, youtube_playlist_url
 from src.util import (
     ECHO_ROW_MAX,
@@ -142,9 +143,13 @@ def _blocked_line(outcome: RemoveOutcome) -> str:
     return ""
 
 
-def _no_match_line(needle: RemoveNeedle) -> str:
+def _no_match_line(needle: RemoveNeedle, short: Optional[Outcome] = None) -> str:
     """Why nothing went, in terms of what was looked for: a link says what it
     named, and a search says it matched no ask."""
+    if short is not None and short is not Outcome.RESOLVED:
+        # A short link that led nowhere names nothing to match by id; only a
+        # re-paste of it could have matched, and it did not.
+        return UnresolvedShortLinkError(short).user_message
     if needle.kind is URLSource.SEARCH:
         return f"No queued song was asked for with: {echo(needle.text)}"
     if needle.noun and not needle.source_id:
@@ -157,6 +162,7 @@ def _record(
     tier: Optional[RemoveMode],
     outcome: Optional[RemoveOutcome],
     dropped: list[PlayRequest],
+    short: Optional[Outcome] = None,
 ) -> None:
     """One span and one log line per removal. `unstamped` is what says when the
     entries queued before the identity fields existed are finally gone."""
@@ -166,6 +172,7 @@ def _record(
         "remove.tier": tier.value if tier is not None else "none",
         "remove.count": len(removed),
         "remove.needle_kind": needle.kind.value,
+        "remove.short_link": short.value if short is not None else "none",
         "remove.unstamped_hits": unstamped,
         "remove.inflight_dropped": len(dropped),
         "remove.blocked": (
@@ -205,7 +212,11 @@ async def run(
         return
     # Unquoted like -play's own argument: discord.py hands a quoted search through
     # with its quotes, and `-remove "some song"` has to reach what -play queued.
-    parsed = remove_matcher(unquote_argument(needle))
+    text = unquote_argument(needle)
+    # The last await before the score: a short link is resolved once, and its ids
+    # are what the needle names. ORIGIN still compares the text as typed.
+    target, short = await resolve_needle(text, redis=cog.redis)
+    parsed = remove_matcher(text, target=target)
     key = play_key(ctx)
 
     def ask_tier(request: PlayRequest) -> Optional[RemoveMode]:
@@ -229,18 +240,18 @@ async def run(
         )
 
     if tier is None:
-        _record(parsed, None, None, [])
-        await send_embed(ctx, "", _no_match_line(parsed), discord.Color.red())
+        _record(parsed, None, None, [], short)
+        await send_embed(ctx, "", _no_match_line(parsed, short), discord.Color.red())
         return
     outcome = await mp.queue_remove(parsed, tier)
-    _record(parsed, tier, outcome, dropped)
+    _record(parsed, tier, outcome, dropped, short)
     positions = outcome.positions
     if not positions:
         stopped = (
             f"Stopped {len(dropped)} {pluralize(len(dropped), 'request')} that "
             f"{pluralize(len(dropped), 'was', 'were')} still loading."
             if dropped
-            else _no_match_line(parsed)
+            else _no_match_line(parsed, short)
         )
         await send_embed(
             ctx,

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 
-from src import play_pipeline
+from src import play_pipeline, sources
 from src.queue_item import QueueObject
 from src.config import SpotifyStatus
 from src.musicbot import MusicBot, SpotifyDisabledError
@@ -3596,7 +3596,7 @@ class TestSearchesForAPlaylist:
         parse and a log line on every row of a 10,000-track walk, inside a pass
         that yields once a chunk."""
         monkeypatch.setattr(
-            play_pipeline,
+            sources,
             "parse_input",
             MagicMock(side_effect=AssertionError("parsed a walk row")),
         )

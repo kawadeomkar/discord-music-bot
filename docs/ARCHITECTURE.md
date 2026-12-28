@@ -945,6 +945,79 @@ apart needs an identity per paste on each queue item.
 canonical links only. A disagreement is an xfail rather than a failure, since a yt-dlp bump
 is usually urgent and an id read differently need not change what plays.
 
+#### Short links
+
+`-play` reads a `spotify.link`, `spotify.app.link` or `on.soundcloud.com` link as the link
+it stands for. `short_links.resolve_input` wraps `parse_input` at its two call sites
+(`commands/play.py` and `play_pipeline.interject_flow`), both before any voice join or
+interruption: when the parse is one of those hosts with a lone code for a path, the code is
+resolved and the target is parsed as if it had been typed. The ask's `user_input` keeps the
+short link as typed, so a re-paste still matches at ORIGIN; the source, and so
+`query_source`, come from the target. Stored strings never resolve: no queued item, cache
+entry or history row reaches the network.
+
+Resolving one fetches a URL a user supplied, so each constraint is part of the feature:
+
+| Short host | Accepted `Location` host |
+|---|---|
+| `spotify.link`, `spotify.app.link` | `open.spotify.com` |
+| `on.soundcloud.com` | `soundcloud.com`, `m.soundcloud.com` |
+
+- **Allowlist.** An exact match on the host the parser lowercased. No other host is ever
+  requested.
+- **Target.** Always `https://<host>/<code>`, rebuilt from the parse. The path must be one
+  segment of 1–32 letters and digits; the input's scheme, port, userinfo and query are never
+  used.
+- **One request.** `allow_redirects=False`, a fixed non-browser user agent (a browser one
+  gets `spotify.app.link`'s HTML page with the target inside a script), 3 s total, the body
+  never read.
+- **Session.** Its own `aiohttp.ClientSession` with `DummyCookieJar`, for the stream-probe
+  session's reason. `MusicBotApp.close()` closes it as a guarded step, and like the probe
+  session it is never rebuilt after that.
+- **What resolves.** Only a 301, 302, 303, 307 or 308 whose `Location` is at most 2,048
+  characters and is an `https` link, with a path, no port, no userinfo and no whitespace
+  or control character, to that shortener's accepted host — matched on the whole host, so
+  a registrable neighbour like `notopen.spotify.com` is not one. The path and the
+  whitespace are part of the test because a target with no path, or with a space in it,
+  is not a link to `parse_input`, which answers with a YouTube SEARCH for the text: that
+  would play an unrelated video and cache it as resolved for a day. Anything else is
+  **dead**, including the 200 with no target that about half of sampled `spotify.link`
+  codes return. A timeout, a network error, a 429 or a 5xx is
+  **failed**: there was no answer to judge.
+- **Concurrency.** A process-wide semaphore, `SHORT_LINK_CONCURRENCY` wide (4), rebuilt when
+  the running loop changes, so a pasted burst cannot fan out into a burst of requests. One
+  budget — twice `SHORT_LINK_TIMEOUT_SECS` (3s), read per request — covers the wait for a
+  slot AND the request, because the caller is holding a `-play` open with nothing on screen
+  but a typing indicator, and only the request used to be bounded. Both are
+  `-settings bot` knobs; the semaphore cannot be resized, so its spec says "after a restart".
+- **Cache.** `shortlink:v1:{host}/{code}` holds the target for 24 h, a dead marker for 1 h,
+  and a **refused** marker for 1 min when the shortener itself said no (429 or 5xx): that is
+  the one answer meaning stop asking, and without it a re-paste re-asks at the gate's full
+  rate. An answerless failure — a timeout, a network error — is still never written, so one
+  blip cannot break a working link. A stored target is re-checked against the accepted set
+  before it is used, so narrowing that set takes effect at once rather than a day later. The
+  code keeps its case and the query never reaches the key. With no Redis, every resolve is a
+  request.
+
+`-remove` resolves one too, through `resolve_needle`, which answers with the target's PARSE
+rather than a source to play: the needle's ids come from what the link leads to while its
+text stays what was typed, so the tiers reach the song and ORIGIN still reaches the paste
+that queued it ([Remove matching](#remove-matching)). A code that leads nowhere names
+nothing to match by id, and the reply says whether it was dead or unanswered; the span
+carries `remove.short_link`.
+
+When a code does not resolve, an `on.soundcloud.com` link is parsed as typed and handed to
+yt-dlp, whose SoundCloud extractor follows the redirect itself. A Spotify short link fails
+the command with `UnresolvedShortLinkError`, since yt-dlp cannot play Spotify; its
+`user_message` says whether the link led nowhere or the request did not complete. A target
+that is itself refused, an artist page say, fails as that link typed in full would.
+
+Telemetry: a `shortlink.resolve` span carrying `shortlink.host`, `shortlink.status` (0 when
+no answer arrived, and on a cache hit), `shortlink.cached`, `shortlink.outcome`
+(`resolved`, `dead`, `failed`) and, when a redirect named a host the accepted set does not
+take, `shortlink.rejected_host` — otherwise a shortener moving where it points reads only as
+"short links stopped working".
+
 Spotify sources are converted to YouTube searches before any audio work:
 
 - **Track**: `Spotify.track(id)` → a `SpotifyTrack` → `YTDL.yt_source()`, which resolves
@@ -1857,7 +1930,7 @@ sequenceDiagram
     MusicBot->>Redis: store.clear_connection() + refresh_ttl()
 ```
 
-`clear_connection()` distinguishes intentional stop from a crash (the Redis queue list is intentionally left intact — only the channel IDs and now-playing state are cleared). On process shutdown, `MusicBotApp.close()` tears down in order: drainer `stop()` (cancel, then one bounded final-drain attempt so a healthy Postgres receives whatever is buffered; never raises, even for an already-crashed task) → `PostgresHistoryArchive.close()` → Redis pool drain → `super().close()` → `ytdlp_pool.aclose()` → `close_probe_session()` → `shutdown_telemetry()` (a blocking force-flush, run in an executor). Every step is guarded individually, so no failure can skip a later one. Anything left in the outbox simply drains on next start.
+`clear_connection()` distinguishes intentional stop from a crash (the Redis queue list is intentionally left intact — only the channel IDs and now-playing state are cleared). On process shutdown, `MusicBotApp.close()` tears down the archive tier, the Redis pool, the yt-dlp pool, the chart pool, the two long-lived HTTP sessions and the span flush, in that order — the step list lives in `.claude/rules/lifecycle.md`, beside the code that owns it, rather than twice. The drainer's leg is the one worth naming here: it cancels, then makes one bounded final-drain attempt so a healthy Postgres receives whatever is buffered, and never raises, even for an already-crashed task. Every step is guarded individually, so no failure can skip a later one. Anything left in the outbox simply drains on next start.
 
 ---
 
@@ -1910,6 +1983,7 @@ All guild keys are prefixed `guild:{guild_id}:`. `GUILD_TTL = 86400` (24 h idle 
 | `ytdl:loudness:v1:{webpage_url}` | String | `{i, peak}` — one song's integrated loudness and SAMPLE peak, in LUFS and dBFS, written only by a server running `loudness normalize`. `{unmeasured: true}` instead when the scan produced no level. Evictable: losing it costs one re-scan ([Loudness normalization](#loudness-normalization)) | 30 days; 1 hour for `unmeasured` |
 | `ytdl:stream:{webpage_url}` | String | JSON dict stripped to `_STREAM_CACHE_FIELDS`: identity and display (`url`, `webpage_url`, `title`, `uploader`, `uploader_url`, `upload_date`, `thumbnail`, `description`, `duration`, `tags`, `view_count`, `like_count`, `dislike_count`), audio shape (`abr`, `asr`, `acodec`), serve attribution (`format_id`, `protocol`, `vcodec`), and `audio_candidates` — the mined fallback ladder, 1.28 KB/rung measured, taking an entry from 4.66 KB to 8.49 KB of payload and 5.22 KB to 10.34 KB resident (it crosses jemalloc's 8192 size class) | `expire − now − 1800s`; not written if < 60 s |
 | `ytdl:source:{normalized search}` | String | `(webpage_url, title)` resolution of a search query | 24 h |
+| `shortlink:v1:{host}/{code}` | String | orjson `{"target": <link>}` for a resolved [short link](#short-links), or `{"target": null}` for a dead one. A failed resolve is never written. TTL'd, so eviction-safe | 24 h resolved, 1 h dead |
 | `spotify:track:{id}` | String | `"Title Artist"` search string | 24 h |
 | `spotify:playlist:v4:{id}` | String | JSON object: `titles` (the kept tracks' search strings), `tracks` (one `[name, artists, duration_secs, url]` display row per title, index-aligned with `titles`), `name`, `duration_secs`, `duration_partial`, `unavailable`. Written only by a complete walk | 1 h (user-editable) |
 | `spotify:album_tracks:v2:{id}` | String | The playlist object's shape, `tracks` included, plus `artists` and `thumbnail`. Written only by a non-empty walk that counted exactly the album's `total` | 24 h |

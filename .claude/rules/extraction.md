@@ -4,7 +4,8 @@ paths:
   - "src/ytdlp_pool.py"
   - "src/sources.py"
   - "src/spotify.py"
-  - "tests/test_{youtube,ytdlp_pool,sources,spotify}.py"
+  - "src/short_links.py"
+  - "tests/test_{youtube,ytdlp_pool,sources,spotify,short_links}.py"
 ---
 
 # Extraction: the yt-dlp pool, client strategy, stream healing and Spotify

@@ -355,6 +355,7 @@ class MusicBotApp(commands.AutoShardedBot):
         loop = asyncio.get_running_loop()
         # Awaited directly: each aclose() owns its off-loop join and bounds the wait.
         from src.chart_pool import chart_pool
+        from src.short_links import close_session as close_short_link_session
         from src.youtube import close_probe_session, ytdlp_pool
 
         try:
@@ -370,6 +371,10 @@ class MusicBotApp(commands.AutoShardedBot):
             await close_probe_session()
         except Exception as e:
             log.warning(f"stream-probe session shutdown failed: {e}")
+        try:
+            await close_short_link_session()
+        except Exception as e:
+            log.warning(f"short-link session shutdown failed: {e}")
         # Exception, not BaseException, above: a second Ctrl-C abandons the rest,
         # which is what it asks for. shutdown_telemetry blocks up to 30s.
         from src.telemetry import shutdown_telemetry

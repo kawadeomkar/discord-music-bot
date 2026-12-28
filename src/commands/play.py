@@ -35,11 +35,11 @@ from src.recovery import (
     cold_start_left_something_playable,
     join_succeeded,
 )
+from src.short_links import resolve_input
 from src.sources import (
     SoundcloudSource,
     SpotifySource,
     YTSource,
-    parse_input,
     timestamp_warning,
     unquote_argument,
 )
@@ -213,7 +213,7 @@ async def _run_placed(
                     require_paused=True,
                 )
 
-        source = parse_input(url)
+        source = await resolve_input(url, redis=cog.redis)
         # Before the resolve: -remove reads it off the in-flight request and never
         # parses `query` itself.
         req.source = source
