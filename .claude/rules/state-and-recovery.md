@@ -142,7 +142,10 @@ on_ready (cold start / session loss; NOT WebSocket resume; skipped when redis is
 The closed loop that makes this work: `SongQueueEntry.from_song → HSET state (start
 transaction) → crash → from_crashed_state → re-queue`. The state hash holds that entry as
 one blob (`current_song`) and nowhere else; `_now_playing_state_mapping` is the single
-signature enforcing the identity, and `_parked_song` is the single reader.
+signature enforcing the identity, and `_parked_song` is the single reader. The park
+goes when the song stops, or the next restart plays that song again: the loop deletes it
+before its prefetch await, and `interject` in the MULTI that pushes the resume tail
+(`put_front(..., unpark=True)`). See `docs/ARCHITECTURE.md#the-parked-song`.
 
 **Clearing that state hands the only copy to memory**, which is why
 `MusicPlayer.repark_crashed_head()` exists. `_restore_state` HDELs `current_song` the

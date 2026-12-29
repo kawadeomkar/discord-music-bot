@@ -187,6 +187,8 @@ class Redis:
                 pairs[args[1]] = args[2]
             for field, value in pairs.items():
                 self.state[str(field).encode()] = str(value).encode()
+            if PARKED.decode() in map(str, pairs):
+                self.world.started = True
         elif name == "hdel":
             for field in args[1:]:
                 self.state.pop(str(field).encode(), None)
@@ -254,6 +256,8 @@ class Voice(discord.VoiceClient):
         self.song, self.after, self.paused = source, after, False
         self.stopped = False
         self.world.plays[label(source.queued)] += 1
+        self.world.waited = False
+        self.world.started = False
 
     def ended(self) -> None:
         after, self.song, self.after = self.after, None, None
@@ -304,6 +308,10 @@ class Player(musicplayer.MusicPlayer):
     """The real player. Only what talks to Discord's chat is replaced."""
 
     world: World
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.play_next = _SongWait()
 
     async def _send_now_playing(self, song: YTDL) -> None:
         await self.world.outside("Discord posts the Now Playing card", ("ok",))
@@ -398,9 +406,17 @@ def _judged(remove: Any) -> Any:
     return wrapper
 
 
-# Finding 5: the parked song outlives the play it records, so a restart resumes a
-# song that had ended, or whose rest an interjection had already queued.
+# Finding 5: a song that stops before the loop reaches play_next.wait() stays parked
+# until the loop gets there, so a restart in between plays it again.
 STALE_PARK = "the process died while Redis parked a song it owed no rest of"
+
+
+class _SongWait(asyncio.Event):
+    """play_next, recording that the loop is waiting out the song it started."""
+
+    async def wait(self) -> bool:
+        WORLD.waited = True
+        return await super().wait()
 
 
 FROZE = "the bot froze: a coroutine spins and nothing else can run"
@@ -484,6 +500,8 @@ class World:
         self.queued: collections.Counter[str] = collections.Counter()
         self.inserting: collections.Counter[str] = collections.Counter()
         self.unparked: set[str] = set()  # songs whose refused start parked nothing
+        self.waited = False  # the loop has reached play_next.wait() for the last play
+        self.started = False  # the last play's start transaction has parked it
         self.expected: list[str] = []
         self.misrestored: Optional[str] = None
         self.commands = commands  # still to be run
@@ -572,6 +590,7 @@ class World:
         process connects to voice and starts its player, as restore_guild does."""
         self._owed_across_the_crash()
         self.allowance[CRASH] -= 1
+        self.waited = self.started = False
         self.born = len(self.tasks)
         self.waiting = []
         self.inserting.clear()
@@ -602,6 +621,10 @@ class World:
         if again is not None and f"{again.queued.title} (rest of it)" in listed:
             again = None
         starting = self.mp.current_song if self.mp._song_started else None
+        if starting is not None and self.started:
+            # Its start landed, so an entry with its label is an interjection's
+            # tail, owed on its own.
+            starting = None
         if again is None and starting is not None and label(starting.queued) in listed:
             again = starting
         if again is not None and not saved[label(again.queued)]:
@@ -610,7 +633,8 @@ class World:
             again = None
         if again is not None:
             self.queued[label(again.queued)] += 1
-        if parked is not None and (again is None or label(again.queued) != parked):
+        stale = parked is not None and (again is None or label(again.queued) != parked)
+        if stale and not self.waited:
             self.triggers.add(STALE_PARK)
         unsaved = {*+self.inserting}
         unsaved |= {label(i) for i in self.queue._items if not i.persisted}
@@ -752,6 +776,8 @@ class World:
                 self.voice.stopped,
                 sorted((+self.inserting).items()),
                 sorted(self.unparked),
+                self.waited,
+                self.started,
             ),
         )
 

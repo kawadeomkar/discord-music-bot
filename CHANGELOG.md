@@ -17,6 +17,21 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.63.8 — 2026-12-29
+
+**A deploy or crash no longer plays again a song that had already stopped.**
+While a song plays, Redis records it, so a bot killed mid-song resumes it after the
+restart. The bot deleted that record only after loading the next song, so a restart in
+between played the end of the finished song again. After a `-play --now`, a restart
+before the interrupted song stopped queued that song twice: once from the record and
+once as the rest queued behind the new song. The bot now deletes the record as soon as
+the song stops, and `-play --now` deletes it in the same Redis write that queues the
+rest. A song stopped before its Now Playing card is up keeps the record until the card
+posts.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.63.4 — 2026-12-28
 
 **`-remove` no longer refuses the next song as "starting now" while another song plays.**

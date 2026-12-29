@@ -271,6 +271,33 @@ def _entry(n: int = 1) -> SongQueueEntry:
     )
 
 
+async def _park_a_song(fake_redis: aioredis.Redis, store: GuildRedisStore) -> None:
+    """A song parked mid-play: its blob and position in the state hash beside a
+    setting that outlives it, and its now_playing snapshot."""
+    await fake_redis.hset(
+        store.state_key(),
+        mapping={
+            "volume": "0.5",
+            "current_song": _current("https://yt.com/v=9").to_redis(),
+            "play_start_epoch": "1000.0",
+            "last_position_secs": "42.000",
+        },
+    )
+    await fake_redis.hset(store.now_playing_key(), b"title", b"Song 9")
+
+
+async def _assert_unparked(fake_redis: aioredis.Redis, store: GuildRedisStore) -> None:
+    assert await fake_redis.hgetall(store.state_key()) == {b"volume": b"0.5"}
+    assert await fake_redis.exists(store.now_playing_key()) == 0
+
+
+async def _assert_still_parked(
+    fake_redis: aioredis.Redis, store: GuildRedisStore
+) -> None:
+    assert b"current_song" in await fake_redis.hgetall(store.state_key())
+    assert await fake_redis.exists(store.now_playing_key()) == 1
+
+
 class TestPushQueue:
     async def test_rpush_adds_entry_bytes(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
@@ -356,6 +383,30 @@ class TestPushQueueFront:
     async def test_swallows_redis_error(self, broken_store: GuildRedisStore) -> None:
         await broken_store.push_queue_front([_entry(1)])  # must not raise
 
+    async def test_unpark_deletes_the_park_in_the_same_transaction(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        """interject's tail owes the song's rest once it lands, so a restart must
+        find the tail or the park, never both and never neither."""
+        await _park_a_song(fake_redis, store)
+        with patch.object(
+            fake_redis, "pipeline", wraps=fake_redis.pipeline
+        ) as pipelines:
+            await store.push_queue_front([_entry(1)], unpark=True)
+
+        assert pipelines.call_count == 1
+        assert pipelines.call_args.kwargs.get("transaction", True) is True
+        await _assert_unparked(fake_redis, store)
+        items = await fake_redis.lrange(store.queue_key(), 0, -1)
+        assert items == [_entry(1).to_redis()]
+
+    async def test_without_unpark_the_park_stays(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        await _park_a_song(fake_redis, store)
+        await store.push_queue_front([_entry(1)])
+        await _assert_still_parked(fake_redis, store)
+
 
 class TestPopQueue:
     async def test_removes_first_item(
@@ -414,6 +465,29 @@ class TestRebuildQueue:
         """GuildQueue clears its stale-mirror flag only on a rebuild that landed."""
         assert await store.rebuild_queue([_entry(1)]) is True
         assert await broken_store.rebuild_queue([_entry(1)]) is False  # swallowed
+
+    async def test_unpark_deletes_the_park_in_the_same_transaction(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        """put_front's rebuild path (an in-flight head) carries the tail too."""
+        await _park_a_song(fake_redis, store)
+        with patch.object(
+            fake_redis, "pipeline", wraps=fake_redis.pipeline
+        ) as pipelines:
+            await store.rebuild_queue([_entry(1), _entry(2)], unpark=True)
+
+        assert pipelines.call_count == 1
+        assert pipelines.call_args.kwargs.get("transaction", True) is True
+        await _assert_unparked(fake_redis, store)
+        items = await fake_redis.lrange(store.queue_key(), 0, -1)
+        assert items == [_entry(1).to_redis(), _entry(2).to_redis()]
+
+    async def test_without_unpark_the_park_stays(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        await _park_a_song(fake_redis, store)
+        await store.rebuild_queue([_entry(1)])
+        await _assert_still_parked(fake_redis, store)
 
 
 class TestRemoveQueueEntries:

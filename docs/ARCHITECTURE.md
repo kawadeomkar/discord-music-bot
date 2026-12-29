@@ -580,7 +580,7 @@ Key properties:
 - **Nearly-finished guard**: a song with almost no time left gets no resume entry (`resume_position is None`) — it just ends.
 - **Stacking**: interjecting on top of an already-interjected song parks it like any other, in front of the tails already waiting, so the queue unwinds LIFO and every parked song returns. Depth is unbounded and recorded on the span as `interject.depth` (the run of consecutive `is_resume` entries starting after the claimed prefix — `_cursor + 1`, not display index 1, because `put_front` inserts behind a dequeued-but-uncommitted item — i.e. parked *plays*, via `GuildQueue.resume_tail_depth`). `ts` is absolute at every level, so a tail of a tail resumes at the position actually reached rather than at its own fragment's start.
 - **History once**: `_skip_history_for` holds the parked song's identity so the stop-transition's history step skips it — it is recorded exactly once, when its resume tail finishes. It holds the song object (not a bare flag) because the song can end naturally during `interject()`'s awaits. The same marker is what lets a *teardown* record safely: `cog.cleanup` claims the mid-play song through `MusicPlayer.claim_current_song_for_history()`, which declines when the marker already names it (a parked tail will record the play on `-resume`) and otherwise takes the marker so the loop cannot record it twice.
-- **Crash-safe**: resume entries are ordinary persisted `SongQueueEntry`s (LPUSHed to the front of the Redis list), so a crash mid-interjection recovers the parked song from the queue like any other.
+- **Crash-safe**: resume entries are ordinary persisted `SongQueueEntry`s (LPUSHed to the front of the Redis list), so a crash mid-interjection recovers the parked song from the queue like any other. The same MULTI deletes the state hash's `current_song` (`put_front(..., unpark=True)`), so a restart queues the interrupted song's rest once, from its tail.
 
 ---
 
@@ -1604,9 +1604,9 @@ flowchart TD
     NP["update_activity(song)\n_send_now_playing(song)\n→ progress task starts"]
     Prefetch["create_task(_prefetch_next_song())"]
     Wait["await play_next.wait()"]
-    Retire["cancel progress + pause-debounce\nrelease NP host, fire final\n'bar complete' edit"]
+    Retire["cancel progress + pause-debounce\nrelease NP host, fire final\n'bar complete' edit\ncancel heartbeat;\nstore.clear_song_end_state()"]
     Collect["prefetched_song = await _prefetch_task"]
-    History["history.add(HistoryEntry)\n→ deque + Redis list + outbox (one pipeline)\n+ drainer notify; store.clear_song_end_state()"]
+    History["history.add(HistoryEntry)\n→ deque + Redis list + outbox (one pipeline)\n+ drainer notify"]
     Done["claim settled at start\ncurrent_song = None\nupdate_activity(None)"]
 
     Start --> HavePF
@@ -1852,7 +1852,7 @@ sequenceDiagram
 Key properties:
 
 - **Lightweight gate**: `get_recovery_gate()` reads only the state hash and the queue **length** (LLEN). A `-stop`ped guild keeps its (possibly long) queue list, so gating on LLEN keeps that payload off the wire on every `on_ready`. The full payload is read once by `_restore_state` after a successful connect.
-- **At-most-once crashed song**: `current_song` is written when a song starts and cleared on normal end. On recovery the crashed song is rebuilt, injected in-memory only (`persisted=False` — it was never on the Redis queue list), and `current_song` is cleared immediately, even when the requester is unresolvable.
+- **At-most-once crashed song**: `current_song` is written when a song starts and cleared when it stops ([The parked song](#the-parked-song)). On recovery the crashed song is rebuilt, injected in-memory only (`persisted=False` — it was never on the Redis queue list), and `current_song` is cleared immediately, even when the requester is unresolvable.
 - **Failure isolation**: a failed snapshot read aborts the whole restore rather than fabricating partial state; the lock's 60 s TTL auto-expires if the holder crashes, and release compare-and-deletes so an expired holder cannot delete its successor's lock.
 - **Intentional stop vs crash**: `cleanup()` calls `clear_connection()`, which empties the channel-ID fields — `on_ready` then skips that guild.
 
@@ -1863,6 +1863,14 @@ Key properties:
 and that blob is the whole record. `GuildStateData.current_song` is the one attribute
 readers use, built by `_parked_song`:
 
+- **It goes when the song stops.** A restart re-queues whatever is parked, so a park
+  that outlives its song plays that song again. Once the song the loop waits on in
+  `play_next.wait()` ends, the loop deletes the park before its first wait on anything
+  outside the process (the next song's prefetch is one); `interject` deletes it in the
+  MULTI that pushes the resume tail. A stream that failed and will be retried keeps it
+  through the prefetch's neutralize, so a crash there retries the song. A song that
+  stops before the loop reaches that wait (a `-skip` while its Now Playing card posts)
+  stays parked until the loop gets there.
 - **The blob is the parked song.** Present and readable, it is the entry; absent,
   `current_song is None` and `has_crashed_song` reads that. One that does not read is no
   parked song either: that song is not recovered, the rest of the hash still is, and the
@@ -4461,7 +4469,7 @@ Every persisted byte is defined in `guild_state.py` as frozen value objects with
 
 ### At-most-once delivery for crash recovery
 
-`current_song` is written when a song begins and deleted when it ends normally; one present at startup means a mid-song crash. Recovery re-enqueues the song in-memory only (`persisted=False` — it never touches the Redis list, and `redis_pop_for()` skips it) and clears the field immediately, so repeated crash-restart cycles cannot accumulate duplicates. The start transaction (`pop_queue_and_start_song`) makes the LPOP and the state write atomic, closing the historical at-most-once window for normal dequeues too.
+`current_song` is written when a song begins and deleted when it stops ([The parked song](#the-parked-song)); one present at startup means a mid-song crash. Recovery re-enqueues the song in-memory only (`persisted=False` — it never touches the Redis list, and `redis_pop_for()` skips it) and clears the field immediately, so repeated crash-restart cycles cannot accumulate duplicates. The start transaction (`pop_queue_and_start_song`) makes the LPOP and the state write atomic, closing the historical at-most-once window for normal dequeues too.
 
 ### `-play --now` interjection via front-inserted resume entries
 

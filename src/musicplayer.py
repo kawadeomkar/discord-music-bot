@@ -2063,7 +2063,9 @@ class MusicPlayer:
             # is only settled at the fragment's iteration end.
             self._pending_resume_tail = resume
         try:
-            await self.queue.put_front(items)
+            # With a tail, the song's park goes in the same MULTI: from here the
+            # tail owes its rest. See docs/ARCHITECTURE.md#the-parked-song.
+            await self.queue.put_front(items, unpark=resume is not None)
         except BaseException:
             # put_front mutates the deque synchronously and awaits the mirror after,
             # so a cancellation here can leave the tail queued — disarming over one
@@ -3129,6 +3131,11 @@ class MusicPlayer:
                     # Below current_song = None: this task always exists, so awaiting
                     # it yields, and the block above must stay synchronous.
                     await self._cancel_heartbeat_task()
+                    # Before the prefetch await, the first that can outlast a
+                    # deploy: a restart re-queues whatever is parked. See
+                    # docs/ARCHITECTURE.md#the-parked-song.
+                    if self.store is not None:
+                        await self.store.clear_song_end_state()
 
                     # Claim-then-await: interject() may have neutralized (and nulled)
                     # the task while this iteration sat in play_next.wait(). Both
@@ -3235,9 +3242,6 @@ class MusicPlayer:
                     # stays claimable or a -stop there loses the audio silently.
                     if not (retrying and heard_before and not folded_into_tail):
                         self._ended_song = None
-
-                    if self.store is not None:
-                        await self.store.clear_song_end_state()
 
                     await self.update_activity(None)
 

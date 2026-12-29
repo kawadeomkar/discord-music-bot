@@ -118,7 +118,7 @@ _RETIRED_SONG_FIELDS = (
 )
 
 # Transient per-song fields and the playback-position fields, cleared together
-# on song end / disconnect (clear_song_end_state, clear_connection). An older
+# when the song stops or the bot disconnects (_pipe_unpark, clear_connection). An older
 # image's copy of this tuple cannot name fields added since, so after `just up
 # <older-sha>` from_crashed_state can read a value from a song that finished
 # under the old build; rewritten on every song start, so the exposure is one
@@ -881,17 +881,21 @@ class GuildRedisStore:
         return True
 
     @_guild_op(default=False)
-    async def push_queue_front(self, entries: Sequence[SongQueueEntry]) -> bool:
+    async def push_queue_front(
+        self, entries: Sequence[SongQueueEntry], *, unpark: bool = False
+    ) -> bool:
         """LPUSH entries so entries[0] ends up at the queue head — the interjection
         front insert; reversed first because LPUSH sends each successive
         argument to the head. A swallowed failure here leaves memory
         len(entries) ahead of Redis at the HEAD, so later LPOPs retire other
         songs' entries — the landed bool is what lets put_front mark the mirror
-        stale instead."""
+        stale instead. `unpark` adds _pipe_unpark to the same MULTI."""
         if not entries:
             return True
         pipe = self.redis.pipeline()
         pipe.lpush(self.queue_key(), *[e.to_redis() for e in reversed(entries)])
+        if unpark:
+            self._pipe_unpark(pipe)
         self._pipe_expire_all(pipe)
         await pipe.execute()
         return True
@@ -1021,13 +1025,18 @@ class GuildRedisStore:
         return True
 
     @_guild_op(default=False)
-    async def rebuild_queue(self, entries: Sequence[SongQueueEntry]) -> bool:
+    async def rebuild_queue(
+        self, entries: Sequence[SongQueueEntry], *, unpark: bool = False
+    ) -> bool:
         """DELETE + RPUSH all entries in one MULTI, so a concurrent LPOP never
-        sees an empty window. Returns whether it landed."""
+        sees an empty window. Returns whether it landed. `unpark` adds
+        _pipe_unpark to the same MULTI."""
         pipe = self.redis.pipeline(transaction=True)
         pipe.delete(self.queue_key())
         pipe.rpush(self.queue_key(), *[e.to_redis() for e in entries])
         pipe.expire(self.queue_key(), GUILD_TTL)
+        if unpark:
+            self._pipe_unpark(pipe)
         await pipe.execute()
         return True
 
@@ -1214,17 +1223,23 @@ class GuildRedisStore:
 
     @_guild_op(default=None)
     async def clear_song_end_state(self) -> None:
-        """HDEL the parked song and every position field and DELETE the now_playing
-        hash in one round-trip, so *absent* is the one representation of "no
-        song" (as in clear_connection)."""
+        """Unpark the song that stopped, in one round-trip (_pipe_unpark)."""
         pipe = self.redis.pipeline()
+        self._pipe_unpark(pipe)
+        await pipe.execute()
+
+    def _pipe_unpark(self, pipe: Pipeline) -> None:
+        """Queue the HDEL of the parked song and every position field and the
+        DELETE of the now_playing hash, so *absent* is the one representation of
+        "no song" (as in clear_connection). A restart re-queues whatever is
+        parked, so the park goes when the song stops: see
+        docs/ARCHITECTURE.md#the-parked-song."""
         pipe.hdel(
             self.state_key(),
             *_TRANSIENT_SONG_FIELDS,
             *_PLAYBACK_POSITION_FIELDS,
         )
         pipe.delete(self.now_playing_key())
-        await pipe.execute()
 
     # State operations
 

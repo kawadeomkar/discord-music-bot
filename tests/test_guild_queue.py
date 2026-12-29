@@ -1409,7 +1409,50 @@ class TestBlockingWait:
 # ── put_front (interjection) ─────────────────────────────────────────────────
 
 
+async def _park(store: GuildRedisStore, n: int, requester: Any) -> None:
+    """Park song `n` in the state hash, as its start transaction does."""
+    entry = SongQueueEntry.from_queue_object(_qobj(n, requester))
+    assert await store.set_current_song_state(entry, play_start_epoch=1000.0)
+
+
+async def _parked(store: GuildRedisStore) -> str | None:
+    state = await store.get_guild_state()
+    assert state is not None
+    return state.current_song.title if state.current_song is not None else None
+
+
 class TestPutFront:
+    @pytest.mark.parametrize("write", ["lpush", "rebuild"])
+    async def test_unpark_deletes_the_park_with_either_write(
+        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock, write: str
+    ) -> None:
+        """An in-flight head sends the insert down the rebuild path; the park
+        rides whichever write carries the tail."""
+        await gq.put([_qobj(1, mock_author)])
+        if write == "rebuild":
+            gq.get_nowait()
+        await _park(store, 9, mock_author)
+
+        await gq.put_front([_qobj(10, mock_author)], unpark=True)
+
+        assert await _parked(store) is None
+
+    async def test_without_unpark_the_park_stays(
+        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
+    ) -> None:
+        await _park(store, 9, mock_author)
+        await gq.put_front([_qobj(10, mock_author)])
+        assert await _parked(store) == "Song 9"
+
+    async def test_unpark_with_nothing_persisted_leaves_the_park(
+        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
+    ) -> None:
+        """No entry reaches Redis, so no tail does: the park is still the song's
+        only record there."""
+        await _park(store, 9, mock_author)
+        await gq.put_front([_qobj(10, mock_author, persisted=False)], unpark=True)
+        assert await _parked(store) == "Song 9"
+
     async def test_front_inserts_on_all_three_legs(
         self,
         gq: GuildQueue,
@@ -3890,9 +3933,9 @@ class TestReplaceItem:
         assert _to_entry(new).to_redis() != _to_entry(item).to_redis()
         real_rebuild = store.rebuild_queue
 
-        async def swap_then_rebuild(entries: Any) -> bool:
+        async def swap_then_rebuild(entries: Any, **kwargs: Any) -> bool:
             gq.replace_item(item, new)  # the enrich lands inside the await
-            return await real_rebuild(entries)
+            return await real_rebuild(entries, **kwargs)
 
         with patch.object(store, "rebuild_queue", side_effect=swap_then_rebuild):
             assert await gq.shuffle() is ShuffleOutcome.SHUFFLED
@@ -3956,9 +3999,9 @@ class TestReplaceItem:
         enriched = _restyled(first)
         real_rebuild = store.rebuild_queue
 
-        async def swap_then_rebuild(entries: Any) -> bool:
+        async def swap_then_rebuild(entries: Any, **kwargs: Any) -> bool:
             gq.replace_item(first, enriched)  # the enrich lands inside the await
-            return await real_rebuild(entries)
+            return await real_rebuild(entries, **kwargs)
 
         with patch.object(store, "rebuild_queue", side_effect=swap_then_rebuild):
             assert await gq.shuffle() is ShuffleOutcome.SHUFFLED
