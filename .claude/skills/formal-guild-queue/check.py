@@ -117,6 +117,7 @@ class Scenario:
     restored: bool = False  # the first song came back from a crash, so is not in Redis
     lazy: bool = False  # the songs after the first are playlist tracks, not looked up
     gaps: int = 0  # how many scheduler passes into the bot's reaction an event may land
+    crashes: int = 0  # how many times the bot process may die and be restarted
 
     def __str__(self) -> str:
         notes = {
@@ -125,9 +126,13 @@ class Scenario:
             "a song may fail to load": self.bad_songs,
             "a Redis command may fail": self.redis_faults,
             "events may overlap": self.gaps,
+            "the bot may die and restart": self.crashes == 1,
+            "the bot may die and restart twice": self.crashes == 2,
         }
         said = "".join(f", {text}" for text, on in notes.items() if on)
-        return f"queue {self.songs}{said}; {' and '.join(self.commands)}"
+        return (
+            f"queue {self.songs}{said}; {' and '.join(self.commands) or 'no command'}"
+        )
 
     def start(self) -> World:
         commands: dict[str, Any] = {}
@@ -137,7 +142,7 @@ class Scenario:
             song(c, persisted=not (self.restored and i == 0), lazy=self.lazy and i > 0)
             for i, c in enumerate(self.songs)
         ]
-        return World(songs, commands, self.bad_songs, self.redis_faults)
+        return World(songs, commands, self.bad_songs, self.redis_faults, self.crashes)
 
 
 def scenarios(full: bool) -> list[Scenario]:
@@ -149,6 +154,7 @@ def scenarios(full: bool) -> list[Scenario]:
 
     again = itertools.combinations_with_replacement
     both = {"bad_songs": 1, "redis_faults": 1}
+    dies = {"crashes": 1}
     found = [
         *sets(1, again, **both),
         *sets(1, again, **both, restored=True),
@@ -159,11 +165,18 @@ def scenarios(full: bool) -> list[Scenario]:
         Scenario(
             songs="A", commands=("-play playlist", "-play new", "-clear", "-shuffle")
         ),
+        *sets(0, again, **dies),
+        *sets(1, again, **dies),
+        *sets(1, again, **dies, restored=True),
+        *sets(1, again, **dies, lazy=True),
+        *sets(1, again, **dies, bad_songs=1),
     ]
     if full:
         found += sets(2, again, **both)
         found += sets(1, again, **both, gaps=12) + sets(2, again, gaps=12)
         found += sets(3, itertools.combinations)
+        found += sets(1, again, **dies, redis_faults=1) + sets(2, again, **dies)
+        found += sets(1, again, crashes=2)
     return found
 
 
@@ -174,6 +187,11 @@ DRAINS = "The bot never sits idle with a song in its queue."
 SAVED = "The queue saved in Redis is the queue in memory, or is flagged for a rewrite."
 SOUND = "The queue and player code raises nothing unexpected."
 REMOVES = "-remove takes out every song it names, except one that is starting to play."
+RESTORES = "A restart queues what Redis saved, in order, the parked song first."
+RESTARTS = (
+    "Across a restart every queued song still plays once, and the song the crash"
+    " cut off plays its rest once."
+)
 
 
 def broken(w: World) -> Optional[tuple[str, str]]:
@@ -185,6 +203,8 @@ def broken(w: World) -> Optional[tuple[str, str]]:
             return SOUND, f"{name} raised {task.exception()!r}"
     if w.mp._player is not None and w.mp._player.done():
         return SOUND, "the playback loop stopped"
+    if w.misrestored:
+        return RESTORES, w.misrestored
     q = w.queue
     if not q._mutex.locked() and not q.mirror_dirty:
         memory = [label(i) for i in q._items if i.persisted]
@@ -192,24 +212,26 @@ def broken(w: World) -> Optional[tuple[str, str]]:
             return SAVED, f"memory has {memory}, Redis has {w.on_redis()}"
     if w.kept:
         return REMOVES, f"-remove kept {w.kept[0]}"
+    # After a crash the count includes what it owes; see World._owed_across_the_crash.
+    once = RESTARTS if w.born else ONCE
     for name, count in w.plays.items():
         if count > w.queued[name]:
-            return ONCE, f"{name} was queued {w.queued[name]} times and played {count}"
+            return once, f"{name} was owed {w.queued[name]} plays and played {count}"
         if name in w.removed and count == w.queued[name]:
-            return ONCE, f"{name} was removed and played anyway"
-    if all(e.startswith("user runs ") for e in w.events()):
+            return once, f"{name} was removed and played anyway"
+    if all(e.startswith("user runs ") or e == world.CRASH for e in w.events()):
         if w.memory():
             return DRAINS, f"the bot is idle with {w.memory()} still in the queue"
         gone = w.removed | w.failed
         lost = [n for n in w.queued if n not in gone and w.plays[n] < w.queued[n]]
         if lost:
-            return ONCE, f"{', '.join(lost)} never played; the bot is idle"
+            return once, f"{', '.join(lost)} never played; the bot is idle"
     return None
 
 
 # Open findings: what sets each one off, its name in SKILL.md, and the fewest commands
 # it takes. A promise broken after that trigger is filed here and not reported as new.
-KNOWN: dict[str, tuple[str, int]] = {}
+KNOWN: dict[str, tuple[str, int]] = {world.STALE_PARK: ("finding 5", 0)}
 
 
 def blame(w: World, promise: str) -> str:
@@ -352,9 +374,11 @@ def tell(scenario: Scenario, path: Path) -> list[str]:
         assert w is not None
         claimed = w.queue._cursor
         memory = [f"({m})" if i < claimed else m for i, m in enumerate(w.memory())]
+        parked = w.redis.parked()
         lines.append(
             f"{n:>3}. {str(path[n - 1]) if n else 'start':<48}"
             f" memory [{' '.join(memory)}]  Redis [{' '.join(w.on_redis())}]"
+            f"{f' parked {parked}' if parked else ''}"
             f"{'  flagged' if w.queue.mirror_dirty else ''}"
         )
         w.close()
