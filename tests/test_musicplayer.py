@@ -484,6 +484,8 @@ class TestQueuePutNext:
             webpage_url="https://yt.com/v=x", title="X", requester=mock_author
         )
         await music_player.queue_put_next(newcomer, prefetch=False)
+        # The cleanup is handed to a background thread, not awaited.
+        await asyncio.gather(*list(music_player._background_tasks))
 
         live_song.cleanup.assert_called_once()
         assert self._titles(music_player) == ["X", live_song.title]
@@ -1177,6 +1179,8 @@ class TestQueueShuffle:
         assert await music_player.queue_shuffle() == "Shuffled!"
         assert music_player.queue._cursor == 0
         assert music_player.queue.qsize() == 4
+        # The cleanup is handed to a background thread, not awaited.
+        await asyncio.gather(*list(music_player._background_tasks))
         live_song.cleanup.assert_called_once()
 
     async def test_a_shuffle_during_a_song_prefetches_the_new_head(

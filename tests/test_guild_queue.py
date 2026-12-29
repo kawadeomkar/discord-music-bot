@@ -220,14 +220,18 @@ class TestPut:
         still ends up whole and in order."""
         monkeypatch.setattr("src.guild_queue._PUT_CHUNK", 3)
         sizes: list[int] = []
+        ticks_at_push: list[int] = []
         original = store.push_queue_batch
+        ticks = 0
 
         async def spy(entries: Any) -> bool:
             sizes.append(len(entries))
+            ticks_at_push.append(ticks)
+            # A real Redis round trip yields on the socket read; fakeredis's does not.
+            await asyncio.sleep(0)
             return await original(entries)
 
         store.push_queue_batch = spy
-        ticks = 0
 
         async def _tick() -> None:
             nonlocal ticks
@@ -237,13 +241,14 @@ class TestPut:
 
         ticker = asyncio.create_task(_tick())
         await asyncio.sleep(0)
-        started = ticks
         try:
             await gq.put([_qobj(n, mock_author) for n in range(8)], batch=True)
         finally:
             ticker.cancel()
         assert sizes == [3, 3, 2]
-        assert ticks - started >= 2
+        # Strictly rising: the ticker ran between every two chunks, so each was
+        # sent only after the one ahead of it came back.
+        assert ticks_at_push == sorted(set(ticks_at_push))
         await _assert_mirror_matches(gq, fake_redis, store)
 
     async def test_a_failed_chunk_stops_the_rest_and_marks_the_mirror(
