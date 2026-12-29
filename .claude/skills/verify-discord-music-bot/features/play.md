@@ -33,20 +33,25 @@ Preconditions:
   "Ping - latency in ms" (the `-join` it ran), then the "Now playing: <title>" card with a
   progress bar.
 - **Playback is real.** Run `$V snap play-started`. The guild's `now_playing` hash names
-  the same title, and the snap reads `## ffmpeg children: 1`. Both are required.
+  the same title, and the snap reads `## ffmpeg children: 1`. Both are required. The count
+  is 1 only while nothing is queued: the prefetch opens the next song's stream ahead, which
+  adds a child.
 - **Queue behind.** Type `-p https://youtu.be/dQw4w9WgXcQ?t=43`. The command gets `👍`
   and no card of its own: the song is next in line, so the bot re-posts the Now Playing
   card with an "Up next" block that names it, with "Starts at 0:43" and "Est. playing
   at". `$V state <guild>` shows one entry in the `queue` list, with `"ts":43`. A song
   queued behind another waiting one gets "Queued song — #N" instead.
-- **Front insert.** Type `-p --next never gonna give you up`. The reply places it at #1.
-  The queue list now has two entries, with this one first.
-- **Interrupt.** Type `-p --now https://youtu.be/dQw4w9WgXcQ`. The Now Playing block
-  switches to it. Snap shows the new title in `now_playing`, and the interrupted song is
-  parked at the front of the queue as a resume entry.
-- **Refusal.** Ask the user to leave voice, then type `-play test`. A red embed says
-  "You are not connected to a voice channel…". Nothing joins and the queue is unchanged.
-  Skip this step if the user prefers to stay in voice, and report it as unverified.
+- **Front insert.** Type `-p --next never gonna give you up`. The command gets `👍` and the
+  reply reads "Playing next: <title>", "Plays after <live song>.", under an "Up next" block
+  that now names it. The queue list has two entries, with this one first.
+- **Interrupt.** Type `-p --now https://youtu.be/dQw4w9WgXcQ`. The command gets `⏯️`, a
+  card reads "Playing now: <title>" and "<interrupted song> will resume at `<pos>`.", and
+  the Now Playing block switches to it with "⏮ Resumes at <pos>" under Up next. The queue's
+  first entry is the interrupted song with `"is_resume":true` and `"ts"` at `<pos>`.
+- **Refusal.** With the user out of voice, type `-play test`. A red embed reads "You are
+  not connected to a voice channel, you silly baka <name>." Nothing joins and the guild has
+  no Redis keys. Cheapest before the user joins; otherwise ask them to leave, or skip the
+  step and report it as unverified.
 - **Proof.** Screenshot of the channel with each command and its embed. Keep
   `snap-…-play-started` and `snap-…-play-after`.
 

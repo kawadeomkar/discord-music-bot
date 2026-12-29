@@ -28,7 +28,8 @@ Preconditions:
 - **Restart.** Type `-restart`. The command gets `🔁`, and a blue embed reads
   "🔁 Restarting **<title>** from `0:00` — was at `<pos>`.". The Now Playing card shows
   the song from `0:0x` again, and `$V snap restarted` shows the same title in `now_playing`, the
-  queue unchanged and `## ffmpeg children: 1`.
+  queue unchanged and `## ffmpeg children: 2`: the song and the queued one's prefetched
+  stream, both started again.
 - **Idle.** Type `-stop`, then `-restart`. The orange embed reads "No songs are currently
   playing."
 - **Proof.** Screenshot of the Restarting embed beside the reset progress bar, plus the
@@ -36,6 +37,7 @@ Preconditions:
 
 ## Gotchas
 
+- Out of voice, `-restart` answers with the voice refusal.
 - The `<pos>` in the reply is where the song was when the command ran. It is not
   `0:00`.
 - A restart that takes a while to load says so ("is taking a while to load…") and plays

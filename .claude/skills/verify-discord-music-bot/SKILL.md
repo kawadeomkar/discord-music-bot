@@ -17,12 +17,11 @@ V=.claude/skills/verify-discord-music-bot/scripts/vmb   # run from the repo root
 
 ## Last proven live
 
-2026-12-28 at aa8162ee, from a detached worktree (`just install`,
-copy `.env`, and run its own `vmb`: `REPO` is the checkout holding the script): `play.md`,
-`skip-stop.md` skip and stop, `-replay`, `-restart`, `vmb restart --crash` resuming the
-parked song, `-shuffle` right after `-skip`, and `-remove` by every spelling, `--pos` and a
-collection link. `features/README.md` lists which recipes have been driven live; the rest
-still carry replies read from the code.
+2026-12-29 at 88ed0e92, from a worktree (`just install`, copy `.env`, and run its own
+`vmb`: `REPO` is the checkout holding the script): every step of every recipe in
+`features/` but `skip-stop.md` "Skip paused". 2026-12-28 at aa8162ee drove two journeys no
+recipe covers: `vmb restart --crash` resuming the parked song, and `-shuffle` right after
+`-skip`. `features/README.md` lists which steps have been driven live.
 
 ## Isolation: one instance, never the live token
 
@@ -108,7 +107,9 @@ Open a NEW tab (never reuse one the user is in) at
   }))
   ```
   Keep the key `who`: Claude in Chrome replaces the value of a result key named `author`
-  with `[BLOCKED: Sensitive key]`. A reaction reads as `wave, 1 reaction, press to react`.
+  with `[BLOCKED: Sensitive key]`, and any value holding a URL with a query string with
+  `[BLOCKED: Cookie/query string data]`: strip query strings before returning
+  (`s.replace(/\?\S*/g, '?…')`). A reaction reads as `wave, 1 reaction, press to react`.
   Emoji in embed titles render as images, so `innerText` omits them: assert on the words.
   Wait for the bot's reply by polling this (1s, up to 30s; 120s for playlists), not
   with a fixed sleep. Reading the DOM is observation only; every action is typed.

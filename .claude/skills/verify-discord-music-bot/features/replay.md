@@ -25,13 +25,15 @@ songs.
 Preconditions:
 
 - Baseline from `README.md`, with the user in voice.
-- At least one song has finished or been skipped since `$V up`: play two songs and
-  `-skip` the first (`play.md`, `skip-stop.md`). `$V snap replay-before`.
+- At least one song has finished or been skipped since `$V up`: play two different videos
+  and `-skip` the first (`play.md`, `skip-stop.md`). `-replay` passes over every song with
+  the live or the parked song's link, so a finished copy of the live video does not count.
+  `$V snap replay-before`.
 
-- **Live.** With the second song playing, type `-replay`. A card reads "Replaying: <first
-  song>", "Requested by: @<user>" and "<second song> will resume at `<pos>`". The Now
-  Playing card switches to the first song, and its "Up next" names the second with
-  "Resumes at `<pos>`". `$V snap replay-live` shows the first song in `now_playing` and a
+- **Live.** With the second song playing, type `-replay`. The command gets `⏯️`, and a
+  card reads "Replaying: <first song>", "Requested by: @<user>" and "<second song> will
+  resume at `<pos>`". The Now Playing card switches to the first song, and its "Up next"
+  names the second with "⏮ Resumes at `<pos>`". `$V snap replay-live` shows the first song in `now_playing` and a
   queue entry for the second with `"ts"` at the resume position.
 - **Passed over.** Wait 5 seconds, then type `-replay` again. The live song and the
   parked one are both passed over, so with no third song played it refuses in orange:
@@ -42,6 +44,7 @@ Preconditions:
 
 ## Gotchas
 
+- Out of voice, `-replay` answers with the voice refusal before it reads history.
 - A song ended by `-skip` counts as finished. The loop records it a moment later, and
   `-replay` reads that pending play, so a `-replay` straight after a `-skip` still finds it.
 - The 5-second cooldown is per server. A second `-replay` inside it gets discord.py's

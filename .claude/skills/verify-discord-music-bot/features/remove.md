@@ -29,8 +29,11 @@ never stops the live song; that is `-skip`'s job.
 Preconditions:
 
 - Baseline from `README.md`, with the user in voice.
-- A song is playing with at least five queued behind it, one of them queued by link.
+- A song is playing with at least five different videos queued behind it (searches such
+  as `-p rick astley cry for help`); copies of one video match each other's links.
   `$V snap remove-before`.
+- Each `-remove` reply is followed by the Now Playing card carrying the queue as it now
+  stands.
 
 - **As queued.** `-p https://youtu.be/dQw4w9WgXcQ`, then
   `-remove https://youtu.be/dQw4w9WgXcQ`. The reply is "Removed 1 song from the queue",
@@ -40,18 +43,24 @@ Preconditions:
   `-remove https://www.youtube.com/watch?v=dQw4w9WgXcQ`. Removed 1 song, matched "— that
   YouTube video, wherever it was queued from".
 - **Positions.** Type `-queue`, note #3 and #5, then `-remove --pos #3, #5`. The reply
-  removes those two, and `-queue` shows the rest renumbered.
-- **Past the end.** `-remove --pos 99`. The reply says nothing was removed and how many
-  songs the queue holds. The queue is unchanged.
-- **Live song.** `-remove` the link of the song that is playing. The reply ends "That's
-  playing now; `-skip` stops it." and the song keeps playing.
-- **Collection.** `-p <a playlist link>`, wait for the reading card to finish, then
-  `-remove <that playlist link>`. Every song it queued goes; matched "— that playlist".
+  reads "Removed 2 songs from the queue" and names `#3` and `#5` by title; the queue under
+  it shows the rest renumbered.
+- **Past the end.** `-remove --pos 99`. The reply reads "Nothing removed: the queue has N
+  songs, and #99 is past the end." The queue is unchanged.
+- **Live song.** `-remove` the link of the song that is playing (`webpage_url` in the
+  `now_playing` hash). The reply reads "No queued song is that YouTube video: <link>" and
+  ends "That's playing now; `-skip` stops it." The song keeps playing.
+- **Collection.** `-p https://www.youtube.com/playlist?list=PLlaN88a7y2_qSLH3pLiQIQ6isY_DZTtdg`
+  ("Queued playlist — 11 songs"), then `-remove` the same link: all 11 go, matched "— the
+  YouTube link you queued them with". Queue it again and `-remove` it without the `www.`:
+  all 11 go, matched "— that playlist".
 - **Proof.** Screenshot of each reply, plus `$V snap remove-after` with the queue as
   expected.
 
 ## Gotchas
 
+- "Matched" names the strongest tier: the text exactly as queued outranks the playlist it
+  names, so "— that playlist" needs another spelling of the link.
 - Positions are `-queue`'s numbers when the command runs. A song that started since you
   read `-queue` shifts them, which is why the reply restates the numbers it used.
 - During a playlist load, a removal can reach songs not yet queued. The load drops them
