@@ -77,13 +77,12 @@ start an enabled archive without it. Disabled (the default), no Postgres is need
    backoff loop is their error handler. Which helpers, and why `push_history`'s XADD leg
    sits on the swallowing side: `.claude/rules/state-and-recovery.md`.
 6. **Version pins move in lockstep.** Bump both halves in the same commit. `just pins`
-   enforces nine duplicated name/version pairs — it is a dep of `check` AND its own CI
+   enforces twelve duplicated name/version pairs — it is a dep of `check` AND its own CI
    step, deliberately: Dependabot opens SEPARATE PRs that each move one half, and those
-   are validated by CI, never by a local `check`. **Four more pairs are enforced by
-   nothing** (the published Prometheus port, the otel collector images, `MPLCONFIGDIR`,
-   and the liveness cap against the HEALTHCHECK window), and
-   every one of them fails green: the build passes and the symptom lands at runtime.
-   Both lists, with what each drift looks like: `.claude/rules/ci-and-build.md`.
+   are validated by CI, never by a local `check`. Without it every one of them fails
+   green: the build passes and the symptom lands at runtime. `MPLCONFIGDIR` is the one
+   pin that is not a string match, and is checked where it runs. The list, with what each
+   drift looks like: `.claude/rules/ci-and-build.md`.
 7. **Do not create `pyrightconfig.json`.** `[tool.pyright]` in `pyproject.toml` is the
    single source of truth; a `pyrightconfig.json` would silently override it for editors
    only. Do not re-add `venvPath`/`venv` there either — `just types` passes
@@ -134,7 +133,7 @@ just fmt            # ruff format + autofix (REWRITES files)     ~0.1s
 just fmt-justfile   # `just --fmt --check` on the justfile        ~0.01s
 just fmt-check      # format check only                          ~0.05s
 just lint           # ruff check                                  ~0.05s
-just pins           # assert the nine duplicated version/name pins ~0.02s
+just pins           # assert the twelve duplicated version/name pins ~0.02s
 just types          # pyright over src/ AND tests/                ~6s
 just test           # full suite, PARALLEL (-n auto), coverage gated (fail_under=80) ~35s
 just test-report    # `test` + the coverage/JUnit artifacts CI's PR comment consumes
@@ -256,7 +255,7 @@ opening its files. `.gitignore` excludes `.claude/*` except `rules/` and `skills
 | `.claude/rules/config.md` | every environment variable, its default and its bounds; the settings primitives |
 | `.claude/rules/lifecycle.md` | startup and shutdown order, and the telemetry every log line and span carries |
 | `.claude/rules/layout.md` | the annotated module map: what each file holds and where a change belongs |
-| `.claude/rules/ci-and-build.md` | the CI job graph, the image build and deploy, and every duplicated version pin — enforced and unenforced |
+| `.claude/rules/ci-and-build.md` | the CI job graph, the image build and deploy, and every duplicated version pin and what checks it |
 | `.claude/rules/testing.md` | the test layout, the yt-dlp and Discord seams, fakeredis's divergences, the `pg` and `redis` tiers |
 | `.claude/rules/commands.md` | command registration, the one-module-per-command rule, which argument mechanism a command takes (and why not argparse), and the help copy each command carries |
 ### Observability

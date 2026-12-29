@@ -114,8 +114,9 @@ ARG ENVIRONMENT=development
 # the host uid (needed so ruff's rewrites come out host-owned, not root-owned).
 # MPLCONFIGDIR is there for the same reason: an unwritable one makes matplotlib
 # fall back to a temp dir and warn on every import. Its three sites — here, the
-# runtime stage and tests/conftest.py — hold DIFFERENT paths and are hand-checked on
-# the property that each is writable by the uid running there (CLAUDE.md rule 6d).
+# runtime stage and tests/conftest.py — hold DIFFERENT paths; what must hold is that
+# each is writable by the uid running there. test_chart_pool.py checks this one and
+# conftest's, and the runtime stage checks its own at build time.
 # MOCK_SPEC_CACHE_DISABLE makes this tier the reference run: the suite executes stock
 # unittest.mock, so a disagreement with the venv tier — where the cache is on — is the
 # cache answering something upstream would not. Set here rather than on each `docker
@@ -187,6 +188,10 @@ ENV PATH="/app/.venv/bin:$PATH" \
     MPLCONFIGDIR="/home/app/.cache/matplotlib" \
     LIVENESS_FILE="/tmp/bot-alive"
 
+# Fails the build unless the uid above can write MPLCONFIGDIR. Unwritable, matplotlib
+# logs one warning per process and renders out of a temp directory instead.
+RUN test -w "$MPLCONFIGDIR"
+
 # `restart: always` only covers the process exiting; a wedged event loop leaves
 # the container up while it answers nothing. The bot touches LIVENESS_FILE from a
 # loop-resident task, so a stale mtime means the loop stopped turning. Not a
@@ -197,7 +202,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
 # under plain compose the effect is a status `docker ps` and monitoring can see.
 #
 # start-period covers login and extension load. interval x retries marks it
-# unhealthy after ~90s, above the 15s touch cadence.
+# unhealthy after ~90s, above the 15s touch cadence. `just pins` holds the 90 above
+# LIVENESS_INTERVAL_SECS' cap in src/config.py.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import os,sys,time; f=os.environ['LIVENESS_FILE']; sys.exit(0 if os.path.exists(f) and time.time()-os.path.getmtime(f) < 90 else 1)"
 

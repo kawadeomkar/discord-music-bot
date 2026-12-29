@@ -17,12 +17,11 @@ paths:
 
 ## The duplicated pins
 
-Golden rule 6 is the rule; this is the enumeration it stands on. `just pins`
-enforces the first group and nothing checks the second, so the unenforced list is
-what a maintainer reads before touching a version.
+Golden rule 6 is the rule; this is the enumeration it stands on, with what each drift
+looks like and what catches it.
 
 6. **Version pins move in lockstep.** Bump both halves in the same commit. `just pins`
-   enforces nine pairs, one name and one list — it is a dep of `check` and CI also runs it as
+   enforces twelve pairs, one name and one list — it is a dep of `check` and CI also runs it as
    its own step, deliberately: Dependabot's `pip` and `pre-commit` ecosystems open
    SEPARATE PRs that each move one half, and those PRs are validated by CI and never
    by a local `check`.
@@ -60,38 +59,39 @@ what a maintainer reads before touching a version.
    to `check` alone simply stops running on push. The `env DOCKER=0` prefix is matched,
    not skipped, so a misspelled pin fails here rather than quietly containerizing a
    hook.
-   **Four pairs are NOT enforced — this list is what a maintainer checks by hand,
-   so keep it complete:**
-   (a) The published Prometheus port `9090`, in **four** places that move together: the
+   The last three of the twelve fail green in the same way, the build passing while
+   the symptom lands at runtime:
+   The **published Prometheus port** `9090`, in four places that move together: the
    `PROMETHEUS_HOST_PORT` defaults inside the bot service's `DEBUG_PROMETHEUS_URL` and
    inside the otel-lgtm service's `ports:` entry (both `docker-compose.yml`), and the
    commented-out `DEBUG_PROMETHEUS_URL` and `PROMETHEUS_HOST_PORT` assignments in
-   `.env.example`. Change one and `-debug` queries a port nothing publishes. A **fifth**
-   literal — the container side of that same `ports:` entry — is Prometheus's own listen
-   port inside `grafana/otel-lgtm` and must NOT move with them; both files also name the
-   number in prose, which drifts just as silently.
-   (b) `otel/opentelemetry-collector-contrib` (the `otelcol-metrics` service) ↔ the
-   otelcol-contrib build inside `grafana/otel-lgtm` (the `otel-lgtm` service), both in
-   `docker-compose.yml`. The comment above the collector's `image:` line states the rule
-   — bump either image and check the other by hand. Like (a), drift is invisible to
-   every build: the symptom lands on the metrics path, where a missing `docker_stats`
-   series leaves `-debug`'s cpu/mem row reading `n/a (no metrics source)`, which is also
+   `.env.example`. Drift leaves `-debug` querying a port nothing publishes. The
+   container side of that `ports:` entry is Prometheus's own listen port inside
+   `grafana/otel-lgtm` and is not compared. Both files also name the number in prose,
+   which nothing checks.
+   The **otel collector builds**: `otel/opentelemetry-collector-contrib` (the
+   `otelcol-metrics` service) ↔ the otelcol-contrib build inside `grafana/otel-lgtm`
+   (the `otel-lgtm` service), both in `docker-compose.yml`. No tag states the second,
+   so the comment above the collector's `image:` line names the pair and `just pins`
+   holds both image lines to it: a bump of either fails until someone reads the
+   version the new otel-lgtm bundles (`otelcol-contrib --version` inside it) and moves
+   the line. Drift lands on the metrics path, where a missing `docker_stats` series
+   leaves `-debug`'s cpu/mem row reading `n/a (no metrics source)`, which is also
    exactly what "the `metrics` profile is not running" looks like.
-   (c) `MPLCONFIGDIR`, written in **three** places that must agree on a WRITABLE path:
-   the Dockerfile's test stage (`/tmp/mplcache`, beside `RUFF_CACHE_DIR`), its runtime
-   stage (`/home/app/.cache/matplotlib`, created and chowned in the same `RUN` as
-   `useradd`), and `tests/conftest.py` at module scope. The three deliberately hold
-   DIFFERENT paths — what must agree is that each is writable by the uid that runs
-   there, which is why this cannot be a `just pins` string comparison. Unwritable is
-   the failure, and in the two Dockerfile copies it is quiet: matplotlib falls back to
-   a temp directory and warns once per process, so the symptom is a stderr line nobody
-   reads. The conftest copy is the exception — the suite renders in-process, so rule
-   11 turns that warning into a red build.
-   (d) `LIVENESS_INTERVAL_SECS`'s `maximum` (`_MAX_LIVENESS_SECS`, 60s, `config.py`) ↔
-   the `HEALTHCHECK`'s 90s staleness window (`Dockerfile`). The cap exists so a touch
-   cadence can never outlast the window; raise the window and the cap may follow. Lower
-   it below 60s and lower the cap with it, or a cadence the cap still accepts outlasts
-   the window and that container reports unhealthy. No build compares them.
+   The **liveness cap**: `LIVENESS_INTERVAL_SECS`'s `maximum` (`_MAX_LIVENESS_SECS`,
+   60s, `config.py`) must stay below the `HEALTHCHECK`'s 90s staleness window
+   (`Dockerfile`), or a cadence the cap accepts outlasts the window and that container
+   reports unhealthy. `just pins` compares the two numbers.
+   **`MPLCONFIGDIR` is checked where it runs, not by `just pins`.** It is written in
+   three places that hold DIFFERENT paths: the Dockerfile's test stage (`/tmp/mplcache`,
+   beside `RUFF_CACHE_DIR`), its runtime stage (`/home/app/.cache/matplotlib`, created
+   and chowned in the same `RUN` as `useradd`), and `tests/conftest.py` at module scope.
+   What must agree is that each is writable by the uid that runs there. Unwritable,
+   matplotlib logs one warning through `logging`, which rule 11 does not see, and
+   renders out of a `matplotlib-*` temp directory. `test_chart_pool.py` fails on that
+   fallback, which covers conftest's copy in the venv tier and the test stage's in the
+   container tier; the runtime stage runs `test -w "$MPLCONFIGDIR"` as its own uid at
+   build time.
 
 ## CI/CD and deployment
 

@@ -456,9 +456,9 @@ services:
     # is a pure pass-through, so without this service Prometheus holds nothing
     # but Tempo's span-derived metrics. Config: grafana/otelcol-metrics.yaml.
     #
-    # Version matches the otelcol-contrib build inside grafana/otel-lgtm:0.30.0
-    # — not one of `just pins`' enforced pairs; check by hand when bumping
-    # either image (like the bgutil sidecar pair).
+    # The two collectors run the same build. `just pins` holds this line to both
+    # image tags, so bumping either fails until the other is checked by hand:
+    # otel/opentelemetry-collector-contrib:0.157.0 is the otelcol-contrib build inside grafana/otel-lgtm:0.30.0
     #
     # OPT-IN (`metrics` profile), for the same reason the archive tier is: this
     # mounts the docker socket, and `:ro` restricts the INODE, not the API — any
