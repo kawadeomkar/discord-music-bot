@@ -24,7 +24,7 @@ else: no Docker, Redis or Discord. It takes about two minutes on an 18-core Mac.
 
 | Option | Use |
 |---|---|
-| `--full` | also every set of three commands, and failures during every pair: about 10 minutes. Run it before merging a change to the loop, the prefetch or `GuildQueue` |
+| `--full` | also every set of three commands, and failures during every pair: about 13 minutes. Run it before merging a change to the loop, the prefetch or `GuildQueue` |
 | `--only=TEXT` | only scenarios whose name contains TEXT, such as `--only=-clear` |
 | `--known` | also print the story of each open finding |
 
@@ -36,7 +36,7 @@ else: no Docker, Redis or Discord. It takes about two minutes on an 18-core Mac.
 | The bot never sits idle with a song in its queue | playback stops until someone notices |
 | The queue saved in Redis is the queue in memory, or is flagged for a rewrite | after a restart the bot plays the wrong songs |
 | The queue and player code raises nothing unexpected, and never freezes | the whole bot stops, in every server |
-| `-remove` takes out every song it names, except one that is starting to play | the bot says a song "is starting now" while another still plays, and plays the song the user removed |
+| `-remove` takes out every song it names, except one that is starting to play | the bot says a song "is starting now" while another still plays, and plays the song the user asked to remove |
 
 The last promise is `queue_remove_positions`' docstring ("#1 held by the prefetch is settled
 first, so the next song is removable") and `GuildQueue.remove`'s ("an in-flight dequeue is
