@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# vmb: launch, inspect and tear down ONE verification instance of discord-music-bot.
+# Usage: vmb up | doctor | state <guild_id> | snap <label> [guild_id] | redis <args...>
+#        | logs [n] | restart [--crash] | down | where
+# Config: ~/.config/verify-discord-music-bot/env (see SKILL.md "Launch").
+set -euo pipefail
+
+CONF="${VMB_CONF:-$HOME/.config/verify-discord-music-bot/env}"
+STATE_ROOT="${VMB_STATE_ROOT:-$HOME/.local/state/verify-discord-music-bot}"
+CURRENT="$STATE_ROOT/current"
+REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+POT=discord-pot-provider
+LIVE=discord-music-bot
+
+die() { echo "vmb: $*" >&2; exit 1; }
+note() { echo "vmb: $*" >&2; }
+
+# Reads KEY=VALUE lines without executing them (the file holds a token).
+conf_get() {
+    [ -f "$CONF" ] || die "missing $CONF — create it as SKILL.md 'Launch' describes"
+    local line
+    line="$(grep -E "^$1=" "$CONF" | tail -n 1 || true)"
+    line="${line#*=}"; line="${line%$'\r'}"
+    line="${line#\"}"; line="${line%\"}"; line="${line#\'}"; line="${line%\'}"
+    printf '%s' "$line"
+}
+
+run_dir() {
+    [ -L "$CURRENT" ] || die "no active run (start one with: vmb up)"
+    readlink "$CURRENT"
+}
+
+pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+
+# Alive AND still the process we recorded: a pid file outlives a reboot, its pid may not.
+pid_is() { pid_alive "${1:-}" && grep -q -- "$2" <<<"$(ps -o command= -p "$1" 2>/dev/null)"; }
+
+# Members of process group $1 whose environment names this run ($2): what a crashed bot
+# orphaned, and never a stranger that reused the id. The output is only grepped.
+group_members() {
+    local p
+    for p in $(pgrep -g "$1" 2>/dev/null || true); do
+        if ps -wwE -o command= -p "$p" 2>/dev/null | grep -F "LIVENESS_FILE=$2/alive" >/dev/null; then echo "$p"; fi
+    done
+}
+
+# Every descendant of $1, deepest first, so a kill never orphans a grandchild.
+descendants() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null || true); do
+        descendants "$child"
+        echo "$child"
+    done
+}
+
+redis_cli() {
+    local run port
+    run="$(run_dir)"; port="$(cat "$run/instance/redis.port")"
+    redis-cli -h 127.0.0.1 -p "$port" "$@"
+}
+
+tree_fingerprint() {
+    {
+        git -C "$REPO" rev-parse HEAD
+        git -C "$REPO" diff HEAD -- src pyproject.toml poetry.lock
+        (cd "$REPO" && git ls-files -o --exclude-standard -z -- src | xargs -0 shasum)
+    } | shasum | cut -c1-12
+}
+
+# The dev bot's PO-token sidecar runs only while a run is up. It is also the live
+# stack's sidecar, so it is never stopped while the live bot's container runs here.
+docker_ok() { command -v docker >/dev/null && docker info >/dev/null 2>&1; }
+pot_state() {
+    docker_ok || { echo "unknown (Docker not running)"; return 0; }
+    docker container inspect -f '{{.State.Status}}' "$POT" 2>/dev/null || echo "absent"
+}
+pot_up() {
+    docker_ok || { note "Docker is not running: no PO-token sidecar, so age-gated videos may fail"; return 0; }
+    if docker container inspect "$POT" >/dev/null 2>&1; then
+        docker start "$POT" >/dev/null || { note "could not start $POT"; return 0; }
+    else
+        (cd "$REPO" && docker compose up -d bgutil-pot-provider >/dev/null 2>&1) \
+            || { note "could not create $POT"; return 0; }
+    fi
+    note "PO-token sidecar $POT up on 127.0.0.1:4416"
+}
+pot_down() {
+    docker_ok || return 0
+    [ "$(docker container inspect -f '{{.State.Running}}' "$POT" 2>/dev/null)" = true ] || return 0
+    if [ "$(docker container inspect -f '{{.State.Running}}' "$LIVE" 2>/dev/null)" = true ]; then
+        note "leaving $POT up: the live bot's container $LIVE runs here and uses it"
+        return 0
+    fi
+    docker stop "$POT" >/dev/null && note "PO-token sidecar $POT stopped"
+}
+
+cmd_up() {
+    if [ -L "$CURRENT" ]; then
+        local old; old="$(readlink "$CURRENT")"
+        if pid_is "$(cat "$old/instance/bot.pid" 2>/dev/null || true)" '-m src.main'; then
+            die "a run is already active at $old — one dev token supports one instance (vmb down first)"
+        fi
+        note "cleaning up $old, whose bot is no longer running"
+        cmd_down >&2
+    fi
+    command -v redis-server >/dev/null || die "redis-server not on PATH (brew install redis)"
+    command -v ffmpeg >/dev/null || die "ffmpeg not on PATH (brew install ffmpeg)"
+    [ -x "$REPO/.venv/bin/python" ] || die "no venv at $REPO/.venv (run: just install)"
+
+    local token bot_id env_token
+    token="$(conf_get DISCORD_TOKEN)"; bot_id="$(conf_get VERIFY_BOT_ID)"
+    [ -n "$token" ] || die "DISCORD_TOKEN is empty in $CONF"
+    [ -n "$bot_id" ] || die "VERIFY_BOT_ID is empty in $CONF"
+    env_token="$(grep -E '^DISCORD_TOKEN=' "$REPO/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    env_token="${env_token%$'\r'}"
+    env_token="${env_token#\"}"; env_token="${env_token%\"}"; env_token="${env_token#\'}"; env_token="${env_token%\'}"
+    # The part before the first dot is the application's id, so a rotated token for the
+    # live bot is refused too.
+    [ "${token%%.*}" != "${env_token%%.*}" ] || die "the verify token belongs to the same bot as .env's DISCORD_TOKEN (the live bot); refusing"
+
+    # Ask Discord who the token is before opening a gateway session; curl reads the
+    # header from stdin so the token never appears in argv.
+    local me
+    me="$(printf 'header = "Authorization: Bot %s"\n' "$token" \
+        | curl -sS --max-time 15 --config - https://discord.com/api/v10/users/@me)" \
+        || die "could not reach discord.com to check the token"
+    case "$me" in
+        *"\"id\": \"$bot_id\""* | *"\"id\":\"$bot_id\""*) ;;
+        *) die "token does not belong to VERIFY_BOT_ID=$bot_id; Discord said: $(printf '%s' "$me" | head -c 200)" ;;
+    esac
+
+    local run_id run inst port
+    run_id="$(date +%Y%m%d-%H%M%S)-$$"
+    run="$STATE_ROOT/runs/$run_id"; inst="$run/instance"
+    mkdir -p "$inst/redis" "$run/evidence"
+    port="$("$REPO/.venv/bin/python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+    echo "$port" > "$inst/redis.port"
+    git -C "$REPO" rev-parse HEAD > "$inst/head"
+    tree_fingerprint > "$inst/tree"
+    ln -s "$run" "$CURRENT"
+
+    redis-server --port "$port" --bind 127.0.0.1 --dir "$inst/redis" --save '' \
+        --appendonly no --daemonize yes --pidfile "$inst/redis.pid" --logfile "$inst/redis.log" >/dev/null
+    local p
+    for _ in $(seq 1 50); do
+        grep -q PONG <<<"$(redis-cli -h 127.0.0.1 -p "$port" PING 2>/dev/null)" && break
+        sleep 0.1
+    done
+    grep -q PONG <<<"$(redis-cli -h 127.0.0.1 -p "$port" PING)" || die "private redis did not answer on $port"
+    pot_up
+    start_bot "$run" "$token" "$bot_id" || { cmd_down; die "$START_FAILED"; }
+}
+
+# Launch the bot against the run's Redis and wait for READY. On failure it sets
+# START_FAILED and returns 1, leaving the teardown to the caller.
+start_bot() {
+    local run="$1" token="$2" bot_id="$3" inst port p
+    inst="$run/instance"; port="$(cat "$inst/redis.port")"
+    # `just run` loads .env but never overrides an exported variable, so these win.
+    # A background job of a script starts with SIGINT ignored, and Python then skips
+    # its KeyboardInterrupt handler; perl resets it so `vmb down` can stop it cleanly.
+    # setpgrp makes just.pid the run's process group, which outlives a crashed bot.
+    (
+        cd "$REPO"
+        unset PYTHONPATH
+        export DISCORD_TOKEN="$token"
+        export REDIS_URL="redis://127.0.0.1:$port"
+        export OTEL_SDK_DISABLED=true HISTORY_ARCHIVE_ENABLED=false ENVIRONMENT=verify
+        export LIVENESS_FILE="$inst/alive" LIVENESS_INTERVAL_SECS=2 PYTHONUNBUFFERED=1
+        exec nohup perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV or die "exec: $!"' \
+            just run >"$inst/bot.log" 2>&1 </dev/null
+    ) &
+    echo $! > "$inst/just.pid"
+
+    local bot_pid=""
+    for _ in $(seq 1 100); do
+        for p in $(descendants "$(cat "$inst/just.pid")"); do
+            grep -q -- '-m src.main' <<<"$(ps -o command= -p "$p" 2>/dev/null)" && bot_pid="$p"
+        done
+        [ -n "$bot_pid" ] && break
+        sleep 0.1
+    done
+    [ -n "$bot_pid" ] || { START_FAILED="bot process never started; see the log copied to evidence/"; return 1; }
+    echo "$bot_pid" > "$inst/bot.pid"
+
+    # Ready = on_ready logged under the expected id AND the cog loaded.
+    for _ in $(seq 1 120); do
+        pid_alive "$bot_pid" || { START_FAILED="bot exited during startup; see $run/evidence/bot.log"; return 1; }
+        if grep -q "# $bot_id" "$inst/bot.log" && grep -q "Bot cogs: \[.*MusicBot" "$inst/bot.log" \
+            && grep -q "Bot guilds: " "$inst/bot.log"; then
+            echo "run:      $run"
+            echo "evidence: $run/evidence"
+            echo "redis:    127.0.0.1:$port"
+            echo "bot pid:  $bot_pid"
+            grep -o 'Bot: [^"]*' "$inst/bot.log" | head -n 1
+            grep -o 'Bot guilds: [^"]*' "$inst/bot.log" | head -n 1
+            echo "READY"
+            return 0
+        fi
+        sleep 0.5
+    done
+    START_FAILED="not ready after 60s; see $run/evidence/bot.log"
+    return 1
+}
+
+# Restart the bot and keep the run's Redis, so what it parked survives: the restart
+# path a deploy takes. --crash sends SIGKILL instead, so close() never runs.
+cmd_restart() {
+    local mode="${1:-}" run inst just_pid bot_pid p n tree=""
+    case "$mode" in "" | --crash) ;; *) die "usage: vmb restart [--crash]" ;; esac
+    run="$(run_dir)"; inst="$run/instance"
+    just_pid="$(cat "$inst/just.pid" 2>/dev/null || true)"
+    bot_pid="$(cat "$inst/bot.pid" 2>/dev/null || true)"
+    pid_is "$bot_pid" '-m src.main' || die "the bot is not running; vmb down, then vmb up"
+    # Collected first: a killed bot's children reparent and are no longer its descendants.
+    tree="$(descendants "$bot_pid") $bot_pid"
+    if pid_is "$just_pid" 'just run'; then tree="$tree $(descendants "$just_pid") $just_pid"; fi
+    if [ -n "$just_pid" ]; then tree="$tree $(group_members "$just_pid" "$inst")"; fi
+    if [ "$mode" = --crash ]; then kill -KILL "$bot_pid"; else kill -INT "$bot_pid"; fi
+    for _ in $(seq 1 60); do pid_alive "$bot_pid" || break; sleep 0.5; done
+    for p in $tree; do pid_alive "$p" && { note "killing leftover pid $p"; kill -KILL "$p" 2>/dev/null || true; }; done
+    n=1; while [ -e "$inst/bot.log.$n" ]; do n=$((n + 1)); done
+    mv "$inst/bot.log" "$inst/bot.log.$n"
+    git -C "$REPO" rev-parse HEAD > "$inst/head"
+    tree_fingerprint > "$inst/tree"
+    note "bot stopped (${mode:-SIGINT}); its log is bot.log.$n; starting again on redis $(cat "$inst/redis.port")"
+    start_bot "$run" "$(conf_get DISCORD_TOKEN)" "$(conf_get VERIFY_BOT_ID)" || { cmd_down; die "$START_FAILED"; }
+}
+
+cmd_doctor() {
+    local run inst bot_pid bot_id port ok=1
+    run="$(run_dir)"; inst="$run/instance"
+    bot_pid="$(cat "$inst/bot.pid" 2>/dev/null || true)"; bot_id="$(conf_get VERIFY_BOT_ID)"
+    port="$(cat "$inst/redis.port")"
+    check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; ok=0; fi; }
+    check "bot process $bot_pid is alive and is src.main" \
+        "pid_is '$bot_pid' '-m src.main'"
+    check "event loop turning (liveness file touched <10s ago)" \
+        "[ -f '$inst/alive' ] && [ \$(( \$(date +%s) - \$(stat -f %m '$inst/alive') )) -lt 10 ]"
+    check "logged in as VERIFY_BOT_ID=$bot_id (not the live bot)" "grep -q '# $bot_id' '$inst/bot.log'"
+    check "private redis 127.0.0.1:$port answers PONG" \
+        "redis-cli -h 127.0.0.1 -p '$port' PING 2>/dev/null | grep -q PONG"
+    check "port $port is owned by our redis pid" \
+        "lsof -nP -iTCP:'$port' -sTCP:LISTEN -t 2>/dev/null | grep -qx \"\$(cat '$inst/redis.pid')\""
+    check "code unchanged since launch (HEAD + src diff fingerprint)" \
+        "[ \"\$(tree_fingerprint)\" = \"\$(cat '$inst/tree')\" ]"
+    echo "info  PO-token sidecar $POT: $(pot_state)"
+    echo "info  launched at $(cut -c1-8 "$inst/head"), log lines: $(wc -l < "$inst/bot.log" | tr -d ' '), ERROR lines: $(grep -c '"level": *"error"' "$inst/bot.log" || true)"
+    [ "$ok" -eq 1 ] && echo "HEALTHY" || { echo "UNHEALTHY — fix or 'vmb down && vmb up' before driving"; return 1; }
+}
+
+cmd_state() {
+    local g="${1:?usage: vmb state <guild_id>}" k t
+    for k in state now_playing queue history config; do
+        t="$(redis_cli TYPE "guild:$g:$k")"
+        echo "== guild:$g:$k ($t)"
+        case "$t" in
+            hash) redis_cli HGETALL "guild:$g:$k" | paste - - ;;
+            list) redis_cli LRANGE "guild:$g:$k" 0 -1 ;;
+            string) redis_cli GET "guild:$g:$k" ;;
+            none) ;;
+            *) redis_cli DUMP "guild:$g:$k" >/dev/null && echo "(type $t)" ;;
+        esac
+    done
+}
+
+cmd_snap() {
+    local label="${1:?usage: vmb snap <label> [guild_id]}" g="${2:-$(conf_get VERIFY_GUILD_ID)}" run out bot_pid kids
+    run="$(run_dir)"; out="$run/evidence/snap-$(date +%H%M%S)-$label.txt"
+    bot_pid="$(cat "$run/instance/bot.pid")"
+    {
+        echo "# $label at $(date -u +%FT%TZ), guild $g"
+        echo "## redis"; cmd_state "$g"
+        echo "## bot child processes"
+        kids="$(for p in $(descendants "$bot_pid"); do ps -o pid=,command= -p "$p" | cut -c1-200 || true; done)"
+        [ -z "$kids" ] || printf '%s\n' "$kids"
+        # Counted from the command name, so the yt-dlp pool's python children never match.
+        echo "## ffmpeg children: $(printf '%s\n' "$kids" | awk '$2 ~ /(^|\/)ffmpeg$/' | wc -l | tr -d ' ')"
+        echo "## last 40 log lines"; tail -n 40 "$run/instance/bot.log"
+    } > "$out"
+    echo "$out"
+}
+
+cmd_down() {
+    local run inst p just_pid bot_pid
+    run="$(run_dir)"; inst="$run/instance"
+    just_pid="$(cat "$inst/just.pid" 2>/dev/null || true)"
+    bot_pid="$(cat "$inst/bot.pid" 2>/dev/null || true)"
+    local tree=""
+    if pid_is "$bot_pid" '-m src.main'; then tree="$(descendants "$bot_pid") $bot_pid"; else bot_pid=""; fi
+    if pid_is "$just_pid" 'just run'; then tree="$tree $(descendants "$just_pid") $just_pid"; fi
+    if [ -n "$just_pid" ]; then tree="$tree $(group_members "$just_pid" "$inst")"; fi
+    # SIGINT is the graceful path: asyncio.run cancels main, MusicBotApp.close() unwinds.
+    if pid_alive "$bot_pid"; then
+        kill -INT "$bot_pid" 2>/dev/null || true
+        for _ in $(seq 1 60); do pid_alive "$bot_pid" || break; sleep 0.5; done
+    fi
+    for p in $tree; do pid_alive "$p" && { note "killing leftover pid $p"; kill -KILL "$p" 2>/dev/null || true; }; done
+    if [ -f "$inst/redis.pid" ] && pid_is "$(cat "$inst/redis.pid")" ":$(cat "$inst/redis.port")"; then
+        p="$(cat "$inst/redis.pid")"
+        kill "$p" 2>/dev/null || true
+        for _ in $(seq 1 50); do pid_alive "$p" || break; sleep 0.1; done
+    fi
+    [ -f "$inst/bot.log" ] && cp "$inst/bot.log" "$run/evidence/bot.log"
+    for p in "$inst"/bot.log.*; do [ -f "$p" ] && cp "$p" "$run/evidence/"; done
+    rm -rf "$inst"
+    rm -f "$CURRENT"
+    pot_down
+    echo "stopped; evidence kept at $run/evidence"
+    ls -1 "$run/evidence"
+}
+
+case "${1:-}" in
+    up) cmd_up ;;
+    doctor) cmd_doctor ;;
+    state) shift; cmd_state "$@" ;;
+    snap) shift; cmd_snap "$@" ;;
+    redis) shift; redis_cli "$@" ;;
+    logs) tail -n "${2:-50}" "$(run_dir)/instance/bot.log" ;;
+    where) run_dir ;;
+    restart) shift; cmd_restart "$@" ;;
+    down) cmd_down ;;
+    *) sed -n '2,5p' "$0" | sed 's/^# //'; exit 2 ;;
+esac

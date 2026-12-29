@@ -246,7 +246,7 @@ Everything a change needs only while touching its own files lives in path-scoped
 rule files, each loaded when Claude reads or edits a file its `paths:` frontmatter
 names — the architecture, the concurrency primitives, the configuration reference,
 the recipes, the test layout and the build. Read one directly to reason about a subsystem without
-opening its files. `.gitignore` excludes `.claude/*` except `rules/`.
+opening its files. `.gitignore` excludes `.claude/*` except `rules/` and `skills/`.
 
 | Rule file | Covers |
 |---|---|
