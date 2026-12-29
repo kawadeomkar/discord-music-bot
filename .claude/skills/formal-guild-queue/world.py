@@ -292,22 +292,13 @@ def _counted(insert: Any) -> Any:
     return wrapper
 
 
-# Finding 4: a removal chooses whether to settle the prefetch before it waits for the
-# queue's mutex, so the queue it then holds can call for the settle it skipped.
-REMOVAL_WAITED = "a removal waited for the queue's mutex"
-
-
 def _judged(remove: Any) -> Any:
     """The real remove or remove_positions, noting a song it kept as starting while
     another song plays. Only the loop starts a song, inside the mutex hold the removal
     chose under, so a song playing here was already playing when it chose."""
 
-    async def wrapper(self: Any, *args: Any) -> Any:
-        # asyncio.Lock.acquire() waits while the lock is held or another task is
-        # queued for it, which is the case for a moment after each release.
-        lock = self._mutex
-        waited = lock.locked() or any(not w.cancelled() for w in lock._waiters or ())
-        outcome = await remove(self, *args)
+    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        outcome = await remove(self, *args, **kwargs)
         playing = WORLD.voice.song
         if (outcome.blocked or outcome.starting) and playing is not None:
             if outcome.starting:
@@ -316,8 +307,6 @@ def _judged(remove: Any) -> Any:
                 needle, tier = args
                 claims = list(self._items)[: self._cursor]
                 kept = [item for item in claims if needle.tier_of(item) is tier]
-            if waited:
-                WORLD.triggers.add(REMOVAL_WAITED)
             names = ", ".join(label(item) for item in kept)
             WORLD.kept.append(
                 f"{names} as starting while {label(playing.queued)} plays"

@@ -12,7 +12,14 @@ import re
 from zoneinfo import ZoneInfo
 import time
 from typing import Any, Never, Optional, cast
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Sequence,
+)
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -25,7 +32,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from src.debug import DebugSettings, RuntimeSnapshot
 from src.guild_history import GuildHistory
 
-from src.guild_queue import GuildQueue, RemoveMode, remove_matcher
+from src.guild_queue import GuildQueue, RemoveMode, RemoveOutcome, remove_matcher
 from src.guild_state import (
     DEFAULT_TIMEZONE,
     ConfigField,
@@ -1947,13 +1954,19 @@ class TestQueueRemoveWithAPrefetch:
         mock_author: MagicMock,
         fake_redis: aioredis.Redis,
     ) -> None:
-        """The prefetch's stream failed and its retirement waits on the mutex a
-        -play put holds when -remove cancels it. The claim must come back with the
-        cancel: left standing, remove() skips the head as claimed and the next
-        commit settles it in place of its own song, so every later song stays
-        queued once it has played."""
+        """-remove waits on the mutex a -play put holds; the prefetch's stream
+        then fails and its retirement waits behind it. Holding the mutex, -remove
+        settles the prefetch, and the cancel lands in that wait. The claim must
+        come back with the cancel: left standing, remove() skips the head as
+        claimed and the next commit settles it in place of its own song, so every
+        later song stays queued once it has played."""
         await self._queue(music_player, mock_author)
-        stream = AsyncMock(side_effect=RuntimeError("stream failed"))
+        fail = asyncio.Event()
+
+        async def stream(_self: Any, _source: Any, **_: Any) -> Never:
+            await fail.wait()
+            raise RuntimeError("stream failed")
+
         with (
             patch.object(
                 MusicPlayer,
@@ -1964,13 +1977,15 @@ class TestQueueRemoveWithAPrefetch:
         ):
             async with music_player.queue._mutex:  # the -play put
                 prefetch = music_player.ensure_prefetch()
-                while not stream.await_count:
-                    await asyncio.sleep(0)
                 removal = asyncio.create_task(
                     player_remove(music_player, "https://yt.com/v=0")
                 )
-                while not prefetch.done():
+                for _ in range(5):
                     await asyncio.sleep(0)
+                fail.set()
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert not prefetch.done()  # its retirement waits on the mutex
             outcome = await removal
 
         assert prefetch.cancelled()
@@ -2191,6 +2206,77 @@ class TestQueueRemoveWithAPrefetch:
 
         assert music_player._prefetch_task is None
         assert spawned == []
+
+    async def _claimed_while_waiting(
+        self,
+        music_player: MusicPlayer,
+        song: Any,
+        remove: Callable[[], Coroutine[Any, Any, RemoveOutcome]],
+    ) -> RemoveOutcome:
+        """Run `remove` while another bulk mutation holds the queue's mutex, and
+        let a prefetch claim the head before it gets the mutex: what the Now
+        Playing card's prefetch does during a -play --next's mirror write."""
+        await music_player.queue._mutex.acquire()
+        removing = asyncio.create_task(remove())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        _completed_prefetch(music_player, song)
+        music_player.queue._mutex.release()
+        outcome = await removing
+        await asyncio.gather(*list(music_player._background_tasks))
+        return outcome
+
+    async def test_a_head_claimed_while_the_removal_waits_is_still_removable(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned: list[str],
+    ) -> None:
+        """Whether to settle is decided against the queue the removal holds, not
+        the one it saw before waiting for the mutex."""
+        await self._queue(music_player, mock_author)
+        _playing(music_player, live_song)
+        song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
+        song.cleanup = MagicMock()
+
+        outcome = await self._claimed_while_waiting(
+            music_player,
+            song,
+            lambda: player_remove(music_player, "https://yt.com/v=0"),
+        )
+
+        assert outcome.blocked is None
+        assert outcome.positions == [1]
+        assert outcome.prefetch_settled is True
+        song.cleanup.assert_called_once()
+
+    async def test_pos_1_claimed_while_the_removal_waits_is_still_removable(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned: list[str],
+    ) -> None:
+        """A song is playing, so the head is the prefetch's claim, not a song
+        starting: the removal settles it and takes #1."""
+        await self._queue(music_player, mock_author)
+        _playing(music_player, live_song)
+        song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
+        song.cleanup = MagicMock()
+
+        outcome = await self._claimed_while_waiting(
+            music_player, song, lambda: music_player.queue_remove_positions([1])
+        )
+
+        assert outcome.starting == ()
+        assert [queue_object(i).webpage_url for i in outcome.removed] == [
+            "https://yt.com/v=0"
+        ]
+        assert outcome.prefetch_settled is True
+        song.cleanup.assert_called_once()
 
     async def test_pos_1_removes_the_head_a_completed_prefetch_holds(
         self,

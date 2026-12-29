@@ -17,6 +17,19 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.63.4 — 2026-12-29
+
+**`-remove` no longer refuses the next song as "starting now" while another song plays.**
+While a song plays, the bot loads the next one early. A `-remove` that had to wait for
+another queue change, such as a `-play --next` or a second `-remove`, decided whether to
+take the next song back from that early load before the wait, not after. If the load
+claimed the song during the wait, `-remove` kept it, said it was starting now, and the bot
+played the song the user had removed. It needed two queue commands as a song started, so
+it was rare.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.63.1 — 2026-12-28
 
 **The bot no longer installs orjson, whose memory-safety bugs have no fixed release.**
