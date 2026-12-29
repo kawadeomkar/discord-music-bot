@@ -56,7 +56,7 @@ start an enabled archive without it. Disabled (the default), no Postgres is need
    re-include a file whose parent directory is excluded). Comments carry the invariant
    inline and link to an anchor for the long-form context they no longer repeat
    (`See docs/ARCHITECTURE.md#queue-invariant`) — **read the anchor, it resolves.**
-   Renaming one of its headings orphans those pointers silently; nothing checks them yet.
+   Renaming one of its headings orphans those pointers; `tests/test_docs.py` fails on that.
    Any other `docs/*.md` path is local-only working material (plans, reviews,
    proposals): do not try to read it and do not treat its absence as an error. No such
    reference survives in `src/` or `tests/` today, and new ones do not belong there —
