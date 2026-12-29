@@ -10,11 +10,13 @@ docs/*
 
 # Claude Code. CLAUDE.md is deliberately NOT ignored — it is the working guide to
 # this codebase and has to reach anyone who clones, same as docs/ARCHITECTURE.md.
-# .claude/ stays local: it holds per-developer settings and session state. rules/ is
-# the exception — the path-scoped half of CLAUDE.md. The negation needs `.claude/*`:
-# git cannot re-include a file whose parent directory is excluded.
+# .claude/ stays local: it holds per-developer settings and session state. rules/ (the
+# path-scoped half of CLAUDE.md) and skills/ (the project's verification skills) are
+# the exceptions. The negations need `.claude/*`: git cannot re-include a file whose
+# parent directory is excluded.
 .claude/*
 !.claude/rules/
+!.claude/skills/
 
 # PyCharm and misc
 .idea
