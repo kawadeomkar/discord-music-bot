@@ -17,7 +17,7 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
-## 2.63.4 — 2026-12-29
+## 2.63.4 — 2026-12-28
 
 **`-remove` no longer refuses the next song as "starting now" while another song plays.**
 While a song plays, the bot loads the next one early. A `-remove` that had to wait for
