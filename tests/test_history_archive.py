@@ -1566,7 +1566,8 @@ class TestTombstones:
         """mutation guard: routing a tombstone through parse_history_entry. A
         tombstone is not corrupt data — there is no data — so treating it as a
         parse failure logs recoverable corruption instead of a lost play, and
-        leans on an empty payload surviving orjson, which it does by accident."""
+        leans on an empty payload surviving the JSON decode, which it does by
+        accident."""
         await _push(fake_redis, 1)
         await self._tombstone(fake_redis, drainer)
         with patch(

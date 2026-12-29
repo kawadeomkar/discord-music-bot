@@ -17,6 +17,23 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.63.1 — 2026-12-28
+
+**The bot no longer installs orjson, whose memory-safety bugs have no fixed release.**
+Four advisories (PYSEC-2026-4403 to PYSEC-2026-4406) cover every orjson version. Two
+are buffer overflows while writing JSON, which the bot did when caching Spotify track
+lists, whose names come from outside the bot. The bot now uses Python's built-in
+`json`, and drops `ujson` too. discord.py, which used orjson for all of its Discord
+traffic only because it was installed, now falls back to the built-in module as well.
+
+- **Nothing you see changes.** Everything the bot stores in Redis is written byte for
+  byte as before, so songs queued before the upgrade are removed and resumed as usual.
+- **Docker deployments:** nothing to do beyond deploying the new image.
+- **Running from a venv** (`just run`): `poetry install` leaves orjson installed, and
+  discord.py keeps using it while it is there. Run `poetry sync` once with the groups and
+  extras you install, or recreate the venv.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.63.0 — 2026-12-27
 
 **`-remove` takes queue positions.** `-remove --pos 3` removes whatever is third in

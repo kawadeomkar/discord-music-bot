@@ -19,7 +19,7 @@ from typing import (
     get_args,
 )
 
-import orjson
+import json
 import redis.asyncio as aioredis
 from redis.asyncio.client import Pipeline
 from redis.backoff import ExponentialBackoff
@@ -31,7 +31,7 @@ from redis.exceptions import WatchError
 from redis.asyncio.retry import Retry
 from redis.typing import EncodableT, FieldT
 
-from src import config
+from src import config, wire
 from src.guild_state import (
     parse_number_fields,
     CONFIG_DOMAIN,
@@ -190,12 +190,12 @@ async def close_redis_pool(pool: aioredis.ConnectionPool) -> None:
 
 
 async def cache_get(redis: Optional[aioredis.Redis], key: str) -> Any:
-    """Get and orjson-decode a cached value. None on miss, error, or redis=None."""
+    """Get and JSON-decode a cached value. None on miss, error, or redis=None."""
     if redis is None:
         return None
     try:
         val = await redis.get(key)
-        return orjson.loads(val) if val is not None else None
+        return json.loads(val) if val is not None else None
     except Exception as e:
         log.warning(f"cache_get failed [{key}]: {e}")
         return None
@@ -204,12 +204,12 @@ async def cache_get(redis: Optional[aioredis.Redis], key: str) -> Any:
 async def cache_set(
     redis: Optional[aioredis.Redis], key: str, value: Any, ttl: int
 ) -> None:
-    """orjson-encode and set a value with TTL. No-ops when redis is None; errors
-    are logged and swallowed."""
+    """JSON-encode (src.wire) and set a value with TTL. No-ops when redis is
+    None; errors are logged and swallowed."""
     if redis is None:
         return
     try:
-        await redis.set(key, orjson.dumps(value), ex=ttl)
+        await redis.set(key, wire.dumps(value), ex=ttl)
     except Exception as e:
         log.warning(f"cache_set failed [{key}]: {e}")
 
@@ -228,7 +228,7 @@ async def cache_del(redis: Optional[aioredis.Redis], key: str) -> bool:
 
 
 # ── Spotify auth token cache ──────────────────────────────────────────────────
-# Not cache_get/cache_set: the token is a raw string scalar, and orjson would
+# Not cache_get/cache_set: the token is a raw string scalar, and JSON would
 # double-encode it.
 
 _SPOTIFY_TOKEN_KEY = "spotify:auth:token"
@@ -273,8 +273,8 @@ async def spotify_token_get_with_ttl(
 
 
 # ── -analytics rendered chart cache ───────────────────────────────────────────
-# Raw bytes, not cache_get/cache_set (orjson would base64 a PNG); the pool is
-# decode_responses=False, so redis.get() hands back bytes. Both keys are TTL'd,
+# Raw bytes, not cache_get/cache_set (JSON cannot carry a PNG's bytes); the pool
+# is decode_responses=False, so redis.get() hands back bytes. Both keys are TTL'd,
 # so they stay volatile-lru candidates and rule 12's non-evictable keys are
 # untouched. See docs/ARCHITECTURE.md#analytics-rendering.
 

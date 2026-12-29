@@ -641,7 +641,7 @@ class TestLeaderboardCache:
         await command_callback(MusicBot.leaderboard)(
             music_bot, mock_ctx, flags=_lb_flags()
         )
-        # Byte-identical off the cache: snowflake ids survive orjson as ints.
+        # Byte-identical off the cache: snowflake ids survive JSON as ints.
         assert mock_ctx.send.call_args[1]["embed"].description == rendered
 
     async def test_without_redis_every_call_queries(

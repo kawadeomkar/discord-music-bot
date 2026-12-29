@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from typing import Any, Final, Optional, Protocol, cast
 
 import asyncpg
-import orjson
+import json
 import redis.asyncio as aioredis
 from opentelemetry import trace
 from opentelemetry.trace import Span
@@ -394,7 +394,7 @@ def _json(row: asyncpg.Record, key: str) -> list:
     raw = row[key]
     if raw is None:
         return []
-    parsed = orjson.loads(raw if isinstance(raw, (bytes, str)) else str(raw))
+    parsed = json.loads(raw if isinstance(raw, (bytes, str)) else str(raw))
     return parsed if isinstance(parsed, list) else []
 
 
@@ -869,8 +869,8 @@ class PostgresHistoryArchive:
         this parser would be lossy, and the dedup identity is an md5 of payload,
         so one entry seen by two builds would count as two failures."""
         detail = str(error).replace("\x00", "")[:_REJECT_DETAIL_MAX]
-        # serialize_history_entry cannot raise: __post_init__ already proved the
-        # entry orjson-encodable.
+        # serialize_history_entry cannot raise on a number: __post_init__ already
+        # clamped every one into the range the encoder accepts.
         payload = wire if wire is not None else serialize_history_entry(entry)
         try:
             pool = await self._ensure()

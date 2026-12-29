@@ -17,13 +17,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import discord
-import orjson
 import pytest
 from redis.asyncio import Redis
 from discord.ext import commands
 from opentelemetry import trace as trace_api
 
-from src import config, debug, settings_card
+from src import config, debug, settings_card, wire
 from src.commands import debug as debug_cmd
 from src.guild_state import GuildConfig
 from src.history_archive import ArchiveStats
@@ -2583,7 +2582,7 @@ class TestContainerMetrics:
         response = MagicMock()
         response.raise_for_status = MagicMock(side_effect=raises)
         if body is None:
-            body = b"" if payload is None else orjson.dumps(payload)
+            body = b"" if payload is None else wire.dumps(payload)
         served: bytes = body
         response.content = MagicMock()
         response.content.read = AsyncMock(side_effect=lambda n: served[:n])

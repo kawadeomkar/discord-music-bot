@@ -9,6 +9,7 @@ test_leaderboard.py and test_debug.py already make.
 import asyncio
 import contextlib
 import dataclasses
+import json
 import time
 from concurrent.futures.process import BrokenProcessPool
 from collections.abc import AsyncIterator
@@ -17,10 +18,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
-import orjson
 import pytest
 
-from src import analytics_card, analytics_render, chart_pool, config
+from src import analytics_card, analytics_render, chart_pool, config, wire
 from src.analytics_card import ALLOWED_DAYS, TOP_N
 from src.guild_state import (
     WAIT_UNAVAILABLE,
@@ -209,10 +209,10 @@ class TestCacheTtl:
 
 
 class TestCacheCodec:
-    def test_round_trip_through_orjson_is_lossless(self) -> None:
+    def test_round_trip_through_json_is_lossless(self) -> None:
         m = _metrics()
         decoded = analytics_card.from_cache(
-            orjson.loads(orjson.dumps(analytics_card.to_cache(m)))
+            json.loads(wire.dumps(analytics_card.to_cache(m)))
         )
         assert decoded == m
 
@@ -222,7 +222,7 @@ class TestCacheCodec:
         Postgres on every invocation."""
         m = AnalyticsMetrics(days=30, today_start_epoch=_TODAY)
         decoded = analytics_card.from_cache(
-            orjson.loads(orjson.dumps(analytics_card.to_cache(m)))
+            json.loads(wire.dumps(analytics_card.to_cache(m)))
         )
         assert decoded == m
         assert decoded is not None and decoded.is_empty
@@ -1192,7 +1192,7 @@ class TestPngCache:
         on the digest or every aggregate hit would re-render."""
         fresh = _metrics()
         rebuilt = analytics_card.from_cache(
-            orjson.loads(orjson.dumps(analytics_card.to_cache(fresh)))
+            json.loads(wire.dumps(analytics_card.to_cache(fresh)))
         )
         assert rebuilt is not None
         assert analytics_card.aggregate_digest(rebuilt) == (

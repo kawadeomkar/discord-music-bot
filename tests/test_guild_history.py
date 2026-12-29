@@ -274,7 +274,7 @@ class TestRecentIsRedisOnly:
 
     async def test_the_two_legs_dedup_exactly(self, store: GuildRedisStore) -> None:
         """Both legs carry the same time.time() float — the deque holds the object
-        add() appended, the list holds it through orjson, which round-trips a
+        add() appended, the list holds it through JSON, which round-trips a
         double without loss — so identity is equality. No lossy boundary (the
         archive's µs-truncating timestamptz) is left on this path.
         """

@@ -19,11 +19,10 @@ import time
 from typing import TYPE_CHECKING, Any, Final, Optional
 
 import discord
-import orjson
 from discord.ext import commands
 from opentelemetry import trace
 
-from src import analytics_render, chart_pool as chart_pool_mod, config
+from src import analytics_render, chart_pool as chart_pool_mod, config, wire
 from src.guild_state import (
     WAIT_UNAVAILABLE,
     AnalyticsMetrics,
@@ -153,7 +152,7 @@ _SCALARS: Final[dict[str, Any]] = {
 
 
 def to_cache(metrics: AnalyticsMetrics) -> dict:
-    """Plain dicts and lists for orjson."""
+    """Plain dicts and lists for the JSON cache."""
     out: dict[str, Any] = {k: getattr(metrics, k) for k in _SCALARS}
     out["wait_pcts"] = list(metrics.wait_pcts)
     for key, (_, fields) in _WIRE.items():
@@ -185,7 +184,7 @@ def aggregate_digest(metrics: AnalyticsMetrics) -> str:
     """A short fingerprint of the aggregate for the PNG key. Sorted keys, so a
     cache hit rebuilt through from_cache digests the same; blake2b at 8 bytes is a
     cache discriminator, not a security boundary."""
-    blob = orjson.dumps(to_cache(metrics), option=orjson.OPT_SORT_KEYS)
+    blob = wire.dumps(to_cache(metrics), sort_keys=True)
     return hashlib.blake2b(blob, digest_size=8).hexdigest()
 
 

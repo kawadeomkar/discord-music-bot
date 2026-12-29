@@ -1,6 +1,7 @@
 """Tests for src/youtube.py — YTDL config, yt_source, yt_stream, and stream cache."""
 
 import asyncio
+import json
 import math
 import signal
 import copy
@@ -21,7 +22,6 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import aiohttp
 import discord
-import orjson
 from opentelemetry import trace as trace_api
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -31,7 +31,7 @@ import pytest
 from redis.asyncio import Redis
 from yt_dlp.utils import DownloadError, UnsupportedError
 
-from src import config
+from src import config, wire
 from src.redis_client import cache_set
 from src import ytdlp_pool as ytdlp_pool_module
 from src.telemetry import configure_worker_logging
@@ -900,7 +900,6 @@ class TestYTSource:
         self, mock_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         """user_input is set to the search string even on a Redis cache hit."""
-        import orjson as _orjson
 
         cached = {
             "webpage_url": "https://yt.com/v=cached",
@@ -908,9 +907,7 @@ class TestYTSource:
             "duration": 120,
             "uploader": "Chan",
         }
-        await fake_redis.set(
-            "ytdl:source:cached search", _orjson.dumps(cached), ex=3600
-        )
+        await fake_redis.set("ytdl:source:cached search", wire.dumps(cached), ex=3600)
         result = await YTDL.yt_source(
             mock_ctx.author,
             "cached search",
@@ -927,7 +924,6 @@ class TestYTSource:
         self, mock_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         """thumbnail is restored from the cached entry on a Redis cache hit."""
-        import orjson as _orjson
 
         cached = {
             "webpage_url": "https://yt.com/v=cached",
@@ -936,9 +932,7 @@ class TestYTSource:
             "uploader": "Chan",
             "thumbnail": "https://img.yt.com/cached.jpg",
         }
-        await fake_redis.set(
-            "ytdl:source:cached search", _orjson.dumps(cached), ex=3600
-        )
+        await fake_redis.set("ytdl:source:cached search", wire.dumps(cached), ex=3600)
         result = await YTDL.yt_source(
             mock_ctx.author,
             "cached search",
@@ -989,7 +983,7 @@ class TestYTSource:
             "duration": 120,
             "uploader": "Chan",
         }
-        await fake_redis.set("ytdl:source:shared term", orjson.dumps(cached), ex=3600)
+        await fake_redis.set("ytdl:source:shared term", wire.dumps(cached), ex=3600)
 
         result = await YTDL.yt_source(
             mock_ctx.author,
@@ -1006,9 +1000,7 @@ class TestYTSource:
             "secondAskTrack",
             "secondAskList",
         )
-        entry = orjson.loads(
-            cast(bytes, await fake_redis.get("ytdl:source:shared term"))
-        )
+        entry = json.loads(cast(bytes, await fake_redis.get("ytdl:source:shared term")))
         assert "source_id" not in entry and "collection_id" not in entry
 
     async def test_yt_source_caches_thumbnail_for_next_lookup(
@@ -2558,7 +2550,7 @@ class TestMusicSearchFallback:
 # Music search responses recorded live (InnerTube WEB_REMIX, hl=en, signed out),
 # trimmed to the keys _music_search_entries reads. Keyed by ask, then "all" (no
 # filter) or "songs" (the songs section).
-_YTMUSIC: dict[str, dict[str, Any]] = orjson.loads(
+_YTMUSIC: dict[str, dict[str, Any]] = json.loads(
     (pathlib.Path(__file__).parent / "data" / "ytmusic_search.json").read_bytes()
 )["responses"]
 
@@ -3116,7 +3108,7 @@ class TestAgeRestrictedSearch:
             await _settle_stream_warms()
         raw = await fake_redis.get(_source_cache_key(self._ASK))
         assert raw is not None
-        stored = orjson.loads(raw)
+        stored = json.loads(raw)
         assert stored["webpage_url"] == self._ATV
         assert stored["via"] == "music"
 
@@ -3232,7 +3224,7 @@ class TestAgeRescueAtStreamTime:
     ) -> None:
         key = _source_cache_key("ytsearch:夜に駆ける")
         await fake_redis.set(
-            key, orjson.dumps({"webpage_url": self._OMV, "title": "OMV"})
+            key, wire.dumps({"webpage_url": self._OMV, "title": "OMV"})
         )
         asked: list[str] = []
         queued = self._queued(mock_ctx)
@@ -3261,8 +3253,8 @@ class TestAgeRescueAtStreamTime:
         assert asked == [TestAgeRestrictedSearch._MUSIC_URL, self._ATV]
         raw = await fake_redis.get(key)
         assert raw is not None
-        assert orjson.loads(raw)["webpage_url"] == self._ATV
-        assert orjson.loads(raw)["via"] == "music"
+        assert json.loads(raw)["webpage_url"] == self._ATV
+        assert json.loads(raw)["via"] == "music"
 
     @pytest.mark.parametrize(
         "user_input",
@@ -3511,7 +3503,7 @@ class TestSpotifyAgeRescue:
     ) -> None:
         for key in keys:
             await fake_redis.set(
-                _source_cache_key(key), orjson.dumps({"webpage_url": self._OMV})
+                _source_cache_key(key), wire.dumps({"webpage_url": self._OMV})
             )
         queued = QueueObject(
             webpage_url=self._OMV,
@@ -3543,7 +3535,7 @@ class TestSpotifyAgeRescue:
         for key in keys:
             raw = await fake_redis.get(_source_cache_key(key))
             assert raw is not None
-            assert orjson.loads(raw)["webpage_url"] == self._ATV
+            assert json.loads(raw)["webpage_url"] == self._ATV
 
     async def test_the_re_ask_holds_the_pick_to_the_asks_length(
         self, mock_ctx: MagicMock
@@ -3653,7 +3645,7 @@ class TestYTSourceUnifiedExtraction:
         stream_entry = await fake_redis.get("ytdl:stream:https://yt.com/v=uni1")
         assert source_entry is not None
         assert stream_entry is not None
-        cached = orjson.loads(stream_entry)
+        cached = json.loads(stream_entry)
         assert cached["url"] == fake_data["url"]
         assert cached["title"] == "Test Song"
 
@@ -4111,7 +4103,7 @@ class TestRevokedStreamUrl:
     ) -> None:
         await fake_redis.set(
             f"ytdl:stream:{webpage_url}",
-            orjson.dumps(_fake_ytdl_data(webpage_url=webpage_url, title=title)),
+            wire.dumps(_fake_ytdl_data(webpage_url=webpage_url, title=title)),
             ex=1800,
         )
 
@@ -4139,7 +4131,7 @@ class TestRevokedStreamUrl:
         # Re-cached with the URL that actually played, not the revoked one.
         raw = await fake_redis.get(f"ytdl:stream:{webpage_url}")
         assert raw is not None
-        cached = orjson.loads(raw)
+        cached = json.loads(raw)
         assert cached["url"] == fresh["url"]
 
     async def test_unconfirmed_cached_url_is_dropped_and_re_extracted(
@@ -4169,7 +4161,7 @@ class TestRevokedStreamUrl:
         assert song.title == "Fresh Edge"
         raw = await fake_redis.get(f"ytdl:stream:{webpage_url}")
         assert raw is not None
-        assert orjson.loads(raw)["url"] == fresh["url"]
+        assert json.loads(raw)["url"] == fresh["url"]
 
     async def test_unconfirmed_fresh_url_still_plays_but_is_not_cached(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
@@ -4721,7 +4713,7 @@ class TestPrefetchStreamConfirm:
 
     async def _cache(self, redis: aioredis.Redis, **fields: Any) -> None:
         data = _fake_ytdl_data(webpage_url=self._URL, **fields)
-        await redis.set(f"ytdl:stream:{self._URL}", orjson.dumps(data), ex=1800)
+        await redis.set(f"ytdl:stream:{self._URL}", wire.dumps(data), ex=1800)
 
     def _item(self, mock_ctx: MagicMock) -> QueueObject:
         return QueueObject(webpage_url=self._URL, title="C", requester=mock_ctx.author)
@@ -4762,7 +4754,7 @@ class TestPrefetchStreamConfirm:
         extract.assert_not_called()
         raw = await fake_redis.get(f"ytdl:stream:{self._URL}")
         assert raw is not None
-        assert time.time() - orjson.loads(raw)["probed_at"] < 5
+        assert time.time() - json.loads(raw)["probed_at"] < 5
 
     async def test_without_confirm_a_stale_verdict_is_not_probed(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
@@ -4810,7 +4802,7 @@ class TestCandidateLadderWalk:
 
     async def _cache(self, fake_redis: aioredis.Redis, data: YTDLVideoInfo) -> None:
         await fake_redis.set(
-            f"ytdl:stream:{data['webpage_url']}", orjson.dumps(data), ex=1800
+            f"ytdl:stream:{data['webpage_url']}", wire.dumps(data), ex=1800
         )
 
     async def _play(
@@ -4897,7 +4889,7 @@ class TestCandidateLadderWalk:
         assert song.data.get("format_id") == "140"
         raw = await fake_redis.get(f"ytdl:stream:{url}")
         assert raw is not None, "the promotion must have re-cached the entry"
-        cached = orjson.loads(cast(bytes, raw))
+        cached = json.loads(cast(bytes, raw))
         assert cached["format_id"] == "140"
         # Asserted through the reconstruction, which is the only thing a later play
         # walks: rung 0 must be the URL this probe validated. Storing the head
@@ -4940,7 +4932,7 @@ class TestCandidateLadderWalk:
 
         raw = await fake_redis.get(f"ytdl:stream:{url}")
         assert raw is not None
-        cached = orjson.loads(raw)
+        cached = json.loads(raw)
         assert cached["format_id"] == "140"
         # The winner is the top-level format now, so what is STORED is what follows
         # it — and the rung that failed is DEMOTED rather than deleted: deleting it
@@ -4980,9 +4972,7 @@ class TestCandidateLadderWalk:
         exists to close."""
         url = "https://yt.com/v=ttlcap"
         key = f"ytdl:stream:{url}"
-        await fake_redis.set(
-            key, orjson.dumps(self._laddered(url, "251", "140")), ex=100
-        )
+        await fake_redis.set(key, wire.dumps(self._laddered(url, "251", "140")), ex=100)
         playable_urls.side_effect = [StreamProbe.DEAD, StreamProbe.PLAYABLE]
 
         await self._play(fake_redis, url, mock_ctx.author)
@@ -5041,7 +5031,7 @@ class TestCandidateLadderWalk:
         assert song.data.get("format_id") == "140"
         raw = await fake_redis.get(f"ytdl:stream:{url}")
         assert raw is not None
-        assert orjson.loads(raw)["format_id"] == "140"
+        assert json.loads(raw)["format_id"] == "140"
 
     async def test_a_failed_format_is_tried_last_not_skipped(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
@@ -5149,7 +5139,7 @@ class TestStreamCache:
         )
         await fake_redis.set(
             "ytdl:stream:https://yt.com/v=cache_hit",
-            orjson.dumps(cached_data),
+            wire.dumps(cached_data),
             ex=3600,
         )
         qobj = QueueObject(
@@ -5400,7 +5390,7 @@ class TestPrefetchStream:
         )
         await fake_redis.set(
             "ytdl:stream:https://yt.com/v=pfg5",
-            orjson.dumps(
+            wire.dumps(
                 _fake_ytdl_data(webpage_url="https://yt.com/v=pfg5", title="Cached")
             ),
         )
@@ -5429,7 +5419,7 @@ class TestPrefetchStream:
         mock_extract.assert_called_once()
         cached = await fake_redis.get("ytdl:stream:https://yt.com/v=pf1")
         assert cached is not None
-        assert orjson.loads(cached)["title"] == "Prefetch Song"
+        assert json.loads(cached)["title"] == "Prefetch Song"
 
     async def test_no_op_when_redis_none(self, mock_ctx: MagicMock) -> None:
         """prefetch_stream returns immediately when redis is None — no exception."""
@@ -5449,7 +5439,7 @@ class TestPrefetchStream:
         fake_data = _fake_ytdl_data(webpage_url="https://yt.com/v=pf3")
         await fake_redis.set(
             "ytdl:stream:https://yt.com/v=pf3",
-            orjson.dumps(fake_data),
+            wire.dumps(fake_data),
             ex=3600,
         )
         qobj = QueueObject(
@@ -6381,7 +6371,7 @@ class TestFlatYtSource:
         assert "googlevideo" not in qobj.webpage_url
         cached = await fake_redis.get("ytdl:source:ytsearch:flat song")
         assert cached is not None
-        entry = orjson.loads(cached)
+        entry = json.loads(cached)
         assert entry.pop("cached_at") == pytest.approx(time.time(), abs=60)
         assert entry == {
             "webpage_url": "https://www.youtube.com/watch?v=abc123",
@@ -6407,7 +6397,7 @@ class TestFlatYtSource:
         hour costs no yt-dlp call at all, which is faster than any flat extraction."""
         await fake_redis.set(
             "ytdl:source:ytsearch:warm",
-            orjson.dumps({"webpage_url": "https://yt.com/v=w", "title": "Warm"}),
+            wire.dumps({"webpage_url": "https://yt.com/v=w", "title": "Warm"}),
             ex=3600,
         )
         with patch("src.youtube._ytdlp_extract") as mock_extract:
@@ -6755,7 +6745,7 @@ class TestProbeReuse:
         playable_urls.return_value = StreamProbe.UNCONFIRMED
         data = _fake_ytdl_data(webpage_url="https://yt.com/v=unconf")
         await youtube._probe_and_cache(fake_redis, "ytdl:stream:unconf", data)
-        cached = orjson.loads(await fake_redis.get("ytdl:stream:unconf") or b"{}")
+        cached = json.loads(await fake_redis.get("ytdl:stream:unconf") or b"{}")
         assert "probed_at" not in cached
 
     async def test_a_recent_cache_hit_skips_the_play_time_probe(
@@ -6769,9 +6759,7 @@ class TestProbeReuse:
         cached = _fake_ytdl_data(
             webpage_url="https://yt.com/v=recent", probed_at=time.time()
         )
-        await fake_redis.set(
-            "ytdl:stream:https://yt.com/v=recent", orjson.dumps(cached)
-        )
+        await fake_redis.set("ytdl:stream:https://yt.com/v=recent", wire.dumps(cached))
         resolved = await YTDL._resolve_playable_stream(qobj, fake_redis)
         assert resolved["webpage_url"] == "https://yt.com/v=recent"
         playable_urls.assert_not_awaited()
@@ -6793,9 +6781,7 @@ class TestProbeReuse:
             format_id="251",
             probed_at=time.time(),
         )
-        await fake_redis.set(
-            "ytdl:stream:https://yt.com/v=burned", orjson.dumps(cached)
-        )
+        await fake_redis.set("ytdl:stream:https://yt.com/v=burned", wire.dumps(cached))
         await YTDL._resolve_playable_stream(qobj, fake_redis)
         playable_urls.assert_awaited()
 
@@ -6809,7 +6795,7 @@ class TestProbeReuse:
             webpage_url="https://yt.com/v=old",
             probed_at=time.time() - youtube._PROBE_REUSE_SECS - 1,
         )
-        await fake_redis.set("ytdl:stream:https://yt.com/v=old", orjson.dumps(cached))
+        await fake_redis.set("ytdl:stream:https://yt.com/v=old", wire.dumps(cached))
         await YTDL._resolve_playable_stream(qobj, fake_redis)
         playable_urls.assert_awaited_once()
 
@@ -6872,7 +6858,7 @@ class TestSourceCacheRevalidation:
     async def _stored(redis: aioredis.Redis, key: str) -> Any:
         raw = await redis.get(key)
         assert raw is not None
-        return orjson.loads(raw)
+        return json.loads(raw)
 
     async def _hit(
         self,
@@ -6936,9 +6922,7 @@ class TestSourceCacheRevalidation:
     ) -> None:
         await fake_redis.set(
             "ytdl:source:stale search",
-            orjson.dumps(
-                self._entry(cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1)
-            ),
+            wire.dumps(self._entry(cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1)),
         )
         flat = {
             "_type": "playlist",
@@ -6973,7 +6957,7 @@ class TestSourceCacheRevalidation:
         key = "ytdl:source:ytsearch3:shape of you"
         await fake_redis.set(
             key,
-            orjson.dumps(
+            wire.dumps(
                 self._entry(
                     webpage_url="https://www.youtube.com/watch?v=master",
                     duration=234,
@@ -7000,7 +6984,7 @@ class TestSourceCacheRevalidation:
         key = "ytdl:source:ytsearch3:shape of you"
         await fake_redis.set(
             key,
-            orjson.dumps(
+            wire.dumps(
                 self._entry(
                     webpage_url="https://www.youtube.com/watch?v=master",
                     duration=234,
@@ -7024,7 +7008,7 @@ class TestSourceCacheRevalidation:
     ) -> None:
         await fake_redis.set(
             "ytdl:source:fresh search",
-            orjson.dumps(self._entry(cached_at=time.time())),
+            wire.dumps(self._entry(cached_at=time.time())),
         )
         with patch("src.youtube._ytdlp_extract") as mock_extract:
             await self._hit(mock_ctx, fake_redis, "fresh search")
@@ -7039,7 +7023,7 @@ class TestSourceCacheRevalidation:
         failed and would write it back over the answer."""
         await fake_redis.set(
             "ytdl:source:age gated",
-            orjson.dumps(
+            wire.dumps(
                 self._entry(
                     cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1, via="music"
                 )
@@ -7061,9 +7045,7 @@ class TestSourceCacheRevalidation:
         the link, and refreshing one would cost a full extraction to learn that."""
         await fake_redis.set(
             f"ytdl:source:{link}",
-            orjson.dumps(
-                self._entry(cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1)
-            ),
+            wire.dumps(self._entry(cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1)),
         )
         with patch("src.youtube._ytdlp_extract") as mock_extract:
             await self._hit(mock_ctx, fake_redis, link)
@@ -7076,7 +7058,7 @@ class TestSourceCacheRevalidation:
         """A live result or one without a duration: the stale entry still plays, so
         it outlives the attempt rather than being dropped."""
         stale = self._entry(cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1)
-        await fake_redis.set("ytdl:source:live search", orjson.dumps(stale))
+        await fake_redis.set("ytdl:source:live search", wire.dumps(stale))
         live = {
             "_type": "playlist",
             "entries": [{"id": "l1", "title": "Live", "live_status": "is_live"}],
@@ -7093,9 +7075,7 @@ class TestSourceCacheRevalidation:
         """The reply has already gone out from the entry this failed to refresh."""
         await fake_redis.set(
             "ytdl:source:boom search",
-            orjson.dumps(
-                self._entry(cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1)
-            ),
+            wire.dumps(self._entry(cached_at=time.time() - _YT_SOURCE_FRESH_SECS - 1)),
         )
         with patch("src.youtube._ytdlp_extract", side_effect=RuntimeError("nope")):
             await self._hit(mock_ctx, fake_redis, "boom search")
@@ -7594,7 +7574,7 @@ class TestPlaylistCache:
         assert mock_extract.call_count == 1
         assert miss.title == hit.title == title
         assert (miss.unavailable, hit.unavailable) == (0, 0)
-        stored = orjson.loads(
+        stored = json.loads(
             cast(bytes, await fake_redis.get("ytdl:playlist:v3:PLEFC01F5D8255CE9B"))
         )
         assert stored["title"] == title
@@ -7624,7 +7604,7 @@ class TestPlaylistCache:
         url = "https://www.youtube.com/playlist?list=PLbare"
         entry = {"webpage_url": "https://www.youtube.com/watch?v=h1", "title": "H1"}
         await fake_redis.set(
-            "ytdl:playlist:v3:PLbare", orjson.dumps({"entries": [entry]})
+            "ytdl:playlist:v3:PLbare", wire.dumps({"entries": [entry]})
         )
         with patch("src.youtube._ytdlp_extract") as mock_extract:
             hit = await self._resolve(mock_ctx, fake_redis, url)
@@ -7722,7 +7702,7 @@ class TestSlimInfoReturnContract:
         with trace_api.use_span(span, end_on_exit=False):
             assert await _cache_stream(fake_redis, "ytdl:stream:x", data)
 
-        cached = orjson.loads(cast(Any, await fake_redis.get("ytdl:stream:x")))
+        cached = json.loads(cast(Any, await fake_redis.get("ytdl:stream:x")))
         ctx = traceparent_context(cached["traceparent"])
         assert ctx is not None
         assert ctx.trace_id == 0x4BF92F3577B34DA6A3CE929D0E0E4736
@@ -7738,7 +7718,7 @@ class TestSlimInfoReturnContract:
             {"url": f"https://cdn/v?expire={expire}", "webpage_url": "https://yt/v=2"},
         )
         assert await _cache_stream(fake_redis, "ytdl:stream:y", data)
-        cached = orjson.loads(cast(Any, await fake_redis.get("ytdl:stream:y")))
+        cached = json.loads(cast(Any, await fake_redis.get("ytdl:stream:y")))
         assert "traceparent" not in cached
 
     def test_slimmed_info_keeps_every_field_callers_read(self) -> None:
@@ -9277,7 +9257,7 @@ class TestMeasureLoudness:
             release.set()
             await youtube._INFLIGHT_SCANS[_loudness_cache_key(self._URL)]
 
-        assert orjson.loads(await fake_redis.get(_loudness_cache_key(self._URL))) == {
+        assert json.loads(await fake_redis.get(_loudness_cache_key(self._URL))) == {
             "i": -19.7,
             "peak": -3.8,
         }
@@ -9375,7 +9355,7 @@ class TestMeasureLoudness:
             )
 
         assert measured == Loudness(i=-19.7, peak=-3.8)
-        stored = orjson.loads(await fake_redis.get(_loudness_cache_key(self._URL)))
+        stored = json.loads(await fake_redis.get(_loudness_cache_key(self._URL)))
         assert stored == {"i": -19.7, "peak": -3.8}
 
     async def test_a_long_song_is_cached_as_its_prefix_for_a_month(
@@ -9391,7 +9371,7 @@ class TestMeasureLoudness:
 
         assert measured == Loudness(i=-19.7, peak=-3.8, covered_secs=1200.02)
         key = _loudness_cache_key(self._URL)
-        assert orjson.loads(await fake_redis.get(key)) == {
+        assert json.loads(await fake_redis.get(key)) == {
             "i": -19.7,
             "peak": -3.8,
             "covered": 1200.02,
@@ -9430,7 +9410,7 @@ class TestMeasureLoudness:
         process.send_signal.assert_called_once_with(signal.SIGINT)
         process.kill.assert_not_called()
         key = _loudness_cache_key(self._URL)
-        assert orjson.loads(await fake_redis.get(key))["covered"] == 720.0
+        assert json.loads(await fake_redis.get(key))["covered"] == 720.0
         assert await fake_redis.ttl(key) == youtube._LOUDNESS_UNMEASURED_TTL
 
     async def test_a_fetch_blocked_on_the_network_takes_a_second_signal(
@@ -9468,7 +9448,7 @@ class TestMeasureLoudness:
             )
 
         process.kill.assert_called_once()
-        assert orjson.loads(await fake_redis.get(_loudness_cache_key(self._URL))) == {
+        assert json.loads(await fake_redis.get(_loudness_cache_key(self._URL))) == {
             "unmeasured": True
         }
 
@@ -9504,7 +9484,7 @@ class TestMeasureLoudness:
             )
 
         key = _loudness_cache_key(self._URL)
-        assert orjson.loads(await fake_redis.get(key)) == {"unmeasured": True}
+        assert json.loads(await fake_redis.get(key)) == {"unmeasured": True}
 
     async def test_a_scan_that_printed_no_summary_is_not_a_level(self) -> None:
         _, spawn = self._child(stderr=b"ffmpeg: Server returned 403 Forbidden\n")
@@ -9552,7 +9532,7 @@ class TestMeasureLoudness:
             )
 
         key = _loudness_cache_key(self._URL)
-        assert orjson.loads(await fake_redis.get(key)) == {"unmeasured": True}
+        assert json.loads(await fake_redis.get(key)) == {"unmeasured": True}
         assert await fake_redis.ttl(key) == youtube._LOUDNESS_UNMEASURED_TTL
 
     async def test_a_remembered_failure_spawns_nothing(self, fake_redis: Any) -> None:
@@ -9857,7 +9837,7 @@ class TestMeasureLoudnessInRanges:
             assert await measure_loudness(self._LONG, self._PAGE, fake_redis) is None
 
         key = _loudness_cache_key(self._PAGE)
-        assert orjson.loads(await fake_redis.get(key)) == {"unmeasured": True}
+        assert json.loads(await fake_redis.get(key)) == {"unmeasured": True}
         process.kill.assert_called_once()
         assert "SECRET" not in caplog.text
 
@@ -10286,7 +10266,7 @@ class TestWarmStreamHandsTheScanItsStream:
         self, fake_redis: Redis
     ) -> None:
         cached = _fake_ytdl_data(webpage_url=self._PAGE)
-        await fake_redis.set(f"ytdl:stream:{self._PAGE}", orjson.dumps(cached))
+        await fake_redis.set(f"ytdl:stream:{self._PAGE}", wire.dumps(cached))
         _, stream = await YTDL.warm_stream(self._qobj(), redis=fake_redis)
         assert stream is not None and stream["url"] == cached["url"]
 

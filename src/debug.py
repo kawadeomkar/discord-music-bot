@@ -23,7 +23,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 import discord
-import orjson
+import json
 from discord.ext import commands
 from opentelemetry import trace
 
@@ -1228,7 +1228,7 @@ async def read_container_metrics(
             body = await response.content.read(_PROMETHEUS_MAX_BYTES + 1)
             if len(body) > _PROMETHEUS_MAX_BYTES:
                 raise ValueError(f"response exceeded {_PROMETHEUS_MAX_BYTES} bytes")
-            payload = orjson.loads(body)
+            payload = json.loads(body)
     except Exception as e:  # noqa: BLE001 — an absent metrics stack is a row
         # The base class alone is a TCP connect that failed after resolution: no
         # otel-lgtm deployed (the default), which the row already renders as

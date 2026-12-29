@@ -3103,7 +3103,7 @@ class TestRestoreInternsWhatEveryTrackRepeats:
     async def test_a_restored_collection_shares_one_copy_of_each(
         self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
     ) -> None:
-        """orjson hands every row its own str, so a 10,000-track playlist restores
+        """json.loads hands every row its own str, so a 10,000-track playlist restores
         10,000 copies of one collection id, one pasted link and one token. Interned
         at the one construction path, they are one object each."""
         mock_guild.get_member.return_value = mock_author

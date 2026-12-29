@@ -519,7 +519,7 @@ def _boundary_entries() -> list[HistoryEntry]:
     webpage_urls keep play_history_dedup from collapsing rows that clamp alike."""
     return [
         HistoryEntry(guild_id=7, webpage_url="u/clean", played_at=1752530000.0),
-        # int8 columns fed values orjson accepts but a SIGNED bigint refuses.
+        # int8 columns fed values src.wire accepts but a SIGNED bigint refuses.
         HistoryEntry(guild_id=2**63, webpage_url="u/g63", played_at=1752530001.0),
         HistoryEntry(guild_id=2**64 - 1, webpage_url="u/g64", played_at=1752530002.0),
         HistoryEntry(guild_id=7, requester_id=2**63, webpage_url="u/r63"),
