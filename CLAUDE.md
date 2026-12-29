@@ -69,6 +69,7 @@ start an enabled archive without it. Disabled (the default), no Postgres is need
 4. **Every user-visible reply is an embed.** `MusicContext.send` prepends the Now Playing
    block to responses; a bare `content` string would render as loose text above the
    block. Use `notice_embed()` / `send_embed()` from `src/util.py`.
+   `tests/test_embed_convention.py` fails on a send in `src/` that passes content.
 5. **Redis IO never raises out of `GuildRedisStore` or `BotConfigStore`.** Their methods
    are wrapped by `@_guild_op` / `@_bot_op` (log a warning, return the default), so the
    bot keeps working with Redis down or `store is None`. Never pass a **mutable**
