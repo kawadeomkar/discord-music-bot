@@ -7,6 +7,7 @@ any archive-enabled process, and the only thing standing between a broken render
 a silently chart-less deployment is what `warm()` submits.
 """
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -77,3 +78,15 @@ class TestRealWorkerProcess:
             await pool.aclose()
         assert png.startswith(b"\x89PNG"), "not a PNG — the boundary mangled it"
         assert len(png) > 10_000
+
+
+def test_matplotlib_uses_the_configured_config_dir() -> None:
+    """MPLCONFIGDIR must be writable by the uid running the suite: here
+    tests/conftest.py's copy, in the container tier the Dockerfile test stage's.
+    Unwritable, matplotlib logs one warning (not a `warnings` one, so rule 11 never
+    sees it) and works out of a fresh `matplotlib-*` temp dir instead."""
+    matplotlib = pytest.importorskip("matplotlib")
+    configdir = Path(matplotlib.get_configdir())
+    assert not configdir.name.startswith("matplotlib-"), (
+        f"MPLCONFIGDIR is not writable here; matplotlib fell back to {configdir}"
+    )

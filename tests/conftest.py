@@ -43,9 +43,9 @@ from tests.mock_spec_cache import check_for_drift, install as install_mock_spec_
 # Set at MODULE scope, not in a fixture: matplotlib reads MPLCONFIGDIR once, when it
 # is first imported, so a per-test setenv would lose the race with whichever test
 # imports it first. An unwritable config dir makes it fall back to a temp directory
-# and warn per process; on a fresh checkout the first render also builds a font cache
-# here, which is what would otherwise look like `just test` hanging. Third copy of
-# this path — Dockerfile's test and runtime stages hold the other two (rule 6).
+# and warn per process (test_chart_pool.py fails on that); on a fresh checkout the
+# first render also builds a font cache here, which is what would otherwise look like
+# `just test` hanging. Dockerfile's test and runtime stages set their own (rule 6).
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mplcache")
 
 # At import, before any test module is collected, so module-level mocks are

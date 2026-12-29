@@ -533,6 +533,48 @@ pins:
         fail=1
     fi
 
+    # The published Prometheus port, on the HOST side only: -debug's default URL, the
+    # port otel-lgtm publishes it on, and the two .env.example lines an operator
+    # uncomments together. The `:9090` after the published port is Prometheus's own
+    # listen port inside grafana/otel-lgtm, which does not move with them.
+    prom_ports="$(
+        {
+            sed -n 's|.*DEBUG_PROMETHEUS_URL=.*PROMETHEUS_HOST_PORT:-\([0-9]*\)}}.*|\1|p' docker-compose.yml
+            sed -n 's|.*"127\.0\.0\.1:${PROMETHEUS_HOST_PORT:-\([0-9]*\)}:[0-9]*"$|\1|p' docker-compose.yml
+            sed -n 's|^# DEBUG_PROMETHEUS_URL=http://localhost:\([0-9]*\)$|\1|p' .env.example
+            sed -n 's|^# PROMETHEUS_HOST_PORT=\([0-9]*\)$|\1|p' .env.example
+        } | tr '\n' ' '
+    )"
+    if [ "$(echo "$prom_ports" | wc -w)" -ne 4 ] || [ "$(echo "$prom_ports" | tr ' ' '\n' | sort -u | grep -c .)" -ne 1 ]; then
+        echo "Prometheus port drift: expected one host port in four places, found [$prom_ports]" >&2
+        echo "  docker-compose.yml (DEBUG_PROMETHEUS_URL, otel-lgtm ports:) and .env.example (both commented lines)" >&2
+        fail=1
+    fi
+
+    # The metrics collector and the one inside otel-lgtm run the same build, which no
+    # tag states: the compose comment above otelcol-metrics names the pair, and both
+    # image lines must match it. A bump of either fails here until someone looks up
+    # the build the new otel-lgtm bundles and moves the line.
+    lgtm_image="$(awk '/^  otel-lgtm:/{f=1} f && /image: grafana\/otel-lgtm:/{print $2; exit}' docker-compose.yml)"
+    col_image="$(awk '/^  otelcol-metrics:/{f=1} f && /image: otel\/opentelemetry-collector-contrib:/{print $2; exit}' docker-compose.yml)"
+    stated="$(sed -n 's|^ *# \(otel/opentelemetry-collector-contrib:[^ ]*\) is the otelcol-contrib build inside \(grafana/otel-lgtm:[^ ]*\)$|\1 \2|p' docker-compose.yml)"
+    if [ -z "$stated" ] || [ "$stated" != "$col_image $lgtm_image" ]; then
+        echo "otel collector drift: the compose comment states [$stated]" >&2
+        echo "  but the services run [$col_image $lgtm_image]." >&2
+        echo "  Check the otelcol-contrib version inside the otel-lgtm image, set both, and move the comment." >&2
+        fail=1
+    fi
+
+    # LIVENESS_INTERVAL_SECS' cap must stay below the HEALTHCHECK's staleness window, or
+    # a touch cadence the cap accepts outlasts it and the container reports unhealthy.
+    live_cap="$(sed -n 's/^_MAX_LIVENESS_SECS: Final\[float\] = \([0-9.]*\)$/\1/p' src/config.py)"
+    live_window="$(sed -n 's/.*getmtime(f) < \([0-9.]*\) else.*/\1/p' Dockerfile)"
+    if [ -z "$live_cap" ] || [ -z "$live_window" ] \
+        || ! awk -v c="$live_cap" -v w="$live_window" 'BEGIN { exit !(c < w) }'; then
+        echo "liveness drift: config.py _MAX_LIVENESS_SECS=[$live_cap] must be below the Dockerfile HEALTHCHECK window=[$live_window]" >&2
+        fail=1
+    fi
+
     exit "$fail"
 
 # What CI's lint and test jobs run — run this before pushing

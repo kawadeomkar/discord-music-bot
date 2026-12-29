@@ -247,7 +247,8 @@ loudness_scan_timeout_secs = _secs(
 LOUDNESS_SCAN_TIMEOUT_MAX_SECS: Final[float] = 20.0
 
 # The HEALTHCHECK calls the file stale after 90s (Dockerfile), so the touch cadence
-# is capped well under that; the floor keeps the touch a cadence, not a spin.
+# is capped under that (`just pins` checks the pair); the floor keeps the touch a
+# cadence, not a spin.
 _MIN_LIVENESS_SECS: Final[float] = 1.0
 _MAX_LIVENESS_SECS: Final[float] = 60.0
 
