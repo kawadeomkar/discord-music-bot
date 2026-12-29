@@ -209,7 +209,7 @@ def broken(w: World) -> Optional[tuple[str, str]]:
 
 # Open findings: what sets each one off, its name in SKILL.md, and the fewest commands
 # it takes. A promise broken after that trigger is filed here and not reported as new.
-KNOWN: dict[str, tuple[str, int]] = {world.REMOVAL_WAITED: ("finding 4", 2)}
+KNOWN: dict[str, tuple[str, int]] = {}
 
 
 def blame(w: World, promise: str) -> str:

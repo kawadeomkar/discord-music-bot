@@ -1229,8 +1229,8 @@ class MusicPlayer:
         head it claimed matches there: remove() never touches a claimed item, and
         an unrelated removal keeps the prefetched song."""
         outcome = await self._remove_from_queue(
-            lambda: self.queue.remove(needle, tier),
-            settle=self._claimed_head_matches(needle, tier),
+            lambda settle: self.queue.remove(needle, tier, settle=settle),
+            wants_head=lambda: self._claimed_head_matches(needle, tier),
         )
         playing = self.current_song
         if playing is not None and needle.tier_of(playing.queued) is tier:
@@ -1247,34 +1247,51 @@ class MusicPlayer:
         completed prefetch's FFmpeg and re-resolves from scratch, and
         remove_positions removes NOTHING when any position is past the end — so a
         typo beside a real position would have spent a warmed stream for no
-        removal at all. The authoritative check is remove_positions' own, under the
-        mutex; this one only decides whether to disturb the prefetch."""
-        removable = all(p <= self.queue.display_size() for p in positions)
+        removal at all. The check runs in the mutex hold that remove_positions'
+        own does, so the two agree."""
+
+        def wants_head() -> bool:
+            return (
+                1 in positions
+                and all(p <= self.queue.display_size() for p in positions)
+                and self._prefetch_task is not None
+                and self.queue.claimed_head() is not None
+            )
+
         return await self._remove_from_queue(
-            lambda: self.queue.remove_positions(positions),
-            settle=removable
-            and 1 in positions
-            and self._prefetch_task is not None
-            and self.queue.claimed_head() is not None,
+            lambda settle: self.queue.remove_positions(positions, settle=settle),
+            wants_head=wants_head,
         )
 
     async def _remove_from_queue(
-        self, remove: Callable[[], Awaitable[RemoveOutcome]], *, settle: bool
+        self,
+        remove: Callable[[Callable[[], Awaitable[None]]], Awaitable[RemoveOutcome]],
+        *,
+        wants_head: Callable[[], bool],
     ) -> RemoveOutcome:
-        """Run one queue removal and record what left, settling the prefetch first
-        when the removal wants the head it holds. `prefetch_settled` rides the
-        outcome for the command's telemetry."""
-        if settle:
-            # Neutralize, not cancel: a completed prefetch keeps its claim on the head.
-            await self._neutralize_prefetch()
+        """Run one queue removal and record what left, settling the prefetch when
+        the removal wants the head it holds. `wants_head` is read under the queue's
+        mutex, after any wait for it: a prefetch can claim the head during that
+        wait. `prefetch_settled` rides the outcome for the command's telemetry."""
+        settled = False
+
+        async def settle() -> None:
+            nonlocal settled
+            if wants_head():
+                # Neutralize, not cancel: a completed prefetch keeps its claim on
+                # the head. Safe under the mutex: a cancelled prefetch waiting on
+                # it gives its claim back (finish_failed_dequeue).
+                await self._neutralize_prefetch()
+                settled = True
+
         try:
-            outcome = await remove()
+            outcome = await remove(settle)
             await self._flush_played(outcome.removed)
             await self._dispose_orphaned_cards(outcome.removed)
         finally:
-            if settle:
+            if settled:
                 self._restart_prefetch()
-        return replace(outcome, prefetch_settled=settle)
+        return replace(outcome, prefetch_settled=settled)
 
     def _prefetched_tier(self, needle: RemoveNeedle) -> Optional[RemoveMode]:
         """The tier the prefetch's head reaches in the form its neutralize would

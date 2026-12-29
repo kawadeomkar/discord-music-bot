@@ -31,7 +31,14 @@ import random
 import re
 import sys
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from itertools import islice
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
@@ -392,6 +399,13 @@ def is_restart_of(item: Optional[QueueObject], webpage_url: str) -> bool:
     )
 
 
+async def _nothing_to_settle() -> None:
+    """The default `settle` of GuildQueue.remove and remove_positions, awaited
+    inside their mutex hold before the queue is read. MusicPlayer passes one that
+    hands its prefetch's claim back when the removal wants that song, so it
+    decides against the queue the removal is about to change."""
+
+
 class GuildQueue:
     """Every queue operation the bot can perform. Mirror-touching methods degrade
     gracefully when the store is None or a store call fails (GuildRedisStore logs
@@ -685,18 +699,26 @@ class GuildQueue:
         the score and the removal it decides."""
         return best_tier(needle.tier_of(item) for item in self._items)
 
-    async def remove(self, needle: RemoveNeedle, tier: RemoveMode) -> RemoveOutcome:
+    async def remove(
+        self,
+        needle: RemoveNeedle,
+        tier: RemoveMode,
+        *,
+        settle: Callable[[], Awaitable[None]] = _nothing_to_settle,
+    ) -> RemoveOutcome:
         """Remove every pending item `needle` matches AT `tier` — the tier the
         caller scored over every candidate, so an item queued since that score is
         judged by the same rule. Returns the removed items with their 1-indexed
         positions as the queue embed shows them. An in-flight dequeue is never
         removed (stopping it is -skip's job) but still occupies a display
-        position."""
+        position. `settle` runs under the mutex before the queue is read: see
+        _nothing_to_settle."""
         picked: list[tuple[int, QueueObject]] = []
         kept: list[QueueObject] = []
         blocked = False
 
         async with self._mutex:
+            await settle()
             # The position contract: the embed numbers every item from 1 including
             # the in-flight head, so a pending item sits at _cursor + 1 and up.
             for pos, item in enumerate(self._items, start=1):
@@ -740,12 +762,20 @@ class GuildQueue:
             collection_left=collection_left,
         )
 
-    async def remove_positions(self, positions: Sequence[int]) -> RemoveOutcome:
+    async def remove_positions(
+        self,
+        positions: Sequence[int],
+        *,
+        settle: Callable[[], Awaitable[None]] = _nothing_to_settle,
+    ) -> RemoveOutcome:
         """Remove the items at these 1-indexed display positions. Every position is
         read from the same state under the mutex, so removing one cannot shift
         another. A claimed position is kept and reported in `starting`; any
-        position past the end removes nothing and is reported in `missing`."""
+        position past the end removes nothing and is reported in `missing`.
+        `settle` runs under the mutex before the positions are read: see
+        _nothing_to_settle."""
         async with self._mutex:
+            await settle()
             missing = tuple(sorted(p for p in set(positions) if p > len(self._items)))
             if missing:
                 return RemoveOutcome(

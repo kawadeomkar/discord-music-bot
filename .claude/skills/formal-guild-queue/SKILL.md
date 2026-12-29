@@ -24,7 +24,7 @@ else: no Docker, Redis or Discord. It takes about two minutes on an 18-core Mac.
 
 | Option | Use |
 |---|---|
-| `--full` | also every set of three commands, and failures during every pair: about 10 minutes. Run it before merging a change to the loop, the prefetch or `GuildQueue` |
+| `--full` | also every set of three commands, and failures during every pair: about 13 minutes. Run it before merging a change to the loop, the prefetch or `GuildQueue` |
 | `--only=TEXT` | only scenarios whose name contains TEXT, such as `--only=-clear` |
 | `--known` | also print the story of each open finding |
 
@@ -36,7 +36,7 @@ else: no Docker, Redis or Discord. It takes about two minutes on an 18-core Mac.
 | The bot never sits idle with a song in its queue | playback stops until someone notices |
 | The queue saved in Redis is the queue in memory, or is flagged for a rewrite | after a restart the bot plays the wrong songs |
 | The queue and player code raises nothing unexpected, and never freezes | the whole bot stops, in every server |
-| `-remove` takes out every song it names, except one that is starting to play | the bot says a song "is starting now" while another still plays, and plays the song the user removed |
+| `-remove` takes out every song it names, except one that is starting to play | the bot says a song "is starting now" while another still plays, and plays the song the user asked to remove |
 
 The last promise is `queue_remove_positions`' docstring ("#1 held by the prefetch is settled
 first, so the next song is removable") and `GuildQueue.remove`'s ("an in-flight dequeue is
@@ -77,17 +77,7 @@ different break that needs the same trigger first is filed under the same findin
 `--known` output after changing nearby code. A fixed finding's number is not reused; the next
 one is finding 5.
 
-**Finding 4: `-remove` keeps a song as starting because the queue changed while it waited.**
-Found 2026-12-28 at e4d3a0af. `MusicPlayer._remove_from_queue` decides whether to settle the
-prefetch before `GuildQueue.remove` or `remove_positions` waits for the queue's mutex, and
-never decides again. During the wait a prefetch can claim the head (after the Now Playing
-card, after `-shuffle`, after a `-play`), or a `-play` can make a position real that was past
-the end, which skips the settle on purpose. Holding the mutex, the removal then refuses #1 as
-starting while another song plays: the reply says it "is starting now", and it plays.
-Shortest: two `-remove --pos 1` while a song starts; `-remove B` behind `-remove --pos 2`, and
-`-remove --pos 1 2` on a one-song queue behind `-play --next`, do it too. Trigger:
-`REMOVAL_WAITED` in `world.py`, set when the removal that refused had to wait for the mutex.
-A fix has to settle against the queue the removal holds, not the one it saw before waiting.
+None is open.
 
 ## What it covers
 
@@ -153,10 +143,12 @@ Then check that it can still fail. In a scratch worktree, make one of these brea
 - `_prefetch_next_song`: delete `self.queue.requeue_front(source)`
 - `GuildQueue.remove_positions`: change `pos > self._cursor` to `pos >= self._cursor`
   (`--only=--pos` finds it in about 25 seconds)
-- `queue_remove_positions`: change `settle=removable` to `settle=False` (`--only=--pos`
-  finds it in about 25 seconds)
-- `queue_remove`: change `settle=self._claimed_head_matches(needle, tier)` to `settle=False`
-  (`"--only=-remove B"` finds it in about 10 seconds)
+- `queue_remove_positions`: change `wants_head=wants_head` to `wants_head=lambda: False`
+  (`--only=--pos` finds it in about 30 seconds)
+- `queue_remove`: change `wants_head=lambda: self._claimed_head_matches(needle, tier)` to
+  `wants_head=lambda: False` (`"--only=-remove B"` finds it in about 10 seconds)
+- `_remove_from_queue`: read `wants_head()` once before `await remove(settle)` and have
+  `settle` use that answer (`--only=--pos` finds it in about 25 seconds)
 
 Two breaks it does not catch. Deleting `self._generation += 1` from `GuildQueue.clear`: in
 these scenarios the cursor reset beside it already refuses the cleared song. Deleting
