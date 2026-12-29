@@ -1069,6 +1069,17 @@ class TestRestartCurrent:
                 raise
 
         _stub_restart_resolve.side_effect = resolve_forever
+        # The --now's LPUSH is where a real Redis yields, on the socket read, and
+        # -restart reads its verdict there, before the stop. fakeredis does not.
+        store = music_player.store
+        assert store is not None
+        push_queue_front = store.push_queue_front
+
+        async def lpush_that_yields(entries: Any) -> bool:
+            await asyncio.sleep(0)
+            return await push_queue_front(entries)
+
+        store.push_queue_front = lpush_that_yields
         restarting = asyncio.create_task(
             restart_cmd.restart_current(
                 music_player, mock_vc, requester=restarter, **RESTART_ASK
