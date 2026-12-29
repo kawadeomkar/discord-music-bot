@@ -1,11 +1,12 @@
 """One guild, running the bot's real playback loop and queue on a hand-stepped
 event loop.
 
-Real code under check: GuildQueue, GuildRedisStore's queue writes, and MusicPlayer's
-loop, prefetch, interject and queue_* methods. Everything outside the process is an
-event the search in check.py fires: a Redis reply, a stream lookup finishing, a song
-ending, a user running a command. asyncio runs ready callbacks in one fixed order, so
-the order of those events is the only freedom the real bot has.
+Real code under check: GuildQueue, GuildRedisStore's queue and parked-song writes and
+its restore read, and MusicPlayer's loop, prefetch, interject, queue_* methods, start()
+and _restore_state(). Everything outside the process is an event the search in check.py
+fires: a Redis reply, a stream lookup finishing, a song ending, a user running a
+command, the process dying. asyncio runs ready callbacks in one fixed order, so the
+order of those events is the only freedom the real bot has.
 """
 
 # Objects here stand in for parts of discord.py and asyncio, which pyright cannot see.
@@ -14,6 +15,7 @@ the order of those events is the only freedom the real bot has.
 
 import asyncio
 import collections
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -26,11 +28,17 @@ from typing import Any, Callable, Optional
 import discord
 
 import src.guild_queue as guild_queue
+import src.guild_state as guild_state
 import src.musicplayer as musicplayer
 import src.redis_client as redis_client
 import src.util as util
 from src.queue_item import QueueObject
 from src.youtube import YTDL
+
+GUILD = 1
+_KEYS = redis_client.GuildRedisStore(None, GUILD)
+QUEUE_KEY, STATE_KEY = _KEYS.queue_key(), _KEYS.state_key()
+PARKED = guild_state.StateField.CURRENT_SONG.encode()
 
 # Code whose local variables are part of a state: the bot's, and this directory's.
 SRC = os.path.dirname(os.path.abspath(musicplayer.__file__))
@@ -96,13 +104,18 @@ CRASHES: list[str] = []
 
 
 class Redis:
-    """The five list commands GuildRedisStore sends to the queue key. A new command on
-    that key raises, so this file cannot fall behind the store silently. Commands on
-    other keys succeed and store nothing."""
+    """The two keys a restart reads back: the queue list, and the state hash that parks
+    the playing song. A new command on either raises, so this file cannot fall behind
+    the store silently. Commands on other keys succeed and store nothing.
+
+    A command that writes the queue waits for the search, with everything else in its
+    pipeline, so the start transaction parks a song in the step its LPOP lands. Any
+    other command lands at once."""
 
     def __init__(self, world: World) -> None:
         self.world = world
         self.queue: list[bytes] = []
+        self.state: dict[bytes, bytes] = {}
 
     def pipeline(self, transaction: bool = True) -> _Pipe:
         return _Pipe(self)
@@ -114,25 +127,36 @@ class Redis:
         return (await self.run([("delete", a, {})]))[0]
 
     async def run(self, commands: list[tuple[str, tuple[Any, ...], Any]]) -> list[Any]:
-        key = self.world.mp.store.queue_key()
-        writes = [c for c in commands if c[1] and c[1][0] == key and c[0] != "expire"]
+        writes = [c for c in commands if _writes_queue(c)]
         if not writes:
             await asyncio.sleep(0)
-            return [True] * len(commands)
+            return [self.apply(*c) for c in commands]
         what = "Redis " + "+".join(c[0].upper() for c in writes)
         # redis-py may PING or connect before it sends, so a cancelled command has
         # either not been sent or has already run. Hence two steps.
         outcome = await self.world.outside(what, ("ok", "runs", REFUSED, LOST))
         if outcome == REFUSED:
+            for name, args, kwargs in commands:
+                parks = (kwargs.get("mapping") or {}).get(PARKED.decode())
+                if name == "hset" and args[0] == STATE_KEY and parks:
+                    self.world.unparked.add(_entry_label(parks.encode()))
             raise Injected
-        replies = [self.apply(*c) if c in writes else True for c in commands]
+        replies = [self.apply(*c) for c in commands]
         if outcome == "runs":
             outcome = await self.world.outside(f"{what} reply", ("ok", LOST))
         if outcome == LOST:
             raise Injected
         return replies
 
-    def apply(self, name: str, args: tuple[Any, ...], _: Any) -> Any:
+    def apply(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
+        key = args[0] if args else None
+        if key == QUEUE_KEY:
+            return self._on_queue(name, args)
+        if key == STATE_KEY:
+            return self._on_state(name, args, kwargs)
+        return {"hgetall": {}, "lrange": [], "llen": 0}.get(name, True)
+
+    def _on_queue(self, name: str, args: tuple[Any, ...]) -> Any:
         if name == "rpush":
             self.queue.extend(args[1:])
         elif name == "lpush":
@@ -148,36 +172,79 @@ class Redis:
                 self.queue.remove(args[2])
                 removed += 1
             return removed
-        else:
+        elif name == "lrange":
+            return list(self.queue)
+        elif name == "llen":
+            return len(self.queue)
+        elif name != "expire":
             raise AssertionError(f"world.py does not know Redis {name} on the queue")
         return True
+
+    def _on_state(self, name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
+        if name == "hset":
+            pairs = dict(kwargs.get("mapping") or {})
+            if len(args) == 3:
+                pairs[args[1]] = args[2]
+            for field, value in pairs.items():
+                self.state[str(field).encode()] = str(value).encode()
+        elif name == "hdel":
+            for field in args[1:]:
+                self.state.pop(str(field).encode(), None)
+        elif name == "hgetall":
+            return dict(self.state)
+        elif name != "expire":
+            raise AssertionError(f"world.py does not know Redis {name} on the state")
+        return True
+
+    def listed(self) -> list[str]:
+        """The queue list, by song."""
+        return [_entry_label(blob) for blob in self.queue]
+
+    def parked(self) -> Optional[str]:
+        """The song the state hash parks, which a restart re-queues first."""
+        blob = self.state.get(PARKED)
+        return _entry_label(blob) if blob else None
+
+
+def _writes_queue(command: tuple[str, tuple[Any, ...], Any]) -> bool:
+    name, args, _ = command
+    return (
+        bool(args) and args[0] == QUEUE_KEY and name not in ("expire", "lrange", "llen")
+    )
+
+
+def _entry_label(blob: bytes) -> str:
+    entry = json.loads(blob)
+    name = entry.get("title") or entry.get("ytsearch", "")
+    return f"{name} (rest of it)" if entry.get("is_resume") else name
 
 
 class _Pipe:
     def __init__(self, redis: Redis) -> None:
         self._redis = redis
-        self._commands: list[tuple[str, tuple[Any, ...], Any]] = []
+        self.command_stack: list[tuple[str, tuple[Any, ...], Any]] = []
 
     def __getattr__(self, name: str) -> Callable[..., _Pipe]:
         def queue(*a: Any, **k: Any) -> _Pipe:
-            self._commands.append((name, a, k))
+            self.command_stack.append((name, a, k))
             return self
 
         return queue
 
-    async def execute(self) -> list[Any]:
-        return await self._redis.run(self._commands)
+    async def execute(self, raise_on_error: bool = True) -> list[Any]:
+        return await self._redis.run(self.command_stack)
 
 
 class Voice(discord.VoiceClient):
     """The voice client's play/stop contract: `after` is called once the player thread
-    ends, which is the "song ends" event."""
+    ends, which is the "song ends" event. A stopped song is silent until then."""
 
     def __init__(self, world: World) -> None:
         self.world = world
         self.song: Optional[YTDL] = None
         self.after: Any = None
         self.paused = False
+        self.stopped = False
         self.channel = SimpleNamespace(bitrate=128000)
 
     def play(self, source: Any, *, after: Any = None, **_: Any) -> None:
@@ -185,13 +252,18 @@ class Voice(discord.VoiceClient):
             raise discord.ClientException("Already playing audio.")
         source._frames_read = 500
         self.song, self.after, self.paused = source, after, False
+        self.stopped = False
         self.world.plays[label(source.queued)] += 1
 
     def ended(self) -> None:
         after, self.song, self.after = self.after, None, None
         after(None)
 
-    def stop(self) -> None: ...
+    def stop(self) -> None:
+        self.stopped = True
+
+    def audible(self) -> Optional[YTDL]:
+        return None if self.stopped else self.song
 
     def pause(self) -> None:
         self.paused = True
@@ -249,6 +321,10 @@ class Player(musicplayer.MusicPlayer):
     _heartbeat_updater = _warm_stream = _quiet
     _drop_unplayable_stream_cache = _quiet
 
+    async def _restore_state(self) -> None:
+        await super()._restore_state()
+        self.world.restored()
+
 
 async def _lookup(what: str) -> str:
     try:
@@ -283,11 +359,17 @@ async def _yt_source(requester: Any, search: str, **_: Any) -> QueueObject:
 
 
 def _counted(insert: Any) -> Any:
-    """The real put or put_front, counting what it is given."""
+    """The real put or put_front, counting what it is given and, until it returns,
+    what it is still inserting."""
 
     async def wrapper(self: Any, items: Any, **kwargs: Any) -> Any:
-        WORLD.queued.update(label(i) for i in items)
-        return await insert(self, items, **kwargs)
+        names = [label(i) for i in items]
+        WORLD.queued.update(names)
+        WORLD.inserting.update(names)
+        try:
+            return await insert(self, items, **kwargs)
+        finally:
+            WORLD.inserting.subtract(names)
 
     return wrapper
 
@@ -316,6 +398,11 @@ def _judged(remove: Any) -> Any:
     return wrapper
 
 
+# Finding 5: the parked song outlives the play it records, so a restart resumes a
+# song that had ended, or whose rest an interjection had already queued.
+STALE_PARK = "the process died while Redis parked a song it owed no rest of"
+
+
 FROZE = "the bot froze: a coroutine spins and nothing else can run"
 
 
@@ -342,7 +429,7 @@ def install() -> None:
     musicplayer.time = SimpleNamespace(time=lambda: CLOCK, monotonic=lambda: CLOCK)
     # Any reorder will do, and one fixed reorder keeps every run the same.
     guild_queue.random = SimpleNamespace(shuffle=lambda xs: xs.reverse())
-    for module in (guild_queue, musicplayer, redis_client, util):
+    for module in (guild_queue, guild_state, musicplayer, redis_client, util):
         module.log = _Log()
     signal.signal(signal.SIGVTALRM, _froze)
 
@@ -360,6 +447,9 @@ class Waiting:
     reply: asyncio.Future[str]
 
 
+CRASH = "the bot process dies"
+
+
 class World:
     def __init__(
         self,
@@ -367,17 +457,24 @@ class World:
         commands: dict[str, Any],
         bad_songs: int,
         redis_faults: int,
+        crashes: int = 0,
     ) -> None:
         global WORLD
         WORLD = self
         self.loop = StepLoop()
         asyncio.events._set_running_loop(self.loop)
         self.tasks: list[asyncio.Task[Any]] = []
+        self.born = 0  # where the running process's tasks start in self.tasks
         self.loop.set_task_factory(self._track)
         self.loop.set_exception_handler(lambda _, c: CRASHES.append(str(c)))
         self.waiting: list[Waiting] = []
         self.closing = False
-        self.allowance = {FAILS: bad_songs, REFUSED: redis_faults, LOST: redis_faults}
+        self.allowance = {
+            FAILS: bad_songs,
+            REFUSED: redis_faults,
+            LOST: redis_faults,
+            CRASH: crashes,
+        }
         self.plays: collections.Counter[str] = collections.Counter()
         self.triggers: set[str] = set()
         self.named: set[str] = set()
@@ -385,37 +482,42 @@ class World:
         self.kept: list[str] = []
         self.failed: set[str] = set()
         self.queued: collections.Counter[str] = collections.Counter()
+        self.inserting: collections.Counter[str] = collections.Counter()
+        self.unparked: set[str] = set()  # songs whose refused start parked nothing
+        self.expected: list[str] = []
+        self.misrestored: Optional[str] = None
         self.commands = commands  # still to be run
         self.running: dict[str, asyncio.Task[Any]] = {}
-        self.place = asyncio.Lock()
-        self.voice = Voice(self)
         self.redis = Redis(self)
         CRASHES.clear()
         settings = SimpleNamespace(
-            idle_timeout_secs=lambda _: 1e9, np_refresh_secs=lambda _: 1e9
+            idle_timeout_secs=lambda _: 1e9,
+            np_refresh_secs=lambda _: 1e9,
+            # The restore's settings leg: nothing cached, nothing stored.
+            peek=lambda _: None,
+            reading=contextlib.nullcontext,
+            seed=lambda *a, **k: frozenset(),
         )
-        channel = SimpleNamespace(send=self._send, id=3)
-        guild = SimpleNamespace(
-            id=1,
+        self.channel = SimpleNamespace(send=self._send, id=3)
+        self.guild = SimpleNamespace(
+            id=GUILD,
             me=None,
             owner=None,
-            voice_client=self.voice,
-            get_member=lambda _: None,
+            voice_client=None,
+            get_member={_USER.id: _USER}.get,
         )
-        bot = SimpleNamespace(
+        self.bot = SimpleNamespace(
             loop=self.loop,
             wait_until_ready=self._send,
             is_closed=lambda: False,
             get_user=lambda _: None,
             history_drainer=None,
         )
-        cog = SimpleNamespace(
+        self.cog = SimpleNamespace(
             guild_settings=settings,
             debug_settings=SimpleNamespace(decorate=lambda *a, **k: None),
         )
-        self.mp = Player(bot, guild, channel, cog, redis=self.redis)
-        self.mp.world = self
-        self.queue = self.mp.queue
+        self._boot()
         for item in songs:
             self.queue._items.append(item)
             self.queued[label(item)] += 1
@@ -426,6 +528,15 @@ class World:
         self.mp._playback_gate.set()
         self.mp._player = self.loop.create_task(self.mp.loop())
         self.settle()
+
+    def _boot(self) -> None:
+        """A process's own voice connection, place lock and player."""
+        self.voice = Voice(self)
+        self.guild.voice_client = self.voice
+        self.place = asyncio.Lock()
+        self.mp = Player(self.bot, self.guild, self.channel, self.cog, redis=self.redis)
+        self.mp.world = self
+        self.queue = self.mp.queue
 
     async def _send(self, *_: Any, **__: Any) -> None: ...
 
@@ -445,11 +556,80 @@ class World:
         if self.closing:
             raise Injected
         entry = Waiting(name, outcomes, self.loop.create_future())
-        self.waiting.append(entry)
+        waiting = self.waiting  # a crash replaces the list, not this entry's
+        waiting.append(entry)
         try:
             return await entry.reply
         finally:
-            self.waiting.remove(entry)
+            waiting.remove(entry)
+
+    # ── The process dying ────────────────────────────────────────────────────────
+
+    def crash(self) -> None:
+        """SIGKILL, as a deploy sends it: no handler runs. The process's memory is
+        gone and its coroutines never run again; a command it had sent applied if
+        its reply was what it still waited for. Redis keeps what it holds. A new
+        process connects to voice and starts its player, as restore_guild does."""
+        self._owed_across_the_crash()
+        self.allowance[CRASH] -= 1
+        self.born = len(self.tasks)
+        self.waiting = []
+        self.inserting.clear()
+        parked = self.redis.parked()
+        self.expected = ([parked] if parked else []) + self.redis.listed()
+        self._boot()
+        self.mp.start()
+
+    def _owed_across_the_crash(self) -> None:
+        """Carry the count of what is owed over the crash. The song it cut off owes
+        its rest, unless an interjection's tail for it is saved already; a song whose
+        start transaction had not landed is still queued, so it owes a replay even
+        if it has ended. A command still running had not replied, so it promised
+        nothing: a song it was putting is owed only as far as Redis kept a copy, and
+        one it was taking out stays out if Redis lost it. A song a restart re-queued
+        from the parked slot is in memory only until it starts, and is not owed again
+        (at-most-once). A flagged mirror is one the bot knew was wrong after a failed
+        write, so what Redis holds is what is owed."""
+        listed = self.redis.listed()
+        parked = self.redis.parked()
+        saved = collections.Counter([*listed, *([parked] if parked else [])])
+        if self.queue.mirror_dirty:
+            for name in {*self.queued, *saved}:
+                self.queued[name] = self.plays[name] + saved[name]
+            self.removed -= set(saved)
+            return
+        again = self.voice.audible()
+        if again is not None and f"{again.queued.title} (rest of it)" in listed:
+            again = None
+        starting = self.mp.current_song if self.mp._song_started else None
+        if again is None and starting is not None and label(starting.queued) in listed:
+            again = starting
+        if again is not None and not saved[label(again.queued)]:
+            # Its start transaction was refused, so nothing saved it: no recovery.
+            assert label(again.queued) in self.unparked
+            again = None
+        if again is not None:
+            self.queued[label(again.queued)] += 1
+        if parked is not None and (again is None or label(again.queued) != parked):
+            self.triggers.add(STALE_PARK)
+        unsaved = {*+self.inserting}
+        unsaved |= {label(i) for i in self.queue._items if not i.persisted}
+        for name in unsaved:
+            self.queued[name] = min(self.queued[name], self.plays[name] + saved[name])
+        mine = self.tasks[self.born :]
+        busy = [n for n, t in self.running.items() if not t.done() and t in mine]
+        if any(n.startswith(("-remove", "-clear")) for n in busy):
+            memory = set(self.memory())
+            for name, count in self.queued.items():
+                if count > self.plays[name] and not saved[name] and name not in memory:
+                    self.removed.add(name)
+
+    def restored(self) -> None:
+        """The new process's restore just returned."""
+        if self.memory() != self.expected:
+            self.misrestored = (
+                f"Redis held {self.expected} and the restart queued {self.memory()}"
+            )
 
     # ── Events ───────────────────────────────────────────────────────────────────
 
@@ -464,17 +644,26 @@ class World:
             name = f"{w.name} #{twin + 1}" if twin else w.name
             found.extend(f"{name}: {o}" for o in w.outcomes if self.allowance.get(o, 1))
         if self.voice.song is not None:
-            found.append(f"{label(self.voice.song.queued)} ends")
+            found.append(self._song_ends())
         found.extend(f"user runs {c}" for c in self.commands)
+        if self.allowance[CRASH]:
+            found.append(CRASH)
         return found
 
+    def _song_ends(self) -> str:
+        assert self.voice.song is not None
+        return f"{label(self.voice.song.queued)} ends"
+
     def fire(self, event: str) -> None:
+        if event == CRASH:
+            self.crash()
+            return
         if event.startswith("user runs "):
             name = event.removeprefix("user runs ")
             command = self.commands.pop(name)
             self.running[name] = self.loop.create_task(command(self))
             return
-        if self.voice.song is not None and event.endswith(" ends"):
+        if self.voice.song is not None and event == self._song_ends():
             self.voice.ended()
             return
         name, _, outcome = event.rpartition(": ")
@@ -503,8 +692,8 @@ class World:
             CRASHES.append(FROZE)
 
     def close(self) -> None:
-        """Run every coroutine to its end, so none is left for the garbage collector
-        to finish inside a later world."""
+        """Run every coroutine to its end, a dead process's too, so none is left for
+        the garbage collector to finish inside a later world."""
         self.closing = True
         while live := [t for t in self.tasks if not t.done()]:
             for task in live:
@@ -522,12 +711,7 @@ class World:
         return [label(i) for i in self.queue._items]
 
     def on_redis(self) -> list[str]:
-        found = []
-        for blob in self.redis.queue:
-            entry = json.loads(blob)
-            name = entry.get("title") or entry.get("ytsearch", "")
-            found.append(f"{name} (rest of it)" if entry.get("is_resume") else name)
-        return found
+        return self.redis.listed()
 
     def digest(self) -> bytes:
         return hashlib.blake2b(repr(self.state()).encode(), digest_size=16).digest()
@@ -537,7 +721,7 @@ class World:
         suspended coroutine with its local variables, and what the outside world still
         owes. Two worlds with equal states behave the same from here on."""
         seen: dict[int, int] = {}
-        live = [t for t in self.tasks if not t.done()]
+        live = [t for t in self.tasks[self.born :] if not t.done()]
         waits = {id(getattr(t, "_fut_waiter", None)): n for n, t in enumerate(live)}
         locks = [
             (lock.locked(), [waits.get(id(f)) for f in lock._waiters or ()])
@@ -560,6 +744,15 @@ class World:
             sorted(self.queued.items()),
             None if self.voice.song is None else label(self.voice.song.queued),
             self.voice.paused,
+            self.misrestored,
+            # Read only when the process dies, so ignored once it no longer can.
+            self.allowance[CRASH]
+            and (
+                self.redis.parked(),
+                self.voice.stopped,
+                sorted((+self.inserting).items()),
+                sorted(self.unparked),
+            ),
         )
 
 
