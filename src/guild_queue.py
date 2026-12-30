@@ -612,13 +612,19 @@ class GuildQueue:
             self._mirror_dirty = not landed
             return queued
 
-    async def put_front(self, items: Sequence[QueueObject]) -> list[QueueObject]:
+    async def put_front(
+        self, items: Sequence[QueueObject], *, unpark: bool = False
+    ) -> list[QueueObject]:
         """Insert items at the front — the interjection path. An in-flight head
         (dequeued but uncommitted) stays AHEAD of them and forces the rebuild
         path: its Redis entry still sits at the list head awaiting a commit-time
         LPOP, so an LPUSH in front of it would make that LPOP eat the new head.
         Reachable: _interject_flow's outcome-is-None fallback calls this with the
-        prefetch's claim still open."""
+        prefetch's claim still open.
+
+        `unpark` deletes the song Redis parks in the transaction that writes these
+        items, for an insert carrying that song's resume tail. A write with no
+        persisted entry carries no tail, so it leaves the park."""
         if not items:
             return []
         async with self._mutex:
@@ -630,14 +636,16 @@ class GuildQueue:
             self._sync_wake()
 
             if self._cursor or self._mirror_dirty:
-                await self._write_mirror(self._items)
+                await self._write_mirror(self._items, unpark=unpark)
             elif self._store is not None:
                 # An LPUSH of just the new items, not a replacement — so not
                 # _write_mirror's job. Only with no in-flight head.
                 entries = [_to_entry(s) for s in new_items if is_persisted(s)]
                 if entries:
                     with self._mirror_write():
-                        landed = await self._store.push_queue_front(entries)
+                        landed = await self._store.push_queue_front(
+                            entries, unpark=unpark
+                        )
                     self._mirror_dirty = not landed
             return new_items
 
@@ -1059,7 +1067,11 @@ class GuildQueue:
     # ── Internal ──────────────────────────────────────────────────────────────
 
     async def _write_mirror(
-        self, items: Sequence[QueueObject], *, removed: Sequence[QueueObject] = ()
+        self,
+        items: Sequence[QueueObject],
+        *,
+        removed: Sequence[QueueObject] = (),
+        unpark: bool = False,
     ) -> None:
         """Bring the Redis mirror in line with `items` (the persisted subset, in
         order) by DELETE, LREM or rebuild. Empty means DELETE, not skip, or the
@@ -1075,7 +1087,10 @@ class GuildQueue:
         through to the rebuild on a short count. An LREM names each entry as the
         list holds it (_mirror_entry); a rebuild writes every live object's own
         serialization and, once it lands, drops the records of the objects it
-        serialized (_drop_listed)."""
+        serialized (_drop_listed).
+
+        `unpark` rides the rebuild (put_front). The DELETE writes no entry, so it
+        leaves the park."""
         if self._store is None:
             return
         survivors = sum(1 for s in items if is_persisted(s))
@@ -1106,7 +1121,9 @@ class GuildQueue:
                 )
         written = [s for s in items if is_persisted(s)]
         with self._mirror_write():
-            landed = await self._store.rebuild_queue([_to_entry(s) for s in written])
+            landed = await self._store.rebuild_queue(
+                [_to_entry(s) for s in written], unpark=unpark
+            )
         # Only a rebuild that landed answers for the whole list; one that did not
         # leaves it as unknown as before, and the next enqueue tries again.
         self._mirror_dirty = not landed

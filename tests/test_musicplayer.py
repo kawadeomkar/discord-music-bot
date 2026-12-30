@@ -12974,7 +12974,7 @@ class TestInterject:
         live_song.elapsed_secs = 30.0
         music_player.current_song = live_song
 
-        async def put_front_and_advance(items: Any) -> None:
+        async def put_front_and_advance(items: Any, **_: Any) -> None:
             music_player.current_song = MagicMock()  # loop moved on mid-await
 
         from src.guild_queue import GuildQueue
@@ -13076,7 +13076,7 @@ class TestInterject:
         music_player.current_song = live_song
         seen: list[Any] = []
 
-        async def claim_mid_await(items: Any) -> None:
+        async def claim_mid_await(items: Any, **_: Any) -> None:
             seen.append(music_player.claim_current_song_for_history())
 
         from src.guild_queue import GuildQueue
@@ -15312,6 +15312,171 @@ class TestRestartLoopStart:
         assert music_player._retire_np_for is None
 
 
+async def _parked_title(music_player: MusicPlayer) -> Optional[str]:
+    """The title of the song Redis parks for a restart to re-queue, if any."""
+    assert music_player.store is not None
+    state = await music_player.store.get_guild_state()
+    assert state is not None
+    return state.current_song.title if state.current_song is not None else None
+
+
+async def _park_live_song(music_player: MusicPlayer) -> None:
+    assert music_player.store is not None
+    entry = SongQueueEntry(
+        webpage_url="https://yt.com/v=live", title="Live Song", requester_id=1
+    )
+    assert await music_player.store.set_current_song_state(
+        entry, play_start_epoch=time.time()
+    )
+
+
+class TestTheParkGoesWhenTheSongStops:
+    """A restart re-queues whatever Redis parks, so a park that outlives its song
+    plays that song again. See docs/ARCHITECTURE.md#the-parked-song."""
+
+    async def test_an_ended_song_is_not_parked_while_the_next_one_resolves(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        """A deploy while the next song's lookup runs would otherwise play the end
+        of the song that just finished again, from its last heartbeat."""
+        a, b = (
+            QueueObject(
+                webpage_url=f"https://yt.com/v={v}",
+                title=f"Song {v}",
+                requester=mock_author,
+            )
+            for v in "ab"
+        )
+        await music_player.queue.put([a, b])
+        music_player.bot.wait_until_ready = AsyncMock()
+        music_player.bot.loop = asyncio.get_running_loop()
+
+        afters: list[Callable[[Any], None]] = []
+        vc = object.__new__(discord.VoiceClient)
+        vc.play = MagicMock(side_effect=lambda song, after: afters.append(after))
+        vc.stop = MagicMock()
+        vc.pause = MagicMock()
+        vc.is_paused = MagicMock(return_value=False)
+        vc.is_playing = MagicMock(return_value=True)
+        mocked(music_player._guild).voice_client = vc
+        mocked(music_player.bot.is_closed).side_effect = lambda: len(afters) >= 2
+        b_resolves = asyncio.Event()
+
+        async def _stream(source: QueueObject, **_: Any) -> MagicMock:
+            if source is b:
+                await b_resolves.wait()
+            return restarted_song(source)
+
+        with (
+            patch.object(
+                MusicPlayer, "_stream_source", new=AsyncMock(side_effect=_stream)
+            ),
+            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+            patch.object(GuildHistory, "add", new=AsyncMock()),
+        ):
+            loop = asyncio.create_task(music_player.loop())
+            music_player._player = loop
+            try:
+                async with asyncio.timeout(5):
+                    while not (afters and music_player._prefetch_task is not None):
+                        await asyncio.sleep(0)
+                assert await _parked_title(music_player) == "Song a"
+
+                afters[0](None)  # A ends; B's lookup is still running
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(1):
+                        while await _parked_title(music_player) is not None:
+                            await asyncio.sleep(0)
+
+                assert await _parked_title(music_player) is None
+                assert not b_resolves.is_set()
+
+                b_resolves.set()
+                async with asyncio.timeout(5):
+                    while len(afters) < 2:
+                        await asyncio.sleep(0)
+                assert await _parked_title(music_player) == "Song b"
+                afters[1](None)
+                async with asyncio.timeout(5):
+                    await loop
+            finally:
+                # Bounded: the loop survives a cancel delivered while it awaits the
+                # prefetch, so a failure above must not wait on it.
+                b_resolves.set()
+                if not loop.done():
+                    loop.cancel()
+                    await asyncio.wait([loop], timeout=1)
+
+        assert await _parked_title(music_player) is None
+
+    @pytest.mark.parametrize("write", ["lpush", "rebuild"])
+    async def test_an_interjection_unparks_the_song_with_its_tail(
+        self,
+        music_player: MusicPlayer,
+        interject_obj: QueueObject,
+        live_song: MagicMock,
+        mock_vc: MagicMock,
+        mock_author: MagicMock,
+        write: str,
+    ) -> None:
+        """The tail owes the song's rest once it lands, so a restart between the
+        LPUSH and the song's end would queue the song from the park ahead of the
+        interjection and play its rest twice. A held claim sends the insert down
+        the rebuild path instead of the LPUSH."""
+        music_player.current_song = live_song
+        if write == "rebuild":
+            await music_player.queue.put(
+                [
+                    QueueObject(
+                        webpage_url="https://yt.com/v=next",
+                        title="Next",
+                        requester=mock_author,
+                    )
+                ]
+            )
+            music_player.queue.get_nowait()
+        await _park_live_song(music_player)
+
+        outcome = await music_player.interject(interject_obj, mock_vc)
+
+        assert outcome is not None and outcome.resume_position is not None
+        assert await _parked_title(music_player) is None
+        assert music_player.store is not None
+        listed = await music_player.store.redis.lrange(
+            music_player.store.queue_key(), 0, -1
+        )
+        assert [json.loads(blob)["is_resume"] for blob in listed][-1] is True
+
+    async def test_an_interjection_with_no_tail_leaves_the_park(
+        self,
+        music_player: MusicPlayer,
+        interject_obj: QueueObject,
+        live_song: MagicMock,
+        mock_vc: MagicMock,
+        mock_author: MagicMock,
+    ) -> None:
+        """A -restart copy next means no tail: the park stays the song's only
+        record while it plays, and the loop deletes it once the song stops."""
+        music_player.current_song = live_song
+        await music_player.queue.put(
+            [
+                QueueObject(
+                    webpage_url=live_song.webpage_url,
+                    title=live_song.title,
+                    requester=mock_author,
+                    is_restart=True,
+                )
+            ]
+        )
+        await _park_live_song(music_player)
+
+        outcome = await music_player.interject(interject_obj, mock_vc)
+
+        assert outcome is not None and outcome.resume_position is None
+        assert await _parked_title(music_player) == "Live Song"
+
+
 class TestRestartAgainstTheRealLoop:
     """-restart awaits its front insert and then writes the prefetch slot, which the
     loop reads and nulls at every song end. A song that ends inside that await must
@@ -15356,9 +15521,9 @@ class TestRestartAgainstTheRealLoop:
         real_push = GuildRedisStore.push_queue_front
 
         async def _push_while_the_song_ends(
-            store: GuildRedisStore, entries: Any
+            store: GuildRedisStore, entries: Any, **kwargs: Any
         ) -> bool:
-            landed = await real_push(store, entries)
+            landed = await real_push(store, entries, **kwargs)
             afters[0](None)  # song A reaches its end inside the LPUSH
             if latency == "two ticks":
                 await asyncio.sleep(0)

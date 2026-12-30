@@ -1075,9 +1075,9 @@ class TestRestartCurrent:
         assert store is not None
         push_queue_front = store.push_queue_front
 
-        async def lpush_that_yields(entries: Any) -> bool:
+        async def lpush_that_yields(entries: Any, **kwargs: Any) -> bool:
             await asyncio.sleep(0)
-            return await push_queue_front(entries)
+            return await push_queue_front(entries, **kwargs)
 
         store.push_queue_front = lpush_that_yields
         restarting = asyncio.create_task(

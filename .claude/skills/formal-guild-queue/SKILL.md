@@ -54,7 +54,7 @@ playback". `_restore_state`: "After the crashed head, so the interrupted song pl
 puts the parked song "at the front". `pop_queue_and_start_song`: a crash observes the song
 "either still queued or dequeued with every now-playing field set, never absent from both".
 ARCHITECTURE.md, "At-most-once delivery for crash recovery": the parked song is "deleted
-when it ends normally; one present at startup means a mid-song crash". ARCHITECTURE.md,
+when it stops"; "one present at startup means a mid-song crash". ARCHITECTURE.md,
 `-play --now`: "a crash mid-interjection recovers the parked song from the queue like any
 other".
 
@@ -104,19 +104,20 @@ different break that needs the same trigger first is filed under the same findin
 `--known` output after changing nearby code. A fixed finding's number is not reused; the next
 one is finding 6.
 
-**Finding 5: a restart plays again a song Redis still parks after it stopped playing.**
-Found 2026-12-28 at e4d3a0af. The start transaction parks the song in the state hash, and
-`_restore_state` re-queues whatever is parked, reading it as "the bot died between that
-transaction and the song's end". The loop clears the park only at the end of the song's
-iteration, after `await prefetch_task` and `history.add`. So a song stays parked in two
-windows after it stops. It ended while the next song's lookup still runs: a restart plays
-its end again, from the last heartbeat, capped at duration − 10 s. `-play --now` stopped it
-after its resume tail landed in Redis: a restart queues the parked song ahead of the
-interjection and the tail, so its rest plays twice. It takes no command: A starts, A ends
-while B's lookup runs, the process dies, and A plays again. Trigger: `STALE_PARK` in `world.py`,
-set when the process dies while Redis parks a song that is not playing and not owed its
-rest. A fix has to clear the park when the song stops, not when its iteration ends: with
-the push of its tail, and before the prefetch await.
+**Finding 5: a restart plays again a song that stopped before the loop waited on it.**
+Found 2026-12-28 at e4d3a0af, narrowed in 2.63.8. The start transaction parks the song in
+the state hash, and `_restore_state` re-queues whatever is parked. Once the loop is in
+`play_next.wait()`, the song's end deletes the park before the loop's next wait outside the
+process, and `interject` deletes it in the MULTI that pushes the resume tail. But
+`vc.play()` comes before the start transaction, and the loop awaits that transaction and
+the Now Playing post before it reaches `play_next.wait()`: a song that stops in between
+(a `-skip` while its card posts) stays parked until the loop gets there. It takes no
+command: the restored A starts, A ends while its card posts, the process dies, and A plays
+again. Trigger: `STALE_PARK` in `world.py`, set when the process dies while Redis parks a
+song that is not playing and not owed its rest, and the loop had not reached
+`play_next.wait()` for the last song it started (`World.waited`). The same stale park after
+the loop waited is a new break. A fix has to send the delete when the song stops, from the
+`after` callback, landing after this song's start transaction and before the next one's.
 
 ## What it covers
 
@@ -204,9 +205,13 @@ Then check that it can still fail. In a scratch worktree, make one of these brea
   `self._items.appendleft(item)` (`"--only=the bot may die"`, about 10 seconds)
 - `_restore_state`: change `parked = guild_state.current_song` to `parked = None`
   (`"--only=the bot may die"`, about 20 seconds)
+- `MusicPlayer.loop`: delete the `clear_song_end_state()` after
+  `_cancel_heartbeat_task()` (`"--only=the bot may die"`, about 15 seconds)
+- `interject`: change `unpark=resume is not None` to `unpark=False`
+  (`"--only=the bot may die"`, about 20 seconds)
 
-Only the restart scenarios reach the last three: every other scenario starts with the
-restore done.
+Only the restart scenarios reach the last five: every other scenario starts with the
+restore done, and no process dies.
 
 Two breaks it does not catch. Deleting `self._generation += 1` from `GuildQueue.clear`: in
 these scenarios the cursor reset beside it already refuses the cleared song. Deleting
