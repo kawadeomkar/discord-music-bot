@@ -286,6 +286,8 @@ class TestCacheBehaviour:
         assert len(mock_spec_cache._CACHE) == before
 
     def test_repeated_construction_reuses_one_entry(self) -> None:
+        # The first construction in a worker adds the entry; the ones after add none.
+        MagicMock(spec=discord.Guild)
         before = len(mock_spec_cache._CACHE)
         for _ in range(5):
             MagicMock(spec=discord.Guild)

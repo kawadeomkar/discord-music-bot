@@ -23,9 +23,11 @@ Preconditions:
 - **List.** Type `-queue`. The "Queue" embed opens with "Songs: **N**" and lists the queued songs as #1, #2… in the same
   order as the `queue` list in `$V state <guild>`. Each row has a duration.
 - **ETA.** Each row's estimated start is later than the one above it, and the time carries
-  a zone suffix (`PST`/`PDT` unless the guild set `-settings timezone`).
+  a zone suffix (`PST`/`PDT` unless the guild set `-settings timezone`). The walk counts
+  the live song's full length rather than what is left of it, so every ETA runs late by how
+  far into that song it is.
 - **Empty.** Type `-skip` until one song is left playing, then `-queue`. The reply says
-  "The queue is empty."
+  "Songs: **0**" and "The queue is empty."
 - **Proof.** Screenshot of the queue embed beside a `$V snap queue-after`.
 
 ## Gotchas
