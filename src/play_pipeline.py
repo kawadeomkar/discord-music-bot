@@ -878,8 +878,8 @@ async def enqueue_single(
             # partly its own, so it gets the ordinary slot confirmation.
             should_show_queued = True
     elif placement is Placement.NEXT:
-        # No ETA: the walk seeds from the current song's FULL duration, which is
-        # badly wrong one slot out. The note names the song it waits behind.
+        # No ETA: the note names the song it waits behind, and that song's Now
+        # Playing card carries its "Estimated finish".
         embeds.append(playing_next_embed(ctx, qobj, note=plays_after_note(mp, vc)))
     else:
         # A note is the only word the user gets about tracks queued behind
