@@ -25,7 +25,7 @@ import redis.asyncio as aioredis
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
-from src import config
+from src import config, hostguard
 from src.guild_state import LoudnessMode
 from src.queue_item import NpCard, QueueObject, SearchAsk
 from src.redis_client import cache_del, cache_get, cache_set
@@ -48,11 +48,21 @@ from src.ytdlp_pool import YtdlpPool
 log = get_logger(__name__)
 _tracer = get_tracer(__name__)
 
+
+def build_extraction_pool() -> YtdlpPool:
+    """The extraction pool, its workers guarded against private addresses
+    (src/hostguard.py). A function so a test can read the wiring: the instance
+    below is replaced in every test.
+    The sink is a lambda because _publish_progress is defined below: a direct
+    reference here is a NameError at import, in every spawned worker too."""
+    return YtdlpPool(
+        progress_sink=lambda message: _publish_progress(message), guard_hosts=True
+    )
+
+
 # The process's one extraction pool; its lifecycle lives on the object. Tests
 # patch this name to swap in a thread-pool-backed instance.
-# The sink is a lambda because _publish_progress is defined below: a direct
-# reference here is a NameError at import, in every spawned worker too.
-ytdlp_pool = YtdlpPool(progress_sink=lambda message: _publish_progress(message))
+ytdlp_pool = build_extraction_pool()
 
 
 # One extraction's live progress, by inflight key: _extract_once single-flights on
@@ -169,6 +179,7 @@ class ExtractionError(Exception):
         cause_type: str = "",
         unsupported: bool = False,
         age_restricted: bool = False,
+        blocked_host: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -182,6 +193,9 @@ class ExtractionError(Exception):
         # The video (video_id) asks a signed-out client to confirm its age. A search
         # that landed on one can still be answered by music search.
         self.age_restricted = age_restricted
+        # The worker's host guard refused a connection: the link, or a redirect
+        # behind it, leads to an address off the public internet.
+        self.blocked_host = blocked_host
 
     @property
     def user_message(self) -> str:
@@ -189,6 +203,8 @@ class ExtractionError(Exception):
         user-facing reason ("Private video"), minus its "ERROR: " prefix;
         expected=False can carry bug-report boilerplate, so it degrades to a
         generic line. The full message still reaches the span and logs."""
+        if self.blocked_host:
+            return hostguard.REFUSAL
         if not self.expected:
             return "Couldn't load this track — the extractor hit an unexpected error."
         prefix = "ERROR: "
@@ -219,6 +235,7 @@ def _classify_ytdlp_error(e: BaseException) -> ExtractionError:
         cause_type=type(cause).__name__ if cause is not None else "",
         unsupported=unsupported,
         age_restricted=bool(_AGE_GATE_RE.search(message)),
+        blocked_host=hostguard.refused_by_guard(e),
     )
 
 
@@ -924,9 +941,7 @@ _EXTRACTOR_ARGS = {
     # read this key, so one entry covers both.
     "youtubetab": {"skip": ["webpage"]},
     # Set explicitly so a provider living elsewhere overrides via env, not code.
-    "youtubepot-bgutilhttp": {
-        "base_url": [os.environ.get("POT_PROVIDER_URL", "http://127.0.0.1:4416")],
-    },
+    "youtubepot-bgutilhttp": {"base_url": [config.POT_PROVIDER_URL]},
 }
 
 _YTDL_BASE_OPTS = {
@@ -1960,8 +1975,10 @@ def _get_probe_session() -> aiohttp.ClientSession:
     if _probe_session is None or _probe_session.closed:
         _probe_session = aiohttp.ClientSession(
             # limit=0: the default 100 would queue the 101st probe against its
-            # own 2s budget and report a healthy URL as UNCONFIRMED.
-            connector=aiohttp.TCPConnector(limit=0),
+            # own 2s budget and report a healthy URL as UNCONFIRMED. Guarded: a
+            # media URL, or a redirect it answers with, may name any address.
+            # See docs/ARCHITECTURE.md#fetch-host-policy.
+            connector=hostguard.GuardedConnector(limit=0),
             # A backstop only: every probe passes its own timeout, which replaces
             # this one. Without one, a request passing none waits aiohttp's 300s.
             timeout=aiohttp.ClientTimeout(total=config.STREAM_PROBE_TIMEOUT_MAX_SECS),
@@ -1996,8 +2013,12 @@ async def _probe_stream_url(stream_url: str) -> StreamProbe:
 
     The URL goes in pre-encoded: yarl requotes a plain string, which decodes the
     %3D/%3B inside an HLS manifest's SIGNED path and earns a 403 on a URL ffmpeg
-    plays. yt-dlp emits these fully encoded."""
-    if not stream_url:
+    plays. yt-dlp emits these fully encoded.
+
+    A URL that is not http(s), or that the session's host guard refuses, is DEAD:
+    the ladder walks past it and ffmpeg never opens it.
+    See docs/ARCHITECTURE.md#fetch-host-policy."""
+    if config.url_endpoint(stream_url) is None:
         return StreamProbe.DEAD
     try:
         session = _get_probe_session()
@@ -2026,6 +2047,13 @@ async def _probe_stream_url(stream_url: str) -> StreamProbe:
         # Shutdown: the loop can reach here while close() waits on the flush.
         return _record_probe_outcome(StreamProbe.UNCONFIRMED)
     except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
+        # Refused by the host guard, or a host aiohttp will not read (a legacy
+        # numeric form such as 127.1, which ffmpeg's resolver would accept): a
+        # verdict on the URL, not on the probe path, so the streak is untouched.
+        if isinstance(e, aiohttp.InvalidURL) or hostguard.refused_by_guard(e):
+            log.warning(f"refusing a media URL: {e}")
+            trace.get_current_span().set_attribute("ytdl.unsafe_host", True)
+            return StreamProbe.DEAD
         # The fact only — the three call sites each log their own policy.
         log.warning(f"stream URL probe did not complete: {e}")
         return _record_probe_outcome(StreamProbe.UNCONFIRMED)

@@ -21,6 +21,7 @@ from src.config import (
     DEFAULT_POSTGRES_PASSWORD,
     SPOTIFY_TEST_TRACK_ID,
     SpotifyStatus,
+    _endpoints_env,
     _float_env,
     _int_env,
     debug_mode_default,
@@ -404,6 +405,65 @@ class TestIntEnv:
         monkeypatch.setenv("KNOB", raw)
         with pytest.raises(ValueError, match="KNOB must be an integer"):
             _int_env("KNOB", 0)
+
+
+class TestUrlEndpoint:
+    """The (host, port) both host guards compare against."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("http://192.168.1.10", ("192.168.1.10", 80)),
+            ("https://nas.lan", ("nas.lan", 443)),
+            ("http://NAS.lan.:8096/x", ("nas.lan", 8096)),
+            ("http://[fd00::5]:8096", ("fd00::5", 8096)),
+            (" http://127.0.0.1:4416 ", ("127.0.0.1", 4416)),
+        ],
+    )
+    def test_reads_the_endpoint(self, url: str, expected: tuple[str, int]) -> None:
+        assert config.url_endpoint(url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "",
+            "192.168.1.10",
+            "nas.lan:8096",
+            "ftp://nas.lan/",
+            "http://",
+            "http://x:99999",
+        ],
+    )
+    def test_anything_else_reads_as_none(self, url: str) -> None:
+        """A bare `192.168.1.10` would otherwise read as a path, and a bare
+        `nas.lan:8096` as scheme `nas.lan`."""
+        assert config.url_endpoint(url) is None
+
+
+class TestEndpointsEnv:
+    """HOSTGUARD_ALLOW_HOSTS. Parsed at import, like every knob here, so a bad
+    entry refuses startup naming the variable."""
+
+    def test_unset_and_empty_allow_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ALLOW", raising=False)
+        assert _endpoints_env("ALLOW") == frozenset()
+        monkeypatch.setenv("ALLOW", " , ")
+        assert _endpoints_env("ALLOW") == frozenset()
+
+    def test_reads_each_entry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ALLOW", "http://192.168.1.10, https://nas.lan:8920")
+        assert _endpoints_env("ALLOW") == {("192.168.1.10", 80), ("nas.lan", 8920)}
+
+    def test_an_entry_it_cannot_read_refuses_startup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Dropped silently, a typo would leave the endpoint refused with nothing
+        saying why."""
+        monkeypatch.setenv("ALLOW", "http://192.168.1.10,192.168.1.11")
+        with pytest.raises(ValueError, match="ALLOW.*'192.168.1.11'"):
+            _endpoints_env("ALLOW")
 
 
 class TestFloatEnv:

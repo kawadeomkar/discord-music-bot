@@ -67,7 +67,7 @@ from typing import Any, Optional
 import discord
 import pytest
 
-from src import youtube
+from src import config, youtube
 from src.youtube import (
     YTDL,
     Loudness,
@@ -845,10 +845,15 @@ class TestALongSongIsScannedInRanges:
     def _as_a_long_googlevideo_song(
         self, monkeypatch: pytest.MonkeyPatch, server: type[_FailingHandler]
     ) -> None:
-        """The host gate is the one part a local server cannot meet."""
+        """The googlevideo host gate is the one part a local server cannot meet.
+        The probe session's host guard refuses loopback, so the server is let
+        through as an operator's allowed endpoint would be."""
         size = len(server.payload)
         monkeypatch.setattr(youtube, "_ranged_scan_size", lambda _url: size)
         monkeypatch.setattr(youtube, "_SCAN_RANGE_BYTES", -(-size // self._RANGES))
+        endpoint = config.url_endpoint(server.url)  # pyright: ignore[reportAttributeAccessIssue]
+        assert endpoint is not None
+        monkeypatch.setattr(config, "HOSTGUARD_ALLOW_HOSTS", frozenset({endpoint}))
 
     @staticmethod
     async def _scan(server: type[_FailingHandler], page: str) -> Optional[Loudness]:

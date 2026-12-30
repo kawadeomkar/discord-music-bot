@@ -94,12 +94,14 @@ def _warmup_noop() -> None:
 
 
 def _worker_init(
-    log_queue: Optional[Any] = None, progress_queue: Optional[Any] = None
+    log_queue: Optional[Any] = None,
+    progress_queue: Optional[Any] = None,
+    guard_hosts: bool = False,
 ) -> None:
     """Per-worker setup that can never raise: an initializer that raises makes
     every pending and future submit raise BrokenProcessPool, and the heal-once
     retry runs the same initializer. Reported on stderr, because what just
-    failed is the logging configuration."""
+    failed may be the logging configuration."""
     global _PROGRESS_Q
     _PROGRESS_Q = progress_queue
     if progress_queue is not None:
@@ -113,6 +115,15 @@ def _worker_init(
     except Exception:
         print("worker logging setup failed:", file=sys.stderr)
         traceback.print_exc()
+    if guard_hosts:
+        try:
+            # Imported here: the chart pool's worker never installs it.
+            from src import hostguard
+
+            hostguard.install_resolver_guard()
+        except Exception:
+            print("worker host guard not installed:", file=sys.stderr)
+            traceback.print_exc()
 
 
 def _trace_carrier() -> dict[str, str]:
@@ -199,9 +210,14 @@ class YtdlpPool:
         name: str = "yt-dlp extraction",
         progress_sink: Optional[Callable[[Any], None]] = None,
         recycle_workers: bool = True,
+        guard_hosts: bool = False,
     ) -> None:
         self._max_workers = max_workers
         self._name = name
+        # Whether each worker refuses connections to addresses off the public
+        # internet (src/hostguard.py). True for the extraction pool, which fetches
+        # whatever a user pasted; the chart pool opens no sockets.
+        self._guard_hosts = guard_hosts
         # Whether a worker is replaced after _MAX_TASKS_PER_CHILD calls. False for
         # the chart pool, whose one worker pays matplotlib's import again on every
         # replacement.
@@ -247,7 +263,7 @@ class YtdlpPool:
         return ProcessPoolExecutor(
             max_workers=self._max_workers,
             initializer=_worker_init,
-            initargs=(self._log_queue, self._progress_queue),
+            initargs=(self._log_queue, self._progress_queue, self._guard_hosts),
             # A recycled worker re-runs the initializer, so worker logging and the
             # progress transport survive the turnover.
             max_tasks_per_child=(

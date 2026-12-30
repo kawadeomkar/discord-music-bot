@@ -29,9 +29,10 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from yarl import URL
 import pytest
 from redis.asyncio import Redis
+from yt_dlp import utils as youtube_dl_utils
 from yt_dlp.utils import DownloadError, UnsupportedError
 
-from src import config, wire
+from src import config, hostguard, wire
 from src.redis_client import cache_set
 from src import ytdlp_pool as ytdlp_pool_module
 from src.telemetry import configure_worker_logging
@@ -7926,6 +7927,7 @@ class TestExtractionErrorClassification:
             video_id="v9",
             cause_type="NameResolutionError",
             unsupported=True,
+            blocked_host=True,
         )
         back = pickle.loads(pickle.dumps(err))
 
@@ -7937,6 +7939,7 @@ class TestExtractionErrorClassification:
         assert back.video_id == "v9"
         assert back.cause_type == "NameResolutionError"
         assert back.unsupported is True
+        assert back.blocked_host is True
 
     def test_unsupported_url_is_classified_from_the_wrapped_cause(self) -> None:
         """yt-dlp raises UnsupportedError, then extract_info re-raises a DownloadError
@@ -8421,6 +8424,105 @@ class TestTheProbeTargetIsEncodedOnlyWhenItIsAlreadyValid:
         assert str(_probe_target("https://host.example/\u00fcni")).isascii()
 
 
+class TestTheHostGuard:
+    """The bot's half of the host policy (src/hostguard.py, whose own tests drive
+    both guards against real sockets): which pool and session carry it, what a
+    refusal does to a probe, and what a refused link tells the user.
+    See docs/ARCHITECTURE.md#fetch-host-policy."""
+
+    def test_the_extraction_pool_guards_its_workers(self) -> None:
+        """The autouse seam replaces the module's pool, so the flag is read off the
+        function that builds it, which TestYtPlaylistProgress checks the module uses."""
+        assert youtube.build_extraction_pool()._guard_hosts is True
+
+    def test_the_sidecar_url_yt_dlp_is_given_is_the_one_the_guard_exempts(self) -> None:
+        assert youtube._EXTRACTOR_ARGS["youtubepot-bgutilhttp"]["base_url"] == [
+            config.POT_PROVIDER_URL
+        ]
+
+    async def test_the_probe_session_is_guarded(self) -> None:
+        session = youtube._get_probe_session()
+        assert isinstance(session.connector, hostguard.GuardedConnector)
+
+    @pytest.mark.parametrize(
+        "url",
+        ["", "file:///etc/passwd", "rtsp://cam.test/live", "concat:http://a|http://b"],
+    )
+    async def test_a_media_url_that_is_not_http_is_dead_without_a_request(
+        self, url: str
+    ) -> None:
+        """ffmpeg opens these schemes on the bot's own host; aiohttp cannot."""
+        with patch("src.youtube._get_probe_session") as get_session:
+            assert await _probe_stream_url(url) is StreamProbe.DEAD
+        get_session.assert_not_called()
+
+    async def test_a_loopback_media_url_is_dead_on_the_real_session(self) -> None:
+        """Port 9 has no listener: an unguarded session would be refused by the
+        OS, which is UNCONFIRMED, and an UNCONFIRMED fresh URL is played."""
+        assert await _probe_stream_url("http://127.0.0.1:9/a.mp3") is StreamProbe.DEAD
+
+    @pytest.mark.parametrize("host", ["127.1", "2130706433"])
+    async def test_a_legacy_numeric_host_is_dead_on_the_real_session(
+        self, host: str
+    ) -> None:
+        """aiohttp refuses these spellings outright, and ffmpeg's resolver would
+        read them as 127.0.0.1: a URL the guard never judged must not be played."""
+        assert await _probe_stream_url(f"http://{host}:9/a.mp3") is StreamProbe.DEAD
+
+    async def test_a_refusal_is_dead_and_leaves_the_probe_streak_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A refusal is a verdict on the URL; the streak measures the probe path."""
+        refused = aiohttp.ClientConnectionError("cannot connect")
+        refused.__cause__ = hostguard.BlockedHostError("refused")
+        session = MagicMock()
+        session.get.side_effect = refused
+        monkeypatch.setattr(youtube, "_unconfirmed_streak", 2)
+
+        with patch("src.youtube._get_probe_session", return_value=session):
+            assert await _probe_stream_url("http://cdn.test/a") is StreamProbe.DEAD
+        assert youtube._unconfirmed_streak == 2
+
+    async def test_an_ordinary_connect_failure_is_still_unconfirmed(self) -> None:
+        session = MagicMock()
+        session.get.side_effect = aiohttp.ClientConnectionError("reset")
+        with patch("src.youtube._get_probe_session", return_value=session):
+            assert await _probe_stream_url("http://cdn.test/a") is (
+                StreamProbe.UNCONFIRMED
+            )
+
+    def test_a_refused_extraction_tells_the_user_why(self) -> None:
+        """Classified in the worker, where the chain still holds the guard's error;
+        the user line names no address."""
+        import sys
+
+        try:
+            try:
+                raise hostguard.BlockedHostError("refused nas.lan: 10.0.0.5 ...")
+            except OSError as e:
+                raise youtube_dl_utils.ExtractorError(
+                    "Unable to download webpage", cause=e
+                ) from e
+        except youtube_dl_utils.ExtractorError:
+            wrapped = DownloadError("ERROR: Unable to download webpage", sys.exc_info())  # type: ignore[arg-type]
+        fake_ydl = MagicMock()
+        fake_ydl.extract_info.side_effect = wrapped
+
+        with patch("src.youtube.youtube_dl.YoutubeDL", return_value=fake_ydl):
+            with pytest.raises(youtube.ExtractionError) as caught:
+                _ytdlp_extract(
+                    ExtractRequest(url="http://nas.lan/", opts=_YTDL_STREAM_OPTS)
+                )
+
+        assert caught.value.blocked_host is True
+        assert caught.value.user_message == hostguard.REFUSAL
+        assert "10.0.0.5" not in caught.value.user_message
+
+    def test_any_other_failure_is_not_a_refusal(self) -> None:
+        error = youtube._classify_ytdlp_error(DownloadError("ERROR: Private video"))
+        assert error.blocked_host is False
+
+
 class _FakeProgressQueue:
     """Stands in for the worker's multiprocessing.Queue."""
 
@@ -8827,11 +8929,13 @@ class TestYtPlaylistProgress:
         youtube._publish_progress(("only-two", 1))
 
     def test_the_module_pool_is_built_with_a_progress_sink(self) -> None:
-        """Asserted against the source, because the autouse seam swaps the pool
-        for a thread-backed one before any test sees it. Without the sink the
-        worker's queue is drained into nothing and every bar is indeterminate."""
+        """The autouse seam swaps the module's pool for a thread-backed one before
+        any test sees it, so the wiring is read off build_extraction_pool, and the
+        source is checked to build the module's pool through it. Without the sink
+        the worker's queue is drained into nothing and every bar is indeterminate."""
         import ast
 
+        assert youtube.build_extraction_pool()._progress_sink is not None
         tree = ast.parse(pathlib.Path(youtube.__file__).read_text())
         calls = [
             node.value
@@ -8843,7 +8947,8 @@ class TestYtPlaylistProgress:
             and isinstance(node.value, ast.Call)
         ]
         assert calls, "module-level ytdlp_pool assignment not found"
-        assert any(kw.arg == "progress_sink" for kw in calls[0].keywords)
+        func = calls[0].func
+        assert isinstance(func, ast.Name) and func.id == "build_extraction_pool"
 
     async def test_no_card_means_the_extraction_is_unchanged(
         self, mock_author: MagicMock
