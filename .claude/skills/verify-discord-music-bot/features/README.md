@@ -64,5 +64,4 @@ step here once a run drives it; correct the recipe first if Discord showed other
 | 2026-12-28 | aa8162ee | `play.md`: cold start, queue behind. `skip-stop.md`: skip, stop. No recipe yet, so replies were read live: `-replay`, `-restart`, `-shuffle`, `-remove` (spellings, `--pos`, a collection) |
 | 2026-12-29 | 88ed0e92 | `play.md`, `pause-resume.md`, `queue.md`, `replay.md`, `restart.md`, `remove.md`: all |
 | 2026-12-28 | e71166df | `play.md`: cold start, queue behind. `skip-stop.md`: stop. Read live: `-remove` by a SoundCloud short link (typed, and resolved inside `-remove`), by an `m.soundcloud.com` link, `--pos #3, #5`, the playlist link its reply offers, and during a 132-track playlist load; `-queue`, `-clear` |
-
-Not yet driven as written: `skip-stop.md` "Skip paused".
+| 2026-12-30 | 3bc35cbc | `play.md`: cold start (`--timestamp 2:00`), queue behind. `queue.md`: list, ETA, playing and paused. `skip-stop.md`: skip paused, stop |
