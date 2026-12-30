@@ -63,7 +63,7 @@ optional = true
 
 [tool.poetry.group.test.dependencies]
 pytest = ">=9.2.0,<10"
-pytest-asyncio = ">=0.25"
+pytest-asyncio = ">=1.5.0"
 # Floor is 2.36, not 2.26: that is where fakeredis models the Redis-7 deleted-ID
 # list, so XAUTOCLAIM over a trimmed-but-pending entry hands back the (id, {})
 # tombstone shape a real server does. The drainer MUST ack tombstones — one
