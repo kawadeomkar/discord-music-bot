@@ -8,7 +8,6 @@ import logging
 from collections.abc import Iterator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
-from zoneinfo import ZoneInfo
 
 import discord
 import pytest
@@ -124,7 +123,7 @@ class TestWhoMayChangeAServerSetting:
     async def test_a_member_is_refused(
         self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
     ) -> None:
-        await _invoke(cog, settings_ctx, "timezone Europe/London")
+        await _invoke(cog, settings_ctx, "loudness peak")
         assert _text(settings_ctx) == card.NO_PERMISSION
         _denied_by_the_operator_check(settings_ctx)
         assert await _stored(fake_redis_bot) == GuildConfig()
@@ -132,8 +131,8 @@ class TestWhoMayChangeAServerSetting:
     async def test_manage_server_changes_it_without_asking_the_operator(
         self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
     ) -> None:
-        await _invoke(cog, _with_manage_server(settings_ctx), "timezone Europe/London")
-        assert await _stored(fake_redis_bot) == GuildConfig(timezone="Europe/London")
+        await _invoke(cog, _with_manage_server(settings_ctx), "loudness peak")
+        assert await _stored(fake_redis_bot) == GuildConfig(loudness="peak")
         settings_ctx.bot.is_owner.assert_not_awaited()
 
     async def test_the_operator_changes_it(
@@ -171,7 +170,7 @@ class TestVolumeTakesTheVoiceGateToo:
         assert await _stored(fake_redis_bot) == GuildConfig()
         settings_ctx.bot.is_owner.assert_not_awaited()
 
-    @pytest.mark.parametrize("arg", ["timezone Europe/London", "idle-timeout 10m"])
+    @pytest.mark.parametrize("arg", ["loudness peak", "idle-timeout 10m"])
     async def test_that_listener_may_not_change_anything_else(
         self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis, arg: str
     ) -> None:
@@ -569,20 +568,6 @@ class TestReplies:
             f"server. Changed by {MENTION}."
         )
 
-    async def test_timezone(self, cog: MusicBot, settings_ctx: MagicMock) -> None:
-        ctx = _with_manage_server(settings_ctx)
-        await _invoke(cog, ctx, "tz europe/london")
-        assert _text(ctx) == (
-            "**Timezone** is now **Europe/London** for this server (was "
-            "**America/Los_Angeles**, the default). It applies from the next time a "
-            f"card is drawn. It is saved for this server. Changed by {MENTION}."
-        )
-        await _invoke(cog, ctx, "reset timezone")
-        assert _text(ctx) == (
-            "**Timezone** is back to the default, **America/Los_Angeles**. It is "
-            f"saved for this server. Changed by {MENTION}."
-        )
-
     async def test_loudness(self, cog: MusicBot, settings_ctx: MagicMock) -> None:
         ctx = _with_manage_server(settings_ctx)
         await _invoke(cog, ctx, "ln NORMALIZE")
@@ -721,12 +706,12 @@ class TestReplies:
             return True
 
         ctx = _with_manage_server(settings_ctx)
-        with patch.object(GuildRedisStore, "set_timezone", new=_stall):
+        with patch.object(GuildRedisStore, "update_config", new=_stall):
             async with asyncio.timeout(2):
-                await _invoke(cog, ctx, "timezone Europe/London")
+                await _invoke(cog, ctx, "loudness peak")
         assert "could not be saved" in _text(ctx)
         await _invoke(cog, ctx)
-        assert "**Timezone** · Europe/London · not saved" in str(_embed(ctx).fields)
+        assert "**Loudness** · peak · not saved" in str(_embed(ctx).fields)
 
     async def test_what_it_replaced_is_left_out_when_the_stored_values_are_unread(
         self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
@@ -778,7 +763,6 @@ class TestCard:
         assert states == [
             "**Volume** · 100% · default",
             "**Loudness** · off · default",
-            "**Timezone** · America/Los_Angeles · default",
             "**Leave when idle** · 5:00 · default",
             "**Leave when alone** · 0:10 · default",
             "**Progress bar refresh** · 3s · default",
@@ -865,7 +849,7 @@ class TestRefusedAndFailedWrites:
 
 
 class TestTheLivePlayer:
-    async def test_volume_and_timezone_reach_a_registered_player(
+    async def test_volume_and_loudness_reach_a_registered_player(
         self, cog: MusicBot, settings_ctx: MagicMock
     ) -> None:
         player = MagicMock()
@@ -874,8 +858,6 @@ class TestTheLivePlayer:
         ctx = _with_manage_server(settings_ctx)
         await _invoke(cog, ctx, "volume 30")
         assert player.volume == 0.3
-        await _invoke(cog, ctx, "timezone Asia/Tokyo")
-        assert player.timezone == ZoneInfo("Asia/Tokyo")
         await _invoke(cog, ctx, "loudness peak")
         assert player.loudness is LoudnessMode.PEAK
         await _invoke(cog, ctx, "volume reset")
@@ -915,7 +897,7 @@ class TestInputIsNeverEchoed:
         for arg in (
             hostile,
             f"volume {hostile}",
-            f"timezone {hostile}",
+            f"loudness {hostile}",
             f"bot {hostile}",
         ):
             await _invoke(cog, ctx, arg)
@@ -1002,8 +984,8 @@ class TestEverySend:
         changes = [
             "volume 40",
             "volume reset",
-            "timezone UTC",
-            "tz reset",
+            "loudness peak",
+            "ln reset",
             "debug on",
             "debug reset",
             "bot heartbeat 5s",

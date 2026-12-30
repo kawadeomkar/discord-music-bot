@@ -263,7 +263,7 @@ class TestDebugInputs:
         music_bot.redis = fake_redis
         await music_bot.guild_settings.hydrate([guild_id, 999])
         await music_bot.guild_settings.write(guild_id, GuildConfig(volume=0.5))
-        await music_bot.guild_settings.write(999, GuildConfig(timezone="Asia/Tokyo"))
+        await music_bot.guild_settings.write(999, GuildConfig(loudness="peak"))
 
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=music_bot)
 

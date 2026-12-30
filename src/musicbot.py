@@ -206,11 +206,6 @@ class MusicBot(commands.Cog):
         # re-syncs once the stored choices land.
         self.debug_settings.sync_sampler()
         spawn_background(self._hydrate_configs(), self._restore_tasks)
-        # Off the loop: the first -settings timezone would otherwise walk the tz
-        # database on it.
-        spawn_background(
-            asyncio.to_thread(settings_registry.warm_timezones), self._restore_tasks
-        )
         if self.spotify is None:
             return
         spawn_background(self._validate_spotify_credentials(), self._restore_tasks)

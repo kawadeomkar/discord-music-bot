@@ -6,10 +6,9 @@ single-entry cards are their own renderer over the same fields — a row and a
 card are different shapes. See docs/ARCHITECTURE.md#queue-rows.
 """
 
-import datetime
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Optional, Union
+from typing import Final, Optional, Union
 
 import discord
 
@@ -63,27 +62,21 @@ def fmt_total_duration(secs: int) -> str:
     return " ".join(parts) or "0s"
 
 
-def eta_at(now: datetime.datetime, secs: int) -> datetime.datetime:
-    """`secs` of real time after `now`, in `now`'s zone. Adding a timedelta to an
-    aware datetime is WALL-CLOCK arithmetic, so a span crossing a DST transition
-    lands an hour out and renders a local time that may not exist."""
-    return (now.astimezone(datetime.UTC) + datetime.timedelta(seconds=secs)).astimezone(
-        now.tzinfo
-    )
+# A time under a day ahead names one moment by the time alone; from a day out it
+# needs the date.
+_DAY_SECS: Final = 86_400
 
 
-def fmt_clock_time(dt: datetime.datetime) -> str:
-    """A wall-clock time with the zone it is in, read off the datetime."""
-    hour = dt.hour % 12 or 12
-    ampm = "AM" if dt.hour < 12 else "PM"
-    # tzname(), not strftime("%Z"): same output, ~50x cheaper, and this runs on
-    # every NP tick. None is possible for a naive datetime, hence the `or ""`.
-    return f"{hour}:{dt.minute:02d} {ampm} {dt.tzname() or ''}".rstrip()
+def discord_time(now: float, secs: int) -> str:
+    """The moment `secs` after `now` (epoch seconds) as a Discord timestamp, which
+    each reader's client renders in their own zone and locale."""
+    style = "t" if secs < _DAY_SECS else "f"
+    return f"<t:{int(now + secs)}:{style}>"
 
 
-def fmt_eta(est_dt: datetime.datetime, uncertain: bool) -> str:
+def fmt_eta(now: float, secs: int, uncertain: bool) -> str:
     prefix = "~" if uncertain else ""
-    return f"{prefix}**{fmt_clock_time(est_dt)}**"
+    return f"{prefix}**{discord_time(now, secs)}**"
 
 
 def requester_mention(
@@ -138,7 +131,7 @@ def queue_row(
     item: QueueObject,
     index: int,
     *,
-    now: datetime.datetime,
+    now: float,
     walk: EtaWalk,
     byline: bool = True,
 ) -> str:
@@ -147,7 +140,7 @@ def queue_row(
     requester. `walk` is the state BEFORE this item. An unresolved search renders
     the same row from its display fields (the artists stand in for the channel),
     and one that carries none is its search text and "resolving..."."""
-    eta = fmt_eta(eta_at(now, walk.cumulative_secs), walk.uncertain)
+    eta = fmt_eta(now, walk.cumulative_secs, walk.uncertain)
     if not item.unresolved:
         if item.is_resume and item.ts:
             note = f"  ·  ⏮ resumes at `{fmt_duration(item.ts)}`"
@@ -180,7 +173,7 @@ def queue_rows(
     items: Sequence[QueueObject],
     *,
     first_index: int,
-    now: datetime.datetime,
+    now: float,
     walk: EtaWalk,
     byline: bool = True,
     limit: int = ROW_LIMIT,

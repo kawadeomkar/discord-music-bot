@@ -1,16 +1,14 @@
 """Tests for src/queue_rows.py — the row every queue listing shares."""
 
-import datetime
 from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock, patch
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from tests.helpers import stub_requester, unresolved
 from src.queue_rows import (
-    eta_at,
+    discord_time,
     fmt_total_duration,
     requester_mention,
     ROW_BYLINE_MAX,
@@ -28,8 +26,13 @@ from src.queue_rows import (
 from src.util import EMBED_DESCRIPTION_LIMIT
 from src.queue_item import QueueObject
 
-_NOW = datetime.datetime(2026, 9, 20, 21, 38, tzinfo=ZoneInfo("US/Pacific"))
+_NOW = 1_790_000_000.0
 _START = EtaWalk(cumulative_secs=180, uncertain=False)
+
+
+def _at(secs: int) -> str:
+    """The timestamp a row renders `secs` after _NOW."""
+    return f"<t:{int(_NOW) + secs}:t>"
 
 
 def _song(author: MagicMock, n: int = 1, **kwargs: Any) -> QueueObject:
@@ -80,7 +83,7 @@ class TestTheWalk:
     ) -> None:
         walk = advance_walk(_START, _song(mock_author, duration=None))
         assert walk == EtaWalk(cumulative_secs=180, uncertain=True)
-        assert fmt_eta(_NOW, walk.uncertain).startswith("~")
+        assert fmt_eta(_NOW, walk.cumulative_secs, walk.uncertain).startswith("~")
 
     def test_an_unresolved_search_is_an_unknown_length(self) -> None:
         assert advance_walk(_START, unresolved("x")).uncertain
@@ -99,7 +102,7 @@ class TestQueueRow:
         row = queue_row(_song(mock_author), 4, now=_NOW, walk=_START)
         assert row == (
             "`4` [**Song 1**](https://yt.com/v=1) · `1:00` · "
-            "Est. playing at **9:41 PM PDT**\n"
+            f"Est. playing at **{_at(180)}**\n"
             f"Channel 1 · {mock_author.mention}"
         )
 
@@ -162,7 +165,7 @@ class TestAnUnresolvedTrackRow:
     def test_it_is_the_song_row_with_the_artists_where_the_channel_goes(self) -> None:
         assert queue_row(_track(), 3, now=_NOW, walk=_START) == (
             "`3` [**DNA.**](https://open.spotify.com/track/abc) · `3:05` · "
-            "Est. playing at **9:41 PM PDT**\n"
+            f"Est. playing at **{_at(180)}**\n"
             "Kendrick Lamar · <@4242>"
         )
 
@@ -207,8 +210,8 @@ class TestAnUnresolvedTrackRow:
             walk=_START,
             byline=False,
         ).split("\n")
-        assert "Est. playing at **9:41 PM PDT**" in rows[0]
-        assert "Est. playing at ~**9:44 PM PDT**" in rows[1]
+        assert f"Est. playing at **{_at(180)}**" in rows[0]
+        assert f"Est. playing at ~**{_at(180 + 185)}**" in rows[1]
 
     def test_the_runtime_counts_it_and_stays_approximate(
         self, mock_author: MagicMock
@@ -231,8 +234,8 @@ class TestQueueRows:
             byline=False,
         )
         first, second = text.split("\n")
-        assert first.startswith("`7` ") and "**9:41 PM PDT**" in first
-        assert second.startswith("`8` ") and "**9:42 PM PDT**" in second
+        assert first.startswith("`7` ") and f"**{_at(180)}**" in first
+        assert second.startswith("`8` ") and f"**{_at(240)}**" in second
 
     @pytest.mark.parametrize("byline,gap", [(True, "\n\n"), (False, "\n")])
     def test_two_line_rows_are_set_apart_and_one_line_rows_are_not(
@@ -396,23 +399,20 @@ class TestRequesterMention:
         assert requester_mention(None) == "Unknown"
 
 
-class TestEtaAcrossADstTransition:
-    """Adding a timedelta to an aware datetime is wall-clock arithmetic: the offset
-    is not renormalized, so a queue spanning a transition lands an hour out and can
-    render a local time that does not exist."""
+class TestDiscordTime:
+    """Discord renders `<t:…>` in each reader's own zone and locale, so the bot
+    sends the moment, never a clock reading."""
 
-    # US/Pacific skips 02:00-03:00 on this date.
-    _BEFORE = datetime.datetime(2027, 3, 14, 0, 30, tzinfo=ZoneInfo("US/Pacific"))
+    def test_it_names_the_moment_secs_after_now(self) -> None:
+        assert discord_time(1_790_000_000.75, 90) == "<t:1790000090:t>"
 
-    def test_two_hours_over_the_spring_forward_is_two_real_hours(self) -> None:
-        assert fmt_eta(eta_at(self._BEFORE, 7200), False) == "**3:30 AM PDT**"
+    def test_under_a_day_ahead_the_time_alone_names_it(self) -> None:
+        """A future time under a day away has one next occurrence."""
+        assert discord_time(_NOW, 86_399).endswith(":t>")
 
-    def test_it_never_renders_an_hour_that_does_not_exist(self) -> None:
-        """02:00-03:00 is skipped locally, so no span may land inside it."""
-        for secs in range(0, 3 * 3600, 60):
-            rendered = eta_at(self._BEFORE, secs)
-            assert not (rendered.hour == 2 and rendered.tzname() == "PST")
+    def test_from_a_day_out_it_carries_the_date(self) -> None:
+        assert discord_time(_NOW, 86_400) == f"<t:{int(_NOW) + 86_400}:f>"
 
-    def test_an_ordinary_span_is_unchanged(self) -> None:
-        plain = datetime.datetime(2026, 9, 20, 21, 38, tzinfo=ZoneInfo("US/Pacific"))
-        assert eta_at(plain, 3600) == plain + datetime.timedelta(seconds=3600)
+    def test_an_eta_is_bold_and_marked_when_uncertain(self) -> None:
+        assert fmt_eta(_NOW, 60, False) == f"**{_at(60)}**"
+        assert fmt_eta(_NOW, 60, True) == f"~**{_at(60)}**"

@@ -588,16 +588,20 @@ async def _warm_front_track(
 
 
 def playing_next_embed(
-    ctx: commands.Context, qobj: QueueObject, *, note: str
+    ctx: commands.Context, qobj: QueueObject, *, note: str, eta: Optional[str] = None
 ) -> discord.Embed:
     """The "Playing next" confirmation for `-play --next` and for an interjection
-    whose song ended first; `note` says why the song is next. With nothing
-    playing the title reads "Playing now", so it agrees with the note."""
+    whose song ended first; `note` says why the song is next, and `eta` when it
+    starts (`MusicPlayer.queued_eta`). With nothing playing the title reads
+    "Playing now", so it agrees with the note."""
     starts_now = note.startswith("Nothing is playing")
     lead = "▶️ Playing now" if starts_now else "▶️ Playing next"
+    description = f"Requested by: [{ctx.author.mention}]\n{note}"
+    if eta is not None:
+        description += f"\nEst. playing at {eta}"
     return build_embed(
         truncate_embed_title(f"{lead}: {qobj.title}"),
-        f"Requested by: [{ctx.author.mention}]\n{note}",
+        description,
         discord.Color.blue(),
         thumbnail=qobj.thumbnail,
     )
@@ -865,6 +869,7 @@ async def enqueue_single(
         notice_embed(warning, discord.Color.orange()) if warning is not None else None
     )
     should_show_queued = False
+    next_note: Optional[str] = None
     if placement is Placement.COLD_FRONT:
         # The resume notice calls what sits behind this song "the previous
         # session", true only while the queue holds restored entries alone. A
@@ -878,9 +883,9 @@ async def enqueue_single(
             # partly its own, so it gets the ordinary slot confirmation.
             should_show_queued = True
     elif placement is Placement.NEXT:
-        # No ETA: the note names the song it waits behind, and that song's Now
-        # Playing card carries its "Estimated finish".
-        embeds.append(playing_next_embed(ctx, qobj, note=plays_after_note(mp, vc)))
+        # Read before the insert, as is every other branch's state; the embed is
+        # built after it, from the entry the queue holds.
+        next_note = plays_after_note(mp, vc)
     else:
         # A note is the only word the user gets about tracks queued behind
         # this one, so an empty queue does not suppress the field.
@@ -936,6 +941,10 @@ async def enqueue_single(
     # first note. Idempotent, so every path that does NOT place still releases
     # through the stack that owns the hold.
     await release_hold()
+    if next_note is not None:
+        embeds.insert(
+            0, playing_next_embed(ctx, qobj, note=next_note, eta=mp.queued_eta(qobj))
+        )
     if should_show_queued:
         # After the put, off the lock, so the card names the slot taken. At the
         # head the NP block's "Up next" IS this card: re-host the live one,

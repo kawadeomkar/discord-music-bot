@@ -270,7 +270,9 @@ def paused_vc(ctx: Optional[MagicMock] = None) -> MagicMock:
     return in_authors_channel(vc, ctx)
 
 
-MOCK_QUEUED_ROWS = "`1` [**Row**](https://x) · `3:00` · Est. playing at **9:41 PM PDT**"
+MOCK_QUEUED_ROWS = (
+    "`1` [**Row**](https://x) · `3:00` · Est. playing at **<t:1790000180:t>**"
+)
 
 
 def mock_mp(qsize: int = 0) -> MagicMock:
@@ -303,6 +305,8 @@ def mock_mp(qsize: int = 0) -> MagicMock:
     # An int, not auto-vivified: the card derives "Songs ahead" from it. Mirrors
     # the real lookup's fallback, which is the depth the insert saw.
     mp.queued_slot = MagicMock(side_effect=lambda _tracks, *, ahead: ahead + 1)
+    # None, not auto-vivified: the `--next` reply prints it when it is not None.
+    mp.queued_eta = MagicMock(return_value=None)
     mp.queue.claim_outstanding = MagicMock(return_value=False)
     mp.queue.qsize = MagicMock(return_value=qsize)
     # Numeric for the same reason as playback_holds: this lands in

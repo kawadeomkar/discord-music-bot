@@ -649,9 +649,6 @@ _GUILD_CONFIG_WRITES: list[Any] = [
     pytest.param(lambda s: s.migrate_volume(0.5, writer=1234), id="migrate_volume"),
     pytest.param(lambda s: s.set_debug_mode(True, writer=1234), id="set_debug_mode"),
     pytest.param(
-        lambda s: s.set_timezone("Europe/London", writer=1234), id="set_timezone"
-    ),
-    pytest.param(
         lambda s: s.update_config(GuildConfig(idle_timeout_secs=600.0), writer=1234),
         id="update_config",
     ),

@@ -574,10 +574,10 @@ class TestTheSettingsLine:
     -settings card's labels. Everyone sees the block, so it carries server keys only."""
 
     def test_lists_only_the_changed_keys_in_registry_order(self) -> None:
-        rows = _rows(GuildConfig(idle_timeout_secs=600.0, timezone="Europe/London"))
+        rows = _rows(GuildConfig(idle_timeout_secs=600.0, loudness="peak"))
         assert (
             settings_line(rows, read=True)
-            == "timezone Europe/London, leave-when-idle 10:00 (2 changed)"
+            == "loudness peak, leave-when-idle 10:00 (2 changed)"
         )
 
     def test_nothing_changed(self) -> None:
@@ -628,7 +628,7 @@ class TestTheSettingsLine:
     ) -> None:
         stored = GuildConfig(
             volume=0.05,
-            timezone="America/Argentina/Buenos_Aires",
+            loudness="normalize",
             idle_timeout_secs=1800.0,
             alone_timeout_secs=120.0,
             np_refresh_secs=30.0,

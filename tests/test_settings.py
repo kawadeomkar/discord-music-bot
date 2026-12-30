@@ -4,16 +4,13 @@ request parser."""
 import asyncio
 import ast
 import dataclasses
-import datetime
-import importlib.resources
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
-from zoneinfo import ZoneInfo
 
 import pytest
 import redis.asyncio as aioredis
@@ -30,7 +27,6 @@ from src.redis_client import BotConfigStore, GuildRedisStore
 from src.musicplayer import fmt_total_duration
 from src.settings import (
     SETTINGS,
-    TIMEZONE_REDIRECTS,
     BotSettings,
     GuildSettings,
     Parsed,
@@ -51,7 +47,6 @@ from src.settings import (
     is_bullet_shaped,
     parse_settings_args,
     parse_value,
-    warm_timezones,
     wrong_scope_text,
 )
 from src.util import fmt_duration, fmt_seconds
@@ -90,17 +85,6 @@ def _local(
 
 
 _TIME_KINDS = (SettingKind.DURATION, SettingKind.SECONDS, SettingKind.SECONDS_OR_OFF)
-_ZONE_AREAS = settings._ZONE_AREAS
-
-
-@pytest.fixture
-def fresh_zone_index() -> Iterator[None]:
-    """Tests that swap the zone source must not leave its indexes cached."""
-    settings._zone_index.cache_clear()
-    settings._city_index.cache_clear()
-    yield
-    settings._zone_index.cache_clear()
-    settings._city_index.cache_clear()
 
 
 # ── Registry invariants ─────────────────────────────────────────────────────────
@@ -250,44 +234,6 @@ class TestRegistryInvariants:
                     assert isinstance(value, (int, float)) and value == int(value), (
                         spec.key
                     )
-
-    def test_8_every_tzdata_name_outside_the_areas_is_handled(self) -> None:
-        zones = (
-            importlib.resources.files("tzdata").joinpath("zones").read_text().split()
-        )
-        outside = [
-            n for n in zones if n.partition("/")[0] not in _ZONE_AREAS or "/" not in n
-        ]
-        assert len(outside) > 50, "the zones file changed shape"
-        for name in outside:
-            assert (
-                name in ("UTC", "GMT", "Factory")
-                or name in TIMEZONE_REDIRECTS
-                or settings._FIXED_OFFSET_RE.fullmatch(name.casefold())
-            ), name
-
-    def test_8_redirect_targets_are_accepted_unchanged(self) -> None:
-        spec = _spec("timezone")
-        for key, redirect in TIMEZONE_REDIRECTS.items():
-            for target in redirect.targets:
-                assert parse_value(spec, target) == Parsed(value=target), (key, target)
-                if redirect.reason != "synonym":
-                    assert target.partition("/")[0] in _ZONE_AREAS, (key, target)
-            result = parse_value(spec, key)
-            assert isinstance(result, Refusal), key
-            assert result.reason is RefusalReason.TIMEZONE_REDIRECT, key
-
-    def test_8_a_same_rules_redirect_keeps_its_offsets(self) -> None:
-        """Catches a mistyped target. Abbreviations are exempt: EST is not New York."""
-        for key, redirect in TIMEZONE_REDIRECTS.items():
-            if redirect.reason == "abbreviation":
-                continue
-            (target,) = redirect.targets
-            for month in (1, 7):
-                when = datetime.datetime(2026, month, 1, 12)
-                assert ZoneInfo(key).utcoffset(when) == ZoneInfo(target).utcoffset(
-                    when
-                ), key
 
     def test_9_server_bounds_are_the_storage_domain(self) -> None:
         for spec in SETTINGS:
@@ -748,65 +694,6 @@ class TestChoice:
         }
 
 
-class TestTimezone:
-    @pytest.mark.parametrize(
-        ("value", "canonical"),
-        [
-            ("Europe/london", "Europe/London"),
-            ("america/new york", "America/New_York"),
-            ("utc", "UTC"),
-            ("Asia/Calcutta", "Asia/Calcutta"),
-        ],
-    )
-    def test_canonicalized(self, value: str, canonical: str) -> None:
-        assert parse_value(_spec("timezone"), value) == Parsed(value=canonical)
-
-    @pytest.mark.parametrize(
-        ("value", "names"),
-        [
-            ("EST", ["`EST`", "America/New_York"]),
-            ("est5edt", ["`EST5EDT`", "America/New_York"]),
-            ("US/Eastern", ["`US/Eastern`", "America/New_York"]),
-            ("Zulu", ["`Zulu`", "`UTC`"]),
-            ("IST", ["Asia/Kolkata", "Europe/Dublin", "Asia/Jerusalem"]),
-        ],
-    )
-    def test_redirected_naming_the_target(self, value: str, names: list[str]) -> None:
-        result = parse_value(_spec("timezone"), value)
-        assert isinstance(result, Refusal)
-        assert result.reason is RefusalReason.TIMEZONE_REDIRECT
-        for name in names:
-            assert name in result.text
-
-    @pytest.mark.parametrize(
-        ("value", "reason"),
-        [
-            ("Etc/GMT+5", RefusalReason.FIXED_OFFSET),
-            ("UTC+5", RefusalReason.FIXED_OFFSET),
-            ("UTC +5:30", RefusalReason.FIXED_OFFSET),
-            ("Factory", RefusalReason.BAD_SHAPE),
-            ("Mars/Olympus_Mons", RefusalReason.BAD_SHAPE),
-        ],
-    )
-    def test_refused(self, value: str, reason: RefusalReason) -> None:
-        result = parse_value(_spec("timezone"), value)
-        assert isinstance(result, Refusal)
-        assert result.reason is reason
-
-    @pytest.mark.usefixtures("fresh_zone_index")
-    def test_a_name_outside_the_areas_is_refused_by_default(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A host tz directory can add names tzdata lacks; none of them is let in."""
-        real = guild_state._known_zones()
-        monkeypatch.setattr(
-            guild_state, "_known_zones", lambda: real | {"SystemV/AST4"}
-        )
-        result = parse_value(_spec("timezone"), "SystemV/AST4")
-        assert isinstance(result, Refusal)
-        assert result.reason is RefusalReason.BAD_SHAPE
-
-
 class TestHintsForLikelyMistakes:
     def test_a_bare_number_out_of_a_durations_range_says_it_is_seconds(self) -> None:
         result = parse_value(_spec("idle-timeout"), "10")
@@ -842,90 +729,6 @@ class TestHintsForLikelyMistakes:
         result = parse_value(_spec("slow-notice"), "90")
         assert isinstance(result, Refusal)
         assert "read as seconds" not in result.text
-
-    @pytest.mark.parametrize(
-        ("value", "zone"), [("london", "Europe/London"), ("Tokyo", "Asia/Tokyo")]
-    )
-    def test_a_bare_city_suggests_its_zone(self, value: str, zone: str) -> None:
-        result = parse_value(_spec("timezone"), value)
-        assert isinstance(result, Refusal)
-        assert result.text.endswith(f"Did you mean `{zone}`?")
-
-    def test_a_city_tzdata_lists_under_two_zones_suggests_both(self) -> None:
-        result = parse_value(_spec("timezone"), "istanbul")
-        assert isinstance(result, Refusal)
-        assert result.text.endswith(
-            "Did you mean `Asia/Istanbul` or `Europe/Istanbul`?"
-        )
-
-
-class TestTimezoneIndexIsLazy:
-    _LOOKUPS = frozenset(
-        {"_known_zones", "_zone_index", "_city_index", "available_timezones"}
-    )
-
-    @classmethod
-    def _definition_time_calls(cls, tree: ast.Module) -> list[int]:
-        """Lines where a lookup runs as the module is imported: module and class
-        bodies, decorators and default arguments, but not function bodies."""
-        found: list[int] = []
-
-        def visit(node: ast.AST) -> None:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for part in (
-                    *node.decorator_list,
-                    *node.args.defaults,
-                    *node.args.kw_defaults,
-                ):
-                    if part is not None:
-                        visit(part)
-                return
-            if isinstance(node, ast.Lambda):
-                return
-            if isinstance(node, ast.Call):
-                name = getattr(node.func, "id", None) or getattr(
-                    node.func, "attr", None
-                )
-                if name in cls._LOOKUPS:
-                    found.append(node.lineno)
-            for child in ast.iter_child_nodes(node):
-                visit(child)
-
-        visit(tree)
-        return found
-
-    def test_no_module_walks_the_tz_database_at_import(self) -> None:
-        src = Path(settings.__file__).parent
-        offenders = {
-            path.name: lines
-            for path in sorted(src.rglob("*.py"))
-            if (lines := self._definition_time_calls(ast.parse(path.read_text())))
-        }
-        assert offenders == {}
-
-    def test_the_walker_sees_a_module_level_call(self) -> None:
-        tree = ast.parse("from x import _zone_index\nINDEX = _zone_index()\n")
-        assert self._definition_time_calls(tree) == [2]
-
-    @pytest.mark.usefixtures("fresh_zone_index")
-    def test_warm_fills_both_caches(self) -> None:
-        guild_state._known_zones.cache_clear()
-        warm_timezones()
-        assert settings._city_index.cache_info().currsize == 1
-        assert settings._zone_index.cache_info().currsize == 1
-        assert guild_state._known_zones.cache_info().currsize == 1
-
-    @pytest.mark.usefixtures("fresh_zone_index")
-    def test_warm_never_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def _broken() -> frozenset[str]:
-            raise OSError("tz database unreadable")
-
-        monkeypatch.setattr(guild_state, "_known_zones", _broken)
-        warm_timezones()
-        assert settings._zone_index.cache_info().currsize == 0
-
-
-# ── Keys and requests ───────────────────────────────────────────────────────────
 
 
 def _request(arg: str, *, tail: str | None = None) -> SettingsRequest | Refusal:
@@ -981,10 +784,10 @@ class TestParseSettingsArgs:
         )
 
     def test_a_key_alone_is_its_detail(self) -> None:
-        assert _request("tz") == SettingsRequest(
+        assert _request("idle") == SettingsRequest(
             scope=SettingScope.SERVER,
             action=SettingsAction.DETAIL,
-            spec=_spec("timezone"),
+            spec=_spec("idle-timeout"),
         )
 
     @pytest.mark.parametrize(
@@ -997,7 +800,7 @@ class TestParseSettingsArgs:
             ("volume reset now", None),
             ("volume <80> please", None),
             ("reset volume now", None),
-            ("timezone Europe/London please", None),
+            ("loudness peak please", None),
             ("volume " + "8" * 94, None),
             ("volume 50", "settings\nvolume 50"),
         ],
@@ -1014,13 +817,12 @@ class TestParseSettingsArgs:
             ("alone-timeout 5 minutes", RefusalReason.OUT_OF_RANGE),
             ("idle 1 h", RefusalReason.OUT_OF_RANGE),
             ("slow-notice 90 s", RefusalReason.OUT_OF_RANGE),
-            ("timezone UTC +5", RefusalReason.FIXED_OFFSET),
         ],
     )
     def test_a_spaced_value_keeps_its_own_refusal(
         self, arg: str, reason: RefusalReason
     ) -> None:
-        """Every word belongs to the value, so its range or zone refusal stands:
+        """Every word belongs to the value, so its range refusal stands:
         its first word alone parsing does not make the rest left over."""
         result = _request(arg)
         assert isinstance(result, Refusal)
@@ -1059,7 +861,7 @@ class TestParseSettingsArgs:
                 "bot play-resolve-wait:1:30",
                 _set("play-resolve-wait", 90.0, SettingScope.BOT),
             ),
-            ("timezone: America/New York", _set("timezone", "America/New_York")),
+            ("loudness: Peak", _set("loudness", "peak")),
             ("--volume 50", _set("volume", 50)),
             ("—volume 50", _set("volume", 50)),
             ("--bot heartbeat 5s", _set("heartbeat", 5.0, SettingScope.BOT)),
@@ -1075,7 +877,7 @@ class TestParseSettingsArgs:
             ("volume=<50>", _set("volume", 50)),
             ("leave-when-idle <10:00>", _set("idle-timeout", 600.0)),
             ("leave-when-idle < 10:00 >", _set("idle-timeout", 600.0)),
-            ("timezone <America/New York>", _set("timezone", "America/New_York")),
+            ("loudness <normalize>", _set("loudness", "normalize")),
             ("bot heartbeat <5s>", _set("heartbeat", 5.0, SettingScope.BOT)),
             ("slow-notice=10.5s", _set("slow-notice", 10.5)),
         ],
@@ -1205,8 +1007,8 @@ class TestRefusalsNeverQuoteTheInput:
             hostile,
             f"{hostile} 5",
             f"bot {hostile}",
-            f"timezone {hostile}",
-            f"timezone Europe/London {hostile}",
+            f"loudness {hostile}",
+            f"loudness peak {hostile}",
             f"debug on {hostile}",
             f"volume {hostile}",
             f"bot heartbeat {hostile}",
@@ -1969,7 +1771,7 @@ class TestGuildSettingsAccessors:
         guild_settings = GuildSettings(guild_cog)
         assert guild_settings.idle_timeout_secs(_GUILD) == 300.0
         # A partial entry: this field is still unknown, so it is the default.
-        await guild_settings.write(_GUILD, GuildConfig(timezone="Asia/Tokyo"))
+        await guild_settings.write(_GUILD, GuildConfig(loudness="peak"))
         assert guild_settings.idle_timeout_secs(_GUILD) == 300.0
         await guild_settings.write(_GUILD, GuildConfig(idle_timeout_secs=1800.0))
         assert guild_settings.idle_timeout_secs(_GUILD) == 1800.0
@@ -2066,7 +1868,7 @@ class TestGuildSettingsWritePath:
         "change",
         [
             GuildConfig(volume=0.5),
-            GuildConfig(timezone="Europe/London"),
+            GuildConfig(loudness="peak"),
             GuildConfig(debug_mode=True),
             GuildConfig(idle_timeout_secs=600.0),
         ],
@@ -2105,17 +1907,13 @@ class TestGuildSettingsWritePath:
         guild_settings = GuildSettings(guild_cog)
 
         await guild_settings.write(_GUILD, GuildConfig(volume=0.3))
-        await guild_settings.write(_GUILD, GuildConfig(timezone="Europe/London"))
         await guild_settings.write(_GUILD, GuildConfig(loudness="normalize"))
         assert player.volume == 0.3
-        assert player.timezone == ZoneInfo("Europe/London")
         assert player.loudness is guild_state.LoudnessMode.NORMALIZE
 
         await guild_settings.reset(_GUILD, ConfigField.VOLUME)
-        await guild_settings.reset(_GUILD, ConfigField.TIMEZONE)
         await guild_settings.reset(_GUILD, ConfigField.LOUDNESS)
         assert player.volume == guild_state.DEFAULT_VOLUME
-        assert player.timezone == ZoneInfo(guild_state.DEFAULT_TIMEZONE)
         assert player.loudness is guild_state.LoudnessMode.OFF
 
     async def test_a_volume_reset_clears_both_copies(
@@ -2144,9 +1942,8 @@ class TestGuildSettingsWritePath:
             GuildConfig(),
             GuildConfig(volume=0.5, debug_mode=True),
             GuildConfig(idle_timeout_secs=5.0),  # out of domain: already unset
-            GuildConfig(timezone="Mars/Olympus"),
         ],
-        ids=["none", "two", "out-of-domain", "bad-zone"],
+        ids=["none", "two", "out-of-domain"],
     )
     async def test_a_change_that_is_not_one_valid_field_raises(
         self, guild_cog: Any, change: GuildConfig
@@ -2735,7 +2532,6 @@ class TestGuildConfigHasOneWriter:
             "set_volume",
             "migrate_volume",
             "set_debug_mode",
-            "set_timezone",
             "update_config",
             "reset_config_fields",
             "reset_volume",

@@ -27,21 +27,18 @@ from contextlib import aclosing, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
-from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, cast
-from zoneinfo import ZoneInfo
 
 import redis.asyncio as aioredis
 from discord.ext import commands
 
-from src import config, guild_state
+from src import config
 from src.guild_state import (
     ALL_CONFIG_FIELDS,
     CONFIG_DOMAIN,
     DEFAULT_ALONE_TIMEOUT_SECS,
     DEFAULT_IDLE_TIMEOUT_SECS,
-    DEFAULT_TIMEZONE,
     DEFAULT_VOLUME,
     OFF_SECS,
     ConfigField,
@@ -49,7 +46,6 @@ from src.guild_state import (
     GuildConfig,
     LoudnessMode,
     is_config_field,
-    valid_timezone,
 )
 from src.queue_progress import card_ceiling
 from src.redis_client import (
@@ -80,7 +76,6 @@ class SettingKind(Enum):
     SECONDS_OR_OFF = "seconds_or_off"  # SECONDS, or the word off, stored as OFF_SECS
     PERCENT = "percent"  # integer 0-100, "%" optional; renders 80%
     SWITCH = "switch"  # on/off/true/false/enable/disable/yes/no; renders on/off
-    TIMEZONE = "timezone"  # canonical IANA name; renders as stored
     COUNT = "count"  # integer; renders 16
     CHOICE = "choice"  # one of the spec's `choices`; renders as stored
 
@@ -99,7 +94,7 @@ class SettingGroup(Enum):
 # another setting's value. A server spec's static bounds are CONFIG_DOMAIN's.
 type Bound = float | Callable[[], float]
 
-# A value in its spec's unit: seconds, a whole percent, a count, a switch or a zone.
+# A value in its spec's unit: seconds, a whole percent, a count, a switch or a choice.
 type SettingValue = bool | int | float | str
 
 
@@ -231,20 +226,6 @@ SETTINGS: Final[tuple[SettingSpec, ...]] = (
         minimum=None,
         maximum=None,
         default=LoudnessMode.OFF.value,
-    ),
-    SettingSpec(
-        key="timezone",
-        aliases=("tz",),
-        scope=SettingScope.SERVER,
-        kind=SettingKind.TIMEZONE,
-        group=SettingGroup.PLAYBACK,
-        label="Timezone",
-        summary="Time zone for estimated play times.",
-        applies="from the next time a card is drawn",
-        field=ConfigField.TIMEZONE,
-        minimum=None,
-        maximum=None,
-        default=DEFAULT_TIMEZONE,
     ),
     SettingSpec(
         key="idle-timeout",
@@ -744,7 +725,7 @@ def format_value(spec: SettingSpec, value: SettingValue) -> str:
             return f"{int(value)}%"
         case SettingKind.SWITCH:
             return "on" if value else "off"
-        case SettingKind.TIMEZONE | SettingKind.CHOICE:
+        case SettingKind.CHOICE:
             return str(value)
         case SettingKind.COUNT:
             return str(int(value))
@@ -774,7 +755,7 @@ def in_bounds(spec: SettingSpec, value: SettingValue) -> bool:
 
 class RefusalReason(Enum):
     """Recorded on the span as `settings.refused`; the text never is. The parse
-    returns the first eight; the command adds the rest."""
+    returns the first six; the command adds the rest."""
 
     TOO_MUCH = "too_much"
     BAD_SHAPE = "bad_shape"
@@ -782,8 +763,6 @@ class RefusalReason(Enum):
     UNKNOWN_KEY = "unknown_key"
     RESET_WITHOUT_KEY = "reset_without_key"
     WRONG_SCOPE = "wrong_scope"
-    TIMEZONE_REDIRECT = "timezone_redirect"
-    FIXED_OFFSET = "fixed_offset"
     DM_NEEDS_BOT = "dm_needs_bot"
     NO_PERMISSION = "no_permission"
     OPERATOR_ONLY = "operator_only"
@@ -1066,229 +1045,11 @@ def _parse_switch(spec: SettingSpec, value: str) -> Parsed | Refusal:
     )
 
 
-# ── Timezones ───────────────────────────────────────────────────────────────────
-
-# An Area/City name is accepted when its first segment is one of these, and so are
-# UTC and GMT. Everything else is refused, including names a host's own tz directory
-# adds: available_timezones() walks TZPATH as well as tzdata.
-_ZONE_AREAS: Final = frozenset(
-    {
-        "Africa",
-        "America",
-        "Antarctica",
-        "Arctic",
-        "Asia",
-        "Atlantic",
-        "Australia",
-        "Europe",
-        "Indian",
-        "Pacific",
-    }
-)
-_BARE_ZONES: Final = frozenset({"UTC", "GMT"})
-# With spaces and underscores removed first. Etc/GMT+5 is five hours BEHIND UTC.
-_FIXED_OFFSET_RE: Final = re.compile(
-    r"(?:etc/)?(?:gmt|utc|uct)?[+-]\d{1,2}(?::?\d{2})?", _FLAGS
-)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class TimezoneRedirect:
-    targets: tuple[str, ...]
-    # synonym: another name for UTC or GMT. legacy: an old name with the same
-    # rules as its target. abbreviation: a label, not a place.
-    reason: Literal["synonym", "legacy", "abbreviation"]
-
-
-def _synonym(target: str) -> TimezoneRedirect:
-    return TimezoneRedirect(targets=(target,), reason="synonym")
-
-
-def _legacy(target: str) -> TimezoneRedirect:
-    return TimezoneRedirect(targets=(target,), reason="legacy")
-
-
-def _abbreviation(*targets: str) -> TimezoneRedirect:
-    return TimezoneRedirect(targets=targets, reason="abbreviation")
-
-
-# Every name tzdata carries outside the ten areas that is not UTC, GMT, Factory or a
-# fixed offset has an entry, and common abbreviations tzdata lacks have one too.
-TIMEZONE_REDIRECTS: Final[Mapping[str, TimezoneRedirect]] = MappingProxyType(
-    {
-        "Etc/GMT": _synonym("GMT"),
-        "Etc/GMT0": _synonym("GMT"),
-        "Etc/Greenwich": _synonym("GMT"),
-        "GMT0": _synonym("GMT"),
-        "Greenwich": _synonym("GMT"),
-        "Etc/UTC": _synonym("UTC"),
-        "Etc/UCT": _synonym("UTC"),
-        "Etc/Universal": _synonym("UTC"),
-        "Etc/Zulu": _synonym("UTC"),
-        "UCT": _synonym("UTC"),
-        "Universal": _synonym("UTC"),
-        "Zulu": _synonym("UTC"),
-        "Brazil/Acre": _legacy("America/Rio_Branco"),
-        "Brazil/DeNoronha": _legacy("America/Noronha"),
-        "Brazil/East": _legacy("America/Sao_Paulo"),
-        "Brazil/West": _legacy("America/Manaus"),
-        "Canada/Atlantic": _legacy("America/Halifax"),
-        "Canada/Central": _legacy("America/Winnipeg"),
-        "Canada/Eastern": _legacy("America/Toronto"),
-        "Canada/Mountain": _legacy("America/Edmonton"),
-        "Canada/Newfoundland": _legacy("America/St_Johns"),
-        "Canada/Pacific": _legacy("America/Vancouver"),
-        "Canada/Saskatchewan": _legacy("America/Regina"),
-        "Canada/Yukon": _legacy("America/Whitehorse"),
-        "Chile/Continental": _legacy("America/Santiago"),
-        "Chile/EasterIsland": _legacy("Pacific/Easter"),
-        "Cuba": _legacy("America/Havana"),
-        "Egypt": _legacy("Africa/Cairo"),
-        "Eire": _legacy("Europe/Dublin"),
-        "GB": _legacy("Europe/London"),
-        "GB-Eire": _legacy("Europe/London"),
-        "Hongkong": _legacy("Asia/Hong_Kong"),
-        "Iceland": _legacy("Atlantic/Reykjavik"),
-        "Iran": _legacy("Asia/Tehran"),
-        "Israel": _legacy("Asia/Jerusalem"),
-        "Jamaica": _legacy("America/Jamaica"),
-        "Japan": _legacy("Asia/Tokyo"),
-        "Kwajalein": _legacy("Pacific/Kwajalein"),
-        "Libya": _legacy("Africa/Tripoli"),
-        "Mexico/BajaNorte": _legacy("America/Tijuana"),
-        "Mexico/BajaSur": _legacy("America/Mazatlan"),
-        "Mexico/General": _legacy("America/Mexico_City"),
-        "NZ": _legacy("Pacific/Auckland"),
-        "NZ-CHAT": _legacy("Pacific/Chatham"),
-        "Navajo": _legacy("America/Denver"),
-        "PRC": _legacy("Asia/Shanghai"),
-        "Poland": _legacy("Europe/Warsaw"),
-        "Portugal": _legacy("Europe/Lisbon"),
-        "ROC": _legacy("Asia/Taipei"),
-        "ROK": _legacy("Asia/Seoul"),
-        "Singapore": _legacy("Asia/Singapore"),
-        "Turkey": _legacy("Europe/Istanbul"),
-        "US/Alaska": _legacy("America/Anchorage"),
-        "US/Aleutian": _legacy("America/Adak"),
-        "US/Arizona": _legacy("America/Phoenix"),
-        "US/Central": _legacy("America/Chicago"),
-        "US/East-Indiana": _legacy("America/Indiana/Indianapolis"),
-        "US/Eastern": _legacy("America/New_York"),
-        "US/Hawaii": _legacy("Pacific/Honolulu"),
-        "US/Indiana-Starke": _legacy("America/Indiana/Knox"),
-        "US/Michigan": _legacy("America/Detroit"),
-        "US/Mountain": _legacy("America/Denver"),
-        "US/Pacific": _legacy("America/Los_Angeles"),
-        "US/Samoa": _legacy("Pacific/Pago_Pago"),
-        "W-SU": _legacy("Europe/Moscow"),
-        # In tzdata, as fixed offsets or POSIX rules.
-        "CET": _abbreviation("Europe/Paris"),
-        "CST6CDT": _abbreviation("America/Chicago"),
-        "EET": _abbreviation("Europe/Athens"),
-        "EST": _abbreviation("America/New_York"),
-        "EST5EDT": _abbreviation("America/New_York"),
-        "HST": _abbreviation("Pacific/Honolulu"),
-        "MET": _abbreviation("Europe/Paris"),
-        "MST": _abbreviation("America/Denver", "America/Phoenix"),
-        "MST7MDT": _abbreviation("America/Denver"),
-        "PST8PDT": _abbreviation("America/Los_Angeles"),
-        "WET": _abbreviation("Europe/Lisbon"),
-        # Not in tzdata.
-        "PST": _abbreviation("America/Los_Angeles"),
-        "PDT": _abbreviation("America/Los_Angeles"),
-        "MDT": _abbreviation("America/Denver"),
-        "CST": _abbreviation("America/Chicago", "Asia/Shanghai", "America/Havana"),
-        "CDT": _abbreviation("America/Chicago"),
-        "EDT": _abbreviation("America/New_York"),
-        "AKST": _abbreviation("America/Anchorage"),
-        "AKDT": _abbreviation("America/Anchorage"),
-        "AST": _abbreviation("America/Halifax", "Asia/Riyadh"),
-        "ADT": _abbreviation("America/Halifax"),
-        "NST": _abbreviation("America/St_Johns"),
-        "NDT": _abbreviation("America/St_Johns"),
-        "BST": _abbreviation("Europe/London", "Asia/Dhaka"),
-        "IST": _abbreviation("Asia/Kolkata", "Europe/Dublin", "Asia/Jerusalem"),
-        "CEST": _abbreviation("Europe/Paris"),
-        "EEST": _abbreviation("Europe/Athens"),
-        "WEST": _abbreviation("Europe/Lisbon"),
-        "MSK": _abbreviation("Europe/Moscow"),
-        "JST": _abbreviation("Asia/Tokyo"),
-        "KST": _abbreviation("Asia/Seoul"),
-        "HKT": _abbreviation("Asia/Hong_Kong"),
-        "SGT": _abbreviation("Asia/Singapore"),
-        "AEST": _abbreviation("Australia/Sydney"),
-        "AEDT": _abbreviation("Australia/Sydney"),
-        "ACST": _abbreviation("Australia/Adelaide"),
-        "ACDT": _abbreviation("Australia/Adelaide"),
-        "AWST": _abbreviation("Australia/Perth"),
-        "NZST": _abbreviation("Pacific/Auckland"),
-        "NZDT": _abbreviation("Pacific/Auckland"),
-        "SAST": _abbreviation("Africa/Johannesburg"),
-        "WAT": _abbreviation("Africa/Lagos"),
-        "CAT": _abbreviation("Africa/Maputo"),
-        "EAT": _abbreviation("Africa/Nairobi"),
-    }
-)
-_REDIRECT_KEYS: Final[Mapping[str, str]] = MappingProxyType(
-    {name.casefold(): name for name in TIMEZONE_REDIRECTS}
-)
-
-
-@lru_cache(maxsize=1)
-def _zone_index() -> Mapping[str, str]:
-    """Every accepted zone by its casefolded name. Built on first use, never at
-    import: it walks the tz database, and a pool worker re-imports this module."""
-    return MappingProxyType(
-        {
-            name.casefold(): name
-            for name in guild_state._known_zones()
-            if name in _BARE_ZONES
-            or ("/" in name and name.partition("/")[0] in _ZONE_AREAS)
-        }
-    )
-
-
-@lru_cache(maxsize=1)
-def _city_index() -> Mapping[str, tuple[str, ...]]:
-    """Every accepted area/city zone by its casefolded last segment. A city can
-    have more than one: tzdata keeps old names such as `Asia/Istanbul` beside
-    `Europe/Istanbul`."""
-    cities: dict[str, list[str]] = {}
-    for zone in sorted(_zone_index().values()):
-        if "/" in zone:
-            cities.setdefault(zone.rsplit("/", 1)[-1].casefold(), []).append(zone)
-    return MappingProxyType({city: tuple(zones) for city, zones in cities.items()})
-
-
-def warm_timezones() -> None:
-    """Build the zone indexes ahead of the first -settings timezone, off the event
-    loop. Never raises: a failure leaves the build to that first call."""
-    try:
-        _city_index()
-    except Exception as e:  # noqa: BLE001 — a warm-up, retried by the first lookup
-        log.warning(f"settings: timezone index not warmed: {e!r}")
-
-
 def _quote_list(names: tuple[str, ...]) -> str:
     quoted = [f"`{name}`" for name in names]
     return (
         quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} or {quoted[-1]}"
     )
-
-
-def _redirect_refusal(spec: SettingSpec, name: str) -> Refusal:
-    redirect = TIMEZONE_REDIRECTS[name]
-    target = redirect.targets[0]
-    use = f"Use `-settings timezone {target}`."
-    if len(redirect.targets) > 1:
-        text = f"`{name}` is used by more than one place. Use {_quote_list(redirect.targets)}."
-    elif redirect.reason == "synonym":
-        text = f"`{name}` is another name for `{target}`. {use}"
-    elif redirect.reason == "legacy":
-        text = f"`{name}` is an old name for `{target}`. {use}"
-    else:
-        text = f"`{name}` is an abbreviation, not a place. {use}"
-    return Refusal(reason=RefusalReason.TIMEZONE_REDIRECT, text=text, spec=spec)
 
 
 def _parse_choice(spec: SettingSpec, value: str) -> Parsed | Refusal:
@@ -1306,37 +1067,6 @@ def _parse_choice(spec: SettingSpec, value: str) -> Parsed | Refusal:
     )
 
 
-def _parse_timezone(spec: SettingSpec, value: str) -> Parsed | Refusal:
-    folded = value.strip().replace(" ", "_").casefold()
-    if _FIXED_OFFSET_RE.fullmatch(folded.replace("_", "")):
-        return Refusal(
-            reason=RefusalReason.FIXED_OFFSET,
-            text=(
-                "Fixed UTC offsets aren't accepted: they ignore daylight saving. Use a "
-                "city, like `-settings timezone Asia/Kolkata`, or `UTC`."
-            ),
-            spec=spec,
-        )
-    if (canonical := _zone_index().get(folded)) is not None:
-        return Parsed(value=canonical)
-    if (redirect := _REDIRECT_KEYS.get(folded)) is not None:
-        return _redirect_refusal(spec, redirect)
-    if (cities := _city_index().get(folded)) is not None:
-        return Refusal(
-            reason=RefusalReason.BAD_SHAPE,
-            text=f"Timezones are named by area and city. Did you mean {_quote_list(cities)}?",
-            spec=spec,
-        )
-    return Refusal(
-        reason=RefusalReason.BAD_SHAPE,
-        text=(
-            "That isn't a timezone the bot knows. Use a city name like `Europe/London` "
-            "or `America/New_York`, or `UTC`."
-        ),
-        spec=spec,
-    )
-
-
 def parse_value(spec: SettingSpec, value: str) -> Parsed | Refusal:
     """One value, which must match its kind's grammar in full, then the bounds."""
     match spec.kind:
@@ -1348,8 +1078,6 @@ def parse_value(spec: SettingSpec, value: str) -> Parsed | Refusal:
             result = _parse_count(spec, value)
         case SettingKind.SWITCH:
             result = _parse_switch(spec, value)
-        case SettingKind.TIMEZONE:
-            result = _parse_timezone(spec, value)
         case SettingKind.CHOICE:
             result = _parse_choice(spec, value)
     if isinstance(result, Refusal):
@@ -1445,7 +1173,7 @@ class SettingsRequest:
     value: SettingValue | None = None
 
 
-# The longest real request, `timezone America/Argentina/ComodRivadavia`, is 41.
+# The longest key, `play-resolve-concurrency`, is 24: room for `set bot` and any value.
 _MAX_REQUEST_CHARS: Final = 100
 _KEY_SEPARATORS: Final = ("=", ":")
 
@@ -1587,17 +1315,16 @@ def _parse_scoped(tokens: list[str], scope: SettingScope) -> SettingsRequest | R
             return _TOO_MUCH
         return SettingsRequest(scope=scope, action=SettingsAction.RESET, spec=spec)
 
-    joiner = "_" if spec.kind is SettingKind.TIMEZONE else " "
     rest = _unbracketed(rest)
-    result = parse_value(spec, joiner.join(rest))
+    result = parse_value(spec, " ".join(rest))
     if isinstance(result, Parsed):
         return SettingsRequest(
             scope=scope, action=SettingsAction.SET, spec=spec, value=result.value
         )
     # Not a value, but one once trailing words are dropped: words left over. A
-    # whole value refused for its range or its zone keeps that refusal.
+    # whole value refused for its range keeps that refusal.
     if result.reason is RefusalReason.BAD_SHAPE and any(
-        _shape_accepted(spec, joiner.join(rest[:n])) for n in range(1, len(rest))
+        _shape_accepted(spec, " ".join(rest[:n])) for n in range(1, len(rest))
     ):
         return _TOO_MUCH
     return result
@@ -1613,8 +1340,6 @@ def allowed_text(spec: SettingSpec, *, now: bool = False) -> str:
     match spec.kind:
         case SettingKind.SWITCH:
             return "on or off"
-        case SettingKind.TIMEZONE:
-            return "a city like Europe/London, or UTC"
         case SettingKind.CHOICE:
             return _quote_list(spec.choices)
     lo, hi = write_range(spec) if now else (bound(spec.minimum), bound(spec.maximum))
@@ -1962,7 +1687,6 @@ class _SettingsBot(Protocol):
 
 class _SettingsPlayer(Protocol):
     volume: float
-    timezone: ZoneInfo
     loudness: LoudnessMode
 
 
@@ -2165,7 +1889,7 @@ class GuildSettings:
         self, guild_id: int, config: GuildConfig, *, started: int
     ) -> frozenset[str]:
         """Merge a restore snapshot's config, read inside reading() as `started`.
-        Returns the accepted fields: restore assigns volume and timezone, and
+        Returns the accepted fields: restore assigns volume and loudness, and
         migrates the legacy volume, only for those."""
         self._require_open(started)
         return self._merge(guild_id, config, started)
@@ -2288,7 +2012,7 @@ class GuildSettings:
         """Set the one field `change` sets: the store call, then a synchronous
         commit that stamps it, updates the cache, marks it unpersisted when the
         call was not confirmed, projects debug_mode and assigns the live player's
-        volume or timezone. `player` defaults to the guild's registered player.
+        volume or loudness. `player` defaults to the guild's registered player.
 
         SEED (volume only) is restore's migration: `since` is restore's open
         registration, and a volume write or reset stamped after it refuses the
@@ -2304,8 +2028,6 @@ class GuildSettings:
             self._require_open(since)
         elif since is not None:
             raise ValueError("`since` is for SEED")
-        if name == ConfigField.TIMEZONE and not valid_timezone(stored[name]):
-            raise ValueError(f"{stored[name]!r} is not a zone this host knows")
         writer = self._cog.bot.application_id
         with self.reading() as started:
             async with self._guild_lock(guild_id):
@@ -2343,7 +2065,7 @@ class GuildSettings:
         player: Optional[_SettingsPlayer] = None,
     ) -> WriteResult:
         """Delete one stored choice, on write's order. volume also clears the legacy
-        :state copy. The live player returns to the default volume or zone."""
+        :state copy. The live player returns to the default volume or loudness."""
         with self.reading() as started:
             async with self._guild_lock(guild_id):
                 previous = self.peek(guild_id)
@@ -2389,8 +2111,6 @@ class GuildSettings:
             if mode is WriteMode.SEED:
                 return await store.migrate_volume(change.volume, writer=writer)
             return await store.set_volume(change.volume, writer=writer)
-        if change.timezone is not None:
-            return await store.set_timezone(change.timezone, writer=writer)
         if change.debug_mode is not None:
             return await store.set_debug_mode(change.debug_mode, writer=writer)
         return await store.update_config(change, writer=writer)
@@ -2431,9 +2151,6 @@ class GuildSettings:
             target = player if player is not None else self._cog.mps.get(guild_id)
             if target is not None and field == ConfigField.VOLUME:
                 target.volume = value if isinstance(value, float) else DEFAULT_VOLUME
-            elif target is not None and field == ConfigField.TIMEZONE:
-                zone = value if isinstance(value, str) else None
-                target.timezone = GuildConfig(timezone=zone).tzinfo()
             elif target is not None and field == ConfigField.LOUDNESS:
                 mode = value if isinstance(value, str) else None
                 target.loudness = GuildConfig(loudness=mode).loudness_mode()

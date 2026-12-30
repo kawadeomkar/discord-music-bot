@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import datetime
 import time
 from dataclasses import dataclass, replace
 from typing import (
@@ -11,7 +10,6 @@ from typing import (
     cast,
 )
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
-from zoneinfo import ZoneInfo
 
 import async_timeout
 import discord
@@ -36,7 +34,6 @@ from src.guild_queue import (
     item_label,
 )
 from src.guild_state import (
-    DEFAULT_TIMEZONE,
     DEFAULT_VOLUME,
     DEFAULT_IDLE_TIMEOUT_SECS,
     ConfigField,
@@ -68,9 +65,8 @@ from src.util import (
 from src.queue_rows import (
     ROWS_BUDGET,
     EtaWalk,
-    eta_at,
     advance_walk,
-    fmt_clock_time,
+    discord_time,
     fmt_eta,
     fmt_total_duration,
     queue_rows,
@@ -92,11 +88,6 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 _tracer = get_tracer(__name__)
-
-
-# TODO: ETAs render in one zone per guild, never per viewer: queue_embed()'s
-# "Est. playing at" and the NP "Estimated finish" read GuildConfig.timezone, which
-# -settings timezone sets. Owed: per-viewer rendering (<t:epoch:R>).
 
 
 # Collapses rapid -pause/-resume toggling into one trailing embed edit + Activity
@@ -216,13 +207,6 @@ def _clock(secs: float) -> str:
     return fmt_duration(int(secs))
 
 
-def _fmt_finish_time(duration_secs: int, tz: ZoneInfo) -> str:
-    """Clock time `duration_secs` from now. No uncertainty prefix: a playing song's
-    remaining duration is known."""
-    finish_dt = eta_at(datetime.datetime.now(tz=tz), duration_secs)
-    return fmt_clock_time(finish_dt)
-
-
 # Discord rejects an empty embed field value (400), which fails the entire
 # send/edit. Anything that can legitimately be missing goes through here.
 _FIELD_PLACEHOLDER = "—"
@@ -306,7 +290,6 @@ class MusicPlayer:
         "history",
         "volume",
         "loudness",
-        "timezone",
         "_player",
         "_prefetch_task",
         "_prefetched_head",
@@ -351,7 +334,6 @@ class MusicPlayer:
     play_message: Optional[discord.Embed]
     history: GuildHistory
     volume: float
-    timezone: ZoneInfo
     _player: Optional[asyncio.Task]
     # Parameterized, unlike its siblings: _neutralize_prefetch reads fields off
     # this task's result, and a bare Task makes result() Any — so a field YTDL
@@ -422,8 +404,6 @@ class MusicPlayer:
         # OFF until a restore says otherwise: a guild that never chose plays
         # filterless, and bit-copied.
         self.loudness = LoudnessMode.OFF
-        # Replaced at restore from GuildConfig.
-        self.timezone = ZoneInfo(DEFAULT_TIMEZONE)
 
         self.store = (
             GuildRedisStore(redis, self._guild.id) if redis is not None else None
@@ -617,8 +597,9 @@ class MusicPlayer:
         self._channel = ctx.channel
         self._last_author = ctx.author
 
-    def _queue_eta_seed(self) -> tuple[datetime.datetime, EtaWalk]:
-        """Seed state for walking ETAs across queued songs: (now_pst, walk).
+    def _queue_eta_seed(self) -> tuple[float, EtaWalk]:
+        """Seed state for walking ETAs across queued songs: (now, walk), `now` in
+        epoch seconds.
         cumulative_secs starts at the current song's remaining time, counted as the
         Now Playing card's "Estimated finish" counts it, so the next song's ETA is
         that finish; uncertain flags an unknown duration."""
@@ -631,18 +612,18 @@ class MusicPlayer:
                 cumulative_secs = max(0, secs - int(song.position_secs))
             else:
                 uncertain = True
-        return datetime.datetime.now(tz=self.timezone), EtaWalk(
+        return time.time(), EtaWalk(
             cumulative_secs=cumulative_secs, uncertain=uncertain
         )
 
-    def _eta_walk_to(self, index: int) -> tuple[datetime.datetime, EtaWalk]:
+    def _eta_walk_to(self, index: int) -> tuple[float, EtaWalk]:
         """Seed the ETA walk and advance it over every item ahead of 1-based
         `index`. An index past the queue walks all of it — the ETA a song appended
         now would earn."""
-        now_pst, walk = self._queue_eta_seed()
+        now, walk = self._queue_eta_seed()
         for earlier in self._displayed_items()[: index - 1]:
             walk = advance_walk(walk, earlier)
-        return now_pst, walk
+        return now, walk
 
     def _displayed(self, item: QueueObject) -> QueueObject:
         """`item` as the cards show it: the song the prefetch resolved it to while
@@ -666,7 +647,7 @@ class MusicPlayer:
 
         total_secs, duration_partial = queue_runtime(items)
 
-        now_pst, walk = self._queue_eta_seed()
+        now, walk = self._queue_eta_seed()
 
         header = f"Songs: **{total}**"
         if total_secs > 0:
@@ -676,7 +657,7 @@ class MusicPlayer:
             )
 
         songs_text = (
-            queue_rows(items, first_index=1, now=now_pst, walk=walk)
+            queue_rows(items, first_index=1, now=now, walk=walk)
             or "*The queue is empty.*"
         )
 
@@ -855,7 +836,6 @@ class MusicPlayer:
             return
         if cached.volume is not None:
             self.volume = cached.volume
-        self.timezone = cached.tzinfo()
         self.loudness = cached.loudness_mode()
 
     async def _restore_state(self) -> None:
@@ -893,14 +873,11 @@ class MusicPlayer:
                                 f"Redis unavailable"
                             )
                             return
-                        # The one stamp check, gating the zone, the volume and the
-                        # migration alike. Nothing is awaited from here to the SEED.
+                        # The one stamp check, gating the loudness, the volume and
+                        # the migration alike. Nothing is awaited from here to the SEED.
                         accepted = settings.seed(
                             self._guild.id, snapshot.config, started=started
                         )
-                        if ConfigField.TIMEZONE in accepted:
-                            # tzinfo() degrades an unset or unusable name.
-                            self.timezone = snapshot.config.tzinfo()
                         if ConfigField.LOUDNESS in accepted:
                             # loudness_mode() degrades an unset or unknown mode.
                             self.loudness = snapshot.config.loudness_mode()
@@ -1393,7 +1370,7 @@ class MusicPlayer:
             # Remaining, not total: a song started mid-stream finishes sooner.
             remaining = max(0, song.duration_secs - int(position))
             requester_line += (
-                f"  ·  Estimated finish: {_fmt_finish_time(remaining, self.timezone)}"
+                f"  ·  Estimated finish: {discord_time(time.time(), remaining)}"
             )
         lines.append(requester_line)
         description = "\n".join(lines)
@@ -1475,8 +1452,8 @@ class MusicPlayer:
     def _queue_entry_description(self, item: QueueObject, index: int) -> str:
         """The body both single-entry cards render: one labelled fact per line,
         ending with the ETA position `index` earns."""
-        now_pst, walk = self._eta_walk_to(index)
-        eta = fmt_eta(eta_at(now_pst, walk.cumulative_secs), walk.uncertain)
+        now, walk = self._eta_walk_to(index)
+        eta = fmt_eta(now, walk.cumulative_secs, walk.uncertain)
         if item.unresolved:
             if not item.title:
                 # A search with no display fields: only its term exists yet.
@@ -1560,6 +1537,21 @@ class MusicPlayer:
             warning=warning,
         )
 
+    def queued_eta(self, item: QueueObject) -> Optional[str]:
+        """When `item` is estimated to start, as its queue row renders it. None
+        while nothing plays or playback is paused, when no clock is running down,
+        and once `item` has left the queue."""
+        vc = self._guild.voice_client
+        if self.current_song is None or (
+            isinstance(vc, discord.VoiceClient) and vc.is_paused()
+        ):
+            return None
+        index = self.queue.display_index(item)
+        if index is None:
+            return None
+        now, walk = self._eta_walk_to(index)
+        return fmt_eta(now, walk.cumulative_secs, walk.uncertain)
+
     def queued_slot(self, tracks: Sequence[QueueObject], *, ahead: int) -> int:
         """The 1-based slot a collection just queued actually took. By IDENTITY —
         a collection may hold the same track twice, and equality would return the
@@ -1578,11 +1570,11 @@ class MusicPlayer:
         them share one bound rather than two."""
         if not tracks:
             return ""
-        now_pst, walk = self._eta_walk_to(first)
+        now, walk = self._eta_walk_to(first)
         return queue_rows(
             tracks,
             first_index=first,
-            now=now_pst,
+            now=now,
             walk=walk,
             byline=False,
             budget=budget,
@@ -1608,10 +1600,11 @@ class MusicPlayer:
         lines = ["  ·  ".join(facts)] if facts else []
         if not eta:
             return "\n".join(lines)
-        now_pst, walk = self._eta_walk_to(ahead + 1)
+        now, walk = self._eta_walk_to(ahead + 1)
         if walk.cumulative_secs or walk.uncertain:
-            start = eta_at(now_pst, walk.cumulative_secs)
-            lines.append(f"Est. playing at {fmt_eta(start, walk.uncertain)}")
+            lines.append(
+                f"Est. playing at {fmt_eta(now, walk.cumulative_secs, walk.uncertain)}"
+            )
         return "\n".join(lines)
 
     def _build_next_up_embed(self) -> Optional[discord.Embed]:
