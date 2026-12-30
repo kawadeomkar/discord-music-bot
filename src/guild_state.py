@@ -792,16 +792,21 @@ class SongQueueEntry:
         the loop must not LPOP again. `position` is the caller-computed resume
         offset.
 
-        FIXME: A song interrupted mid-play by the crash is a resume in everything
-        but the flag — `ts` holds the interrupt position while is_resume stays
-        false, so the loop announces "Starting song at 2:17" rather than resuming.
-        Synthesizing the flag from `ts > 0` would also move the queue display and
-        the interjection wording, so it wants its own change.
+        A resume when the song played past where it started: the parked `ts` is
+        that start, and the start transaction seeds the recorded position with it,
+        so a crash before the first heartbeat comes back as a plain start.
         """
-        if state.current_song is None:
+        parked = state.current_song
+        if parked is None:
             return None
+        heard = position is not None and position > (parked.ts or 0)
         # persisted=False: that LPOP already committed.
-        return replace(state.current_song, ts=position, persisted=False)
+        return replace(
+            parked,
+            ts=position,
+            persisted=False,
+            is_resume=parked.is_resume or heard,
+        )
 
     def to_redis(self) -> bytes:
         """Serialize to the wire format; the table pins the schema to

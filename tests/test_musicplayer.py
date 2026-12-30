@@ -11319,10 +11319,8 @@ class TestStreamRetry:
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
     ) -> None:
         """The other half. A `?t=90` link is an offset without a resume: nobody heard
-        the first 90 seconds under this bot, so there is nothing to preserve. A
-        crash-recovered song arrives in exactly this shape (ts set, is_resume false —
-        see guild_state.from_crashed_state's FIXME), which is why the two terms
-        cannot be collapsed into one."""
+        the first 90 seconds under this bot, so there is nothing to preserve, and
+        the two terms cannot be collapsed into one."""
         mock_song.is_resume = False
         mock_song.start_offset = 90
         mock_song.played_at = 1752529000.0
@@ -14259,15 +14257,17 @@ class TestStartOffsetAnnounce:
         embed = mock_channel.send.call_args.kwargs["embed"]
         assert embed.footer.text is None
 
-    async def test_a_crash_recovered_song_takes_this_arm_not_the_resume_one(
-        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
-    ) -> None:
-        """Pre-existing, pinned as-is rather than fixed here.
-
-        from_crashed_state stamps `ts` and leaves is_resume False, so a song
-        recovered at 2:17 announces "Starting song at 137 seconds". main does the
-        same via the old yt_stream guard. See the FIXME in guild_state.py.
-        """
+    @staticmethod
+    async def _start_recovered(
+        music_player: MusicPlayer,
+        queue_obj: QueueObject,
+        mock_song: MagicMock,
+        *,
+        position: int,
+        ts: Optional[int] = None,
+    ) -> tuple[AsyncMock, AsyncMock]:
+        """Start the song recovery rebuilds from a crash at `position`, carrying the
+        two values the loop's arms read off the recovered entry."""
         entry = SongQueueEntry.from_crashed_state(
             GuildStateData(
                 current_song=SongQueueEntry(
@@ -14275,17 +14275,37 @@ class TestStartOffsetAnnounce:
                     title="Interrupted",
                     requester_id=None,
                     duration=210,
+                    ts=ts,
                 ),
             ),
-            position=137,
+            position=position,
         )
         assert entry is not None
-        assert entry.is_resume is False  # the stamp that decides the arm
         mock_song.is_resume = entry.is_resume
         mock_song.start_offset = entry.ts
         vc = TestInterjectLoopStart()._vc()
         _, announce_mock, offset_mock = await TestInterjectLoopStart()._run_one_song(
             music_player, queue_obj, mock_song, vc
+        )
+        return announce_mock, offset_mock
+
+    async def test_a_crash_recovered_song_takes_the_resume_arm(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """Recovered at 2:17, it announces resuming at 2:17, not a fresh start."""
+        announce_mock, offset_mock = await self._start_recovered(
+            music_player, queue_obj, mock_song, position=137
+        )
+        announce_mock.assert_awaited_once_with(mock_song)
+        offset_mock.assert_not_awaited()
+
+    async def test_a_song_recovered_at_its_own_start_takes_this_arm(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """A `--timestamp 1:30` song that crashed before its first heartbeat was
+        never heard, so it starts at 1:30 as it was asked to."""
+        announce_mock, offset_mock = await self._start_recovered(
+            music_player, queue_obj, mock_song, position=90, ts=90
         )
         offset_mock.assert_awaited_once_with(mock_song)
         announce_mock.assert_not_awaited()
