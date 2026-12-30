@@ -2873,8 +2873,8 @@ class TestPlacementInsertsAndConfirmations:
     ) -> None:
         """queue_put_next, not queue_put_front: the loop's prefetch holds a claim a
         plain front-insert lands behind, and the song would play second under a
-        "next" embed. No "Est. playing at" either — the ETA walk seeds from the
-        current song's FULL duration, badly wrong for the very next slot."""
+        "next" embed. No "Est. playing at" either: the note names the song it
+        waits behind."""
         qobj = QueueObject(
             webpage_url="https://yt.com/v=1", title="Urgent", requester=mock_ctx.author
         )

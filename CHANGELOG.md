@@ -17,6 +17,19 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.63.11 — 2026-12-29
+
+**Queue start times no longer run late by how far the current song has played.**
+`-queue`, the Up next card and the queued-song and playlist cards estimate when each song
+starts by adding up what plays before it. They counted the whole length of the song
+playing now rather than what is left of it, so every estimate was late by how far into
+that song the bot was, and a song resumed partway through counted from its start. They
+now count what is left, as the Now Playing card's "Estimated finish" does, so the next
+song's estimate matches that finish.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.63.8 — 2026-12-29
 
 **A deploy or crash no longer plays again a song that had already stopped.**

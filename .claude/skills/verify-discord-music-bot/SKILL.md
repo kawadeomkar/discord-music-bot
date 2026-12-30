@@ -17,9 +17,10 @@ V=.claude/skills/verify-discord-music-bot/scripts/vmb   # run from the repo root
 
 ## Last proven live
 
-2026-12-29 at 88ed0e92, from a worktree (`just install`, copy `.env`, and run its own
-`vmb`: `REPO` is the checkout holding the script): every step of every recipe in
-`features/` but `skip-stop.md` "Skip paused". 2026-12-28 at aa8162ee drove two journeys no
+2026-12-30 at 3bc35cbc, from a worktree (`just install`, copy `.env`, and run its own
+`vmb`: `REPO` is the checkout holding the script): `skip-stop.md` "Skip paused", the last
+step no run had driven, and `queue.md`'s ETA. 2026-12-29 at 88ed0e92 drove every other
+step of every recipe in `features/`. 2026-12-28 at aa8162ee drove two journeys no
 recipe covers: `vmb restart --crash` resuming the parked song, and `-shuffle` right after
 `-skip`. `features/README.md` lists which steps have been driven live.
 

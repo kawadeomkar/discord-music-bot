@@ -47,7 +47,7 @@ from src.guild_state import (
 from src.redis_client import GuildRedisStore
 from src import config, musicplayer, wire
 from src.commands import restart as restart_cmd
-from src.queue_rows import advance_walk, queue_row
+from src.queue_rows import EtaWalk, advance_walk, queue_row
 from src.musicplayer import (
     MusicPlayer,
     PauseContext,
@@ -3576,6 +3576,60 @@ class TestStartOpensTheGateOnlyForAConnectedClient:
     ) -> None:
         mp = self._started(mock_bot, mock_guild, mock_channel, mock_ctx, None)
         assert not mp._playback_gate.is_set()
+
+
+# ── QueueEtaSeed ──────────────────────────────────────────────────────────────
+
+
+class TestQueueEtaSeed:
+    """The walk starts from what is left of the playing song, as the Now Playing
+    card's "Estimated finish" counts it, so every ETA behind it agrees with that
+    finish."""
+
+    def test_counts_what_is_left_of_the_playing_song(
+        self, music_player: MusicPlayer, mock_song: MagicMock
+    ) -> None:
+        mock_song.elapsed_secs = 60.0
+        music_player.current_song = mock_song
+        _, walk = music_player._queue_eta_seed()
+        assert walk == EtaWalk(cumulative_secs=150, uncertain=False)
+
+    def test_counts_from_the_start_offset(
+        self, music_player: MusicPlayer, mock_song: MagicMock
+    ) -> None:
+        """A resume tail or a --timestamp start plays from its -ss offset, which
+        position_secs includes."""
+        mock_song.start_offset = 120
+        mock_song.elapsed_secs = 30.5
+        music_player.current_song = mock_song
+        assert music_player._queue_eta_seed()[1].cumulative_secs == 60
+
+    def test_a_position_past_the_duration_counts_nothing(
+        self, music_player: MusicPlayer, mock_song: MagicMock
+    ) -> None:
+        """Imprecise metadata plus an -ss offset can carry the position past the
+        reported duration."""
+        mock_song.elapsed_secs = 215.0
+        music_player.current_song = mock_song
+        assert music_player._queue_eta_seed()[1] == EtaWalk(
+            cumulative_secs=0, uncertain=False
+        )
+
+    def test_an_unknown_duration_is_uncertain(
+        self, music_player: MusicPlayer, mock_song: MagicMock
+    ) -> None:
+        mock_song.duration_secs = 0
+        mock_song.elapsed_secs = 60.0
+        music_player.current_song = mock_song
+        assert music_player._queue_eta_seed()[1] == EtaWalk(
+            cumulative_secs=0, uncertain=True
+        )
+
+    def test_nothing_playing_starts_at_zero(self, music_player: MusicPlayer) -> None:
+        music_player.current_song = None
+        assert music_player._queue_eta_seed()[1] == EtaWalk(
+            cumulative_secs=0, uncertain=False
+        )
 
 
 # ── EtaWalkTo ─────────────────────────────────────────────────────────────────
@@ -8505,7 +8559,9 @@ class TestBuildNextUpEmbed:
         self, music_player: MusicPlayer, mock_song: MagicMock
     ) -> None:
         """The next song's ETA should line up with the current song's finish time,
-        since both derive from the same cumulative_secs seed."""
+        since both count what is left of it. Two minutes in, so a walk seeded from
+        the whole length lands on a later minute."""
+        mock_song.elapsed_secs = 120.0
         music_player.current_song = mock_song
         seed_queue(
             music_player.queue,

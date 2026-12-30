@@ -619,14 +619,16 @@ class MusicPlayer:
 
     def _queue_eta_seed(self) -> tuple[datetime.datetime, EtaWalk]:
         """Seed state for walking ETAs across queued songs: (now_pst, walk).
-        cumulative_secs starts at the current song's total duration as a proxy for
-        its remaining time; uncertain flags an unknown duration."""
+        cumulative_secs starts at the current song's remaining time, counted as the
+        Now Playing card's "Estimated finish" counts it, so the next song's ETA is
+        that finish; uncertain flags an unknown duration."""
         uncertain = False
         cumulative_secs = 0
-        if self.current_song is not None:
-            secs = getattr(self.current_song, "duration_secs", 0)
+        song = self.current_song
+        if song is not None:
+            secs = getattr(song, "duration_secs", 0)
             if secs:
-                cumulative_secs = secs
+                cumulative_secs = max(0, secs - int(song.position_secs))
             else:
                 uncertain = True
         return datetime.datetime.now(tz=self.timezone), EtaWalk(
