@@ -84,7 +84,7 @@ details, aliases, and examples.
 | `-shuffle` | — | Randomly reorder the queue (needs 4+ queued songs) |
 | `-clear` | `c` | Empty the queue (the current song keeps playing) |
 | `-remove <url\|search>` / `-remove --pos <positions>` | `rm` | Remove the narrowest thing the argument names: the exact text or link you queued with removes that request (so one album or playlist link takes back out every track it queued), a collection link removes everything queued from that collection, and a song's own link removes that song however it was spelled. `--pos 3` removes the song at that queue position, `--pos 3 5` two of them, as the queue stands when the command runs |
-| `-jump <position>` | `j` | Jump to a queue position *(in development)* |
+| `-jump <position>` | `j` | Skip to the song at that queue position: the song playing and every queued song before it are skipped and removed, and it plays now. `-jump 1` is `-skip` |
 
 ### Utility
 

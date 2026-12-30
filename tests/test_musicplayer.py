@@ -2314,6 +2314,56 @@ class TestQueueRemoveWithAPrefetch:
         song.cleanup.assert_not_called()
         assert spawned == []
 
+    async def test_a_through_past_the_end_leaves_the_prefetch_alone(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned: list[str],
+    ) -> None:
+        """`-jump 99` on eight songs clears #1 to #98 only if #99 exists; it does
+        not, so the head's warmed stream is not spent."""
+        await self._queue(music_player, mock_author)
+        song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
+        song.cleanup = MagicMock()
+        _completed_prefetch(music_player, song)
+        _playing(music_player, live_song)
+        held = music_player._prefetch_task
+
+        outcome = await music_player.queue_remove_positions(range(1, 9), through=9)
+
+        assert outcome.removed == []
+        assert outcome.missing == (9,)
+        assert music_player._prefetch_task is held
+        song.cleanup.assert_not_called()
+        assert spawned == []
+
+    async def test_a_jump_clears_the_head_a_completed_prefetch_holds(
+        self,
+        music_player: MusicPlayer,
+        mock_author: MagicMock,
+        live_song: MagicMock,
+        ytdl_instance: Callable[..., Any],
+        spawned: list[str],
+    ) -> None:
+        """`-jump 3` while the prefetch holds #1: it is settled so #1 can go, and
+        the refilled slot prefetches the target."""
+        await self._queue(music_player, mock_author)
+        song = ytdl_instance({"webpage_url": "https://yt.com/v=0"})
+        song.cleanup = MagicMock()
+        _completed_prefetch(music_player, song)
+        _playing(music_player, live_song)
+
+        outcome = await music_player.queue_remove_positions(range(1, 3), through=3)
+
+        assert outcome.positions == [1, 2]
+        head = music_player.queue.peek_next()
+        assert head is not None and head.webpage_url == "https://yt.com/v=2"
+        assert music_player._prefetch_task is not None
+        await music_player._prefetch_task
+        assert spawned == ["prefetch"]
+
     async def test_pos_1_over_the_loops_own_claim_removes_nothing(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:

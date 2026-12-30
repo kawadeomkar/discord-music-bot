@@ -1204,20 +1204,36 @@ class MusicBot(commands.Cog):
     @commands.command(
         name="jump",
         aliases=["j"],
-        brief="jump to a queue position (in development)",
+        brief="skip ahead to a queue position",
         usage="<position>",
         help=(
-            "Skips straight to a given position in the queue.\n\n"
-            "⚠️ Not implemented yet — the command replies that it is in "
-            "development. Use `-skip` to advance one song at a time."
+            "Skips straight to the song at that position in `-queue`: the song "
+            "playing and every queued song before that one are skipped, and it "
+            "plays now. `-jump 1` is the same as `-skip`.\n\n"
+            "The songs it skips are removed from the queue, and the reply lists "
+            "them. A paused song can be jumped from too; the new song starts "
+            "playing."
         ),
-        extras={"category": "Queue", "examples": ["-jump 3"]},
+        extras={
+            "category": "Queue",
+            "examples": ["-jump 3", "-j 3"],
+            "note": (
+                "A position is the song's number in the queue when the command "
+                "runs, which moves as songs end and others are added. A song that "
+                "is starting to play when the command runs is not skipped; `-skip` "
+                "once it plays. To drop queued songs without skipping the one "
+                "playing, use `-remove --pos`."
+            ),
+        },
     )
+    @commands.max_concurrency(1, commands.BucketType.guild, wait=False)
     @commands.before_invoke(validate_commands)
     @_tracer.start_as_current_span("bot.jump")
-    async def jump(self, ctx: commands.Context) -> None:
+    async def jump(self, ctx: commands.Context, position: Optional[str] = None) -> None:
         try:
-            await jump_cmd.run(ctx)
+            # mps, not get_mp: like -skip, -jump must not build a player.
+            assert ctx.guild is not None
+            await jump_cmd.run(ctx, position, mp=self.mps.get(ctx.guild.id))
         except Exception as e:
             await self._command_error(ctx, e)
 
