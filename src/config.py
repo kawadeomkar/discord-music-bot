@@ -267,6 +267,51 @@ LIVENESS_INTERVAL_SECS: float = _float_env(
 # sized when it spawns, so this is read once and never changes at runtime.
 YTDLP_POOL_WORKERS: int = _int_env("YTDLP_POOL_WORKERS", 4, minimum=1)
 
+# The bgutil PO-token sidecar yt-dlp calls from inside each extraction worker. Read
+# here because the workers' host guard exempts this endpoint as well as passing it
+# to yt-dlp. See docs/ARCHITECTURE.md#fetch-host-policy.
+POT_PROVIDER_URL: str = os.environ.get("POT_PROVIDER_URL", "http://127.0.0.1:4416")
+
+
+def url_endpoint(url: str) -> Optional[tuple[str, int]]:
+    """The (host, port) an http(s) URL connects to, the port defaulted from its
+    scheme; None for any other scheme or a URL naming no host. The host is
+    lowercased and loses a trailing dot, as a resolver would compare it."""
+    try:
+        parts = urlsplit(url.strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    return host.rstrip("."), port or (80 if parts.scheme == "http" else 443)
+
+
+def _endpoints_env(name: str) -> frozenset[tuple[str, int]]:
+    """A comma-separated list of http(s) URLs, as the endpoints they name. An entry
+    url_endpoint cannot read refuses startup rather than being dropped: a typo would
+    otherwise leave the endpoint refused with nothing saying why."""
+    endpoints: set[tuple[str, int]] = set()
+    for entry in (os.environ.get(name) or "").split(","):
+        if not entry.strip():
+            continue
+        endpoint = url_endpoint(entry)
+        if endpoint is None:
+            raise ValueError(
+                f"{name} entries must be http:// or https:// URLs; got {entry.strip()!r}"
+            )
+        endpoints.add(endpoint)
+    return frozenset(endpoints)
+
+
+# Endpoints the host guard lets through although they are not on the public
+# internet: an operator's own NAS or media server. Matched on host AND port, so one
+# entry never opens another port or the rest of a subnet.
+# See docs/ARCHITECTURE.md#fetch-host-policy.
+HOSTGUARD_ALLOW_HOSTS: frozenset[tuple[str, int]] = _endpoints_env(
+    "HOSTGUARD_ALLOW_HOSTS"
+)
+
 # The ceiling is a typo guard: the value is charged to every start, so a stray
 # `50` for `5.0` makes startup look wedged rather than slow. The floor keeps it a
 # wait rather than a formality.

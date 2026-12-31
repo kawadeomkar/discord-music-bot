@@ -9,6 +9,7 @@ import asyncio
 import multiprocessing
 import os
 import pickle
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -135,6 +136,17 @@ def _emit_progress_in_worker(payload: tuple[str, int, int]) -> int:
     return os.getpid()
 
 
+def _resolve_loopback_in_worker(port: int) -> str:
+    """Run in a worker: whether its resolver refuses a loopback address."""
+    from src.hostguard import BlockedHostError
+
+    try:
+        socket.getaddrinfo("127.0.0.1", port)
+    except BlockedHostError:
+        return "refused"
+    return "resolved"
+
+
 def _thread_pool_factory(max_workers: int = 2) -> Callable[[], Executor]:
     """A factory the pool can call to get an in-process executor."""
     return lambda: ThreadPoolExecutor(
@@ -156,6 +168,16 @@ class TestLazyCreation:
         assert first is second
         factory.assert_called_once_with()
 
+    def test_a_guarded_pool_hands_the_flag_to_its_workers(self) -> None:
+        """The one argument that turns the host guard on in production."""
+        pool = YtdlpPool(max_workers=1, guard_hosts=True)
+        with patch("src.ytdlp_pool.ProcessPoolExecutor") as ctor:
+            pool._acquire()
+        try:
+            assert ctor.call_args.kwargs["initargs"][2] is True
+        finally:
+            pool.shutdown(wait=False)
+
     def test_default_factory_builds_a_sized_process_pool(self) -> None:
         """The default factory is the only place a real ProcessPoolExecutor is named.
         Patched rather than constructed: this asserts the wiring (worker count,
@@ -173,7 +195,7 @@ class TestLazyCreation:
             ctor.assert_called_once_with(
                 max_workers=3,
                 initializer=_worker_init,
-                initargs=(pool._log_queue, None),
+                initargs=(pool._log_queue, None, False),
                 max_tasks_per_child=_MAX_TASKS_PER_CHILD,
                 mp_context=ANY,
             )
@@ -734,6 +756,16 @@ class TestWorkerInit:
         # and naming one of them there is how a chart failure reads as an extraction.
         assert "worker logging setup failed" in capsys.readouterr().err
 
+    def test_the_resolver_guard_is_installed_only_when_asked(self) -> None:
+        with (
+            patch("src.ytdlp_pool.configure_worker_logging"),
+            patch("src.hostguard.install_resolver_guard") as install,
+        ):
+            _worker_init()
+            install.assert_not_called()
+            _worker_init(guard_hosts=True)
+        install.assert_called_once_with()
+
     def test_warmup_noop_returns_nothing(self) -> None:
         assert _warmup_noop() is None
 
@@ -767,6 +799,15 @@ class TestRealWorkerProcess:
             await pool.aclose()
 
         assert first != second, "the worker served both tasks — it was never recycled"
+
+    async def test_a_guarded_worker_refuses_a_loopback_address(self) -> None:
+        """The initializer runs inside the spawned worker, which only a real process
+        shows: the seam never runs it."""
+        pool = YtdlpPool(max_workers=1, guard_hosts=True)
+        try:
+            assert await pool.run(_resolve_loopback_in_worker, 9) == "refused"
+        finally:
+            await pool.aclose()
 
     async def test_a_real_worker_process_runs_the_submitted_callable(self) -> None:
         pool = YtdlpPool(max_workers=1)

@@ -70,6 +70,9 @@ src/
 ├── youtube.py        # yt-dlp integration: caches, stream probe/heal, YTDL audio source, worker fn
 ├── ytdlp_pool.py     # ProcessPoolExecutor lifecycle: lazy spawn, break-healing, worker recycling,
 │                     # worker log plumbing
+├── hostguard.py      # which addresses the bot may connect to: is_public_address, the worker's
+│                     # getaddrinfo guard and the probe session's GuardedConnector, and
+│                     # refused_by_guard, which finds a refusal inside a wrapped error
 ├── sources.py        # Input parsing → YTSource / SpotifySource / SoundcloudSource; mints query_source;
 │                     # is_mix (a YouTube Mix, which yt-dlp walks window by window)
 ├── short_links.py    # spotify.link / spotify.app.link / on.soundcloud.com → the link each

@@ -17,6 +17,27 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.64.0 — 2026-12-30
+
+**The bot no longer opens links that lead into its own network.** A link the bot does
+not recognise as YouTube, Spotify or SoundCloud goes to yt-dlp, which fetched it from
+wherever the bot runs. So anyone who could type in a channel the bot reads could make it
+open addresses on the bot's network: your router, a NAS, the host's own services, or a
+cloud metadata endpoint. A page's title came back as the song title, and a public page
+redirecting into your network was followed too. Now a link that leads to a private or
+local address (this host, a private range, the docker bridge, a link-local address),
+directly or through a redirect, is refused with "That link leads to a private or local
+network address, so I won't open it." Direct media links on public hosts still play.
+
+- **If you play files from your own network** (a NAS or a media server), those links
+  stop working. List each server in the new `HOSTGUARD_ALLOW_HOSTS`, as comma-separated
+  URLs such as `http://192.168.1.10,http://nas.lan:8096`. Each entry allows that host on
+  that port only. Startup refuses an entry that is not an `http://` or `https://` URL.
+- **If the bot reaches the internet through a proxy on your own network**, add the proxy
+  to `HOSTGUARD_ALLOW_HOSTS`, or every lookup fails.
+- **A stream that is not http or https no longer plays** (`rtsp://`, `rtmp://`, `file:`).
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.63.11 — 2026-12-29
 
 **Queue start times no longer run late by how far the current song has played.**

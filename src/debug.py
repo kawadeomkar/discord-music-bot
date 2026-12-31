@@ -342,6 +342,7 @@ _CONFIG_ALLOWLIST: tuple[_ConfigVar, ...] = (
     _ConfigVar(
         name="POT_PROVIDER_URL", kind=_ConfigKind.URL, fallback="http://127.0.0.1:4416"
     ),
+    _ConfigVar(name="HOSTGUARD_ALLOW_HOSTS", kind=_ConfigKind.VALUE),
     _ConfigVar(name="OBSERVABILITY_ENABLED", kind=_ConfigKind.VALUE, fallback="false"),
     _ConfigVar(name="OTEL_SDK_DISABLED", kind=_ConfigKind.VALUE, fallback="false"),
     _ConfigVar(

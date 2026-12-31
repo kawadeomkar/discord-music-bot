@@ -49,6 +49,12 @@ one thing kept out of `formats` is the **fallback audio ladder**: `_slim_info` m
 the top `_STREAM_CANDIDATES` (3) audio-only formats into `audio_candidates` first,
 because after the drop those URLs exist nowhere in the process.
 
+**Host guard** (`src/hostguard.py`): the extraction pool is built with `guard_hosts=True`,
+so each worker wraps `socket.getaddrinfo` and refuses any address off the public internet,
+for the pasted link and every redirect hop alike; the probe session's `GuardedConnector`
+does the same for the media URL, where a refusal is DEAD. The PO-token sidecar is exempt
+in the workers only. See `docs/ARCHITECTURE.md#fetch-host-policy`.
+
 **Client strategy** (comment block above `_EXTRACTOR_ARGS` in youtube.py):
 the config names **no client of its own** — it passes `default`, yt-dlp's own list
 (`tv_samsung,visionos` at 2026.11.23), and subtracts `tv_samsung`: its URLs 403 until

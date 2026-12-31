@@ -54,6 +54,7 @@ _Durable-tier update: 2026-08-02 — history, Redis eviction, deployment topolog
     - [Stream-retry ladder](#stream-retry-ladder)
     - [yt-dlp process boundary](#yt-dlp-process-boundary)
     - [Stream probe session](#stream-probe-session)
+    - [Fetch-host policy](#fetch-host-policy)
     - [Voice teardown](#voice-teardown)
     - [Queue invariant](#queue-invariant)
     - [One queue item](#one-queue-item)
@@ -268,6 +269,7 @@ graph TD
 | `queue_item.py` | The live queue item: `QueueObject`, one type for a resolved song and a search still to resolve ([one queue item](#one-queue-item)), the ask-time analytics it carries as two fields, and `NpCard`, the card a resume tail disposes of, with `NpHostRef` as its runtime half. Pure data with no project imports; `GuildQueue` owns the items and `guild_state.py` their bytes at rest. |
 | `youtube.py` | yt-dlp integration. `YTDL(FFmpegOpusAudio)` with frame-counted position tracking. `yt_source`, `yt_stream`, `prefetch_stream`, `yt_playlist` classmethods. Holds the process's one `YtdlpPool` instance. |
 | `ytdlp_pool.py` | `YtdlpPool` — lifecycle for the process pool that runs yt-dlp extraction: lazy creation, prewarm, heal-a-broken-pool-once, bounded shutdown, `PoolClosedError` after close. Knows nothing about yt-dlp (the callable is supplied per call). |
+| `hostguard.py` | Which addresses the bot may connect to: `is_public_address`, the extraction workers' `socket.getaddrinfo` guard (`install_resolver_guard`), the probe session's `GuardedConnector`, and `refused_by_guard`, which finds a refusal inside the errors the HTTP stacks wrap it in. See [Fetch-host policy](#fetch-host-policy). |
 | `sources.py` | Input parsing. `parse_input`/`parse_url` classify a string into `YTSource` (track or playlist), `SpotifySource` (track, playlist or album), or `SoundcloudSource`; a Spotify link of any other type, or with no id, raises `UnsupportedSpotifyLinkError`. `is_link` is the one link-or-text verdict every other caller asks. |
 | `spotify.py` | Spotify Client Credentials API over aiohttp. Double-checked locking for token refresh; token itself is Redis-cached across restarts. `track`, `playlist`, `album`, `artists`, `albums` methods with per-type Redis cache TTLs. |
 | `redis_client.py` | Connection-pool lifecycle + `GuildRedisStore` (per-guild Redis ops: queue/state/now-playing/history/config keys, pause epochs, recovery gate + lock, atomic start-song transaction). Every write to `guild:{id}:config` `PERSIST`s it and no path `EXPIRE`s it — that key is a guild's durable settings and is excluded from every shared TTL pipeline. Its config methods: `read_config` (None when the read failed, so it stays apart from a guild that never chose), the dedicated `set_volume`/`migrate_volume` (both refuse a volume outside `CONFIG_DOMAIN`), `set_debug_mode` and `set_timezone`, the generic `update_config` (refuses those three fields and an empty config), `reset_config_fields` and `reset_volume` (both copies, one MULTI); each setter stamps `writer_app_id` when passed `writer=`. Every config reader, `get_playback_snapshot` and the batch readers included, reads a key that is not a hash as unset rather than as a failed read: no later read can change it, so a failure would be retried, and reported unreadable, for good. `BotConfigStore` is the same shape for `bot:{application_id}:config` — `read_config`, `update_config`, `reset_config_fields` — on `@_bot_op`, `_guild_op`'s sibling. Module-level `cache_get`/`cache_set`, the outbox-stream helpers, `iter_guild_configs` (pipelined, chunked, one dict per batch, which `GuildSettings.hydrate` merges before reading the next — the per-guild fan-out it replaced exhausted the connection pool above `max_connections` guilds and reported the failures as "never chose"; one guild's error reply omits that guild alone, with one WARNING per batch rather than per guild), `read_config_writers` (the stamps, on the same contract), `scan_guild_config_ids` (a bounded `SCAN`, None on any failure) and Spotify-token helpers. Every store method catches and logs Redis errors — Redis being down degrades persistence, never playback. |
@@ -3591,6 +3593,29 @@ cache entry and burns the one re-extraction, for every guild, until restart. Not
 recovers from it: `probe_path_looks_broken()` watches `UNCONFIRMED` streaks, and a
 `DEAD` verdict resets that counter. A per-call session was immune only because its
 jar died with it.
+
+### Fetch-host policy
+
+`parse_url` special-cases YouTube, Spotify and SoundCloud and hands any other http(s) link to yt-dlp, whose generic extractor fetches it and reads media out of the response. So a link is fetched from wherever the bot runs, by whoever typed it. The policy: the bot connects only to globally routable unicast addresses. `is_public_address` is `is_global` and not multicast, with a NAT64 address judged by the IPv4 address it carries (`is_global` calls all of `64:ff9b::/96` global). It is enforced in two places, which see different traffic:
+
+| Where | Sees | A refusal becomes |
+|---|---|---|
+| Each extraction worker: `install_resolver_guard`, run by `_worker_init` because the pool is built with `guard_hosts=True` | every connection yt-dlp opens: the pasted link, each extractor's requests, every redirect it follows | a `BlockedHostError` inside yt-dlp's error; `_classify_ytdlp_error` sets `ExtractionError.blocked_host`, and the user reads `hostguard.REFUSAL`, which names no address |
+| The parent's probe session: `GuardedConnector` | the media URL, and every redirect it answers with; the same session fetches a long googlevideo file's loudness-scan ranges | `StreamProbe.DEAD`: the ladder walks past it and ffmpeg never opens it |
+
+The parent does not check the pasted link: the worker refuses it at its first connection.
+
+**Why the worker guard wraps `socket.getaddrinfo`.** urllib, requests and websockets, the backends yt-dlp has here, all resolve through it (yt-dlp's own `create_connection` calls it), so one wrapper covers every extractor and every redirect without seeing the hop. The check runs on the addresses this call returns, which are the addresses the connection then dials, so no second lookup can answer differently. Every address must be public: one private answer refuses the host. curl_cffi, a yt-dlp extra, resolves inside libcurl and would get past the guard; a test fails if it becomes importable.
+
+**Why the parent guard is a connector.** aiohttp follows redirects itself, so a check on the URL passed in sees only the first hop. `GuardedConnector` overrides `TCPConnector._resolve_host`, which every request and every hop passes through. A custom resolver would not do: aiohttp answers an IP literal inside `_resolve_host` without calling its resolver. Two more URLs are DEAD rather than UNCONFIRMED, because an UNCONFIRMED fresh URL is played: one that is not http(s), since ffmpeg opens `file:` and `concat:` on the bot's own host, and one aiohttp will not parse, such as the legacy numeric host `127.1`, which ffmpeg's resolver reads as 127.0.0.1. A refusal leaves the UNCONFIRMED streak alone: it is a verdict on the URL, not on the probe path.
+
+**What is exempt.** `HOSTGUARD_ALLOW_HOSTS`, the endpoints the operator names, in both guards. The PO-token sidecar (`config.POT_PROVIDER_URL`, loopback by design) in the workers only, where yt-dlp calls it: it mints tokens and is never a media source, so the parent refuses a media URL naming it. Every key is `(host, port)`: exempting a host alone would let through every private link naming that host on another port.
+
+**What it does not cover.**
+
+- **ffmpeg resolves and connects on its own.** It opens only a URL the probe did not refuse, but a server can redirect ffmpeg's request somewhere other than it redirected the probe, and a domain whose DNS answers differently each time (rebinding) can resolve publicly for the probe and privately for ffmpeg. Such a request is blind: what comes back is decoded as audio, never shown as text.
+- **A proxy.** yt-dlp honours `HTTP_PROXY`, and through a proxy the worker guard sees only the proxy's address. A proxy on the operator's own network needs an `HOSTGUARD_ALLOW_HOSTS` entry, and it resolves the targets itself.
+- **The chart pool** installs no guard (`guard_hosts=False`): it opens no sockets.
 
 ### Voice teardown
 
