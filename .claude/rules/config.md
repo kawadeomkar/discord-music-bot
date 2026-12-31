@@ -98,14 +98,14 @@ the default") → a numeric field gets a `CONFIG_DOMAIN` entry in `guild_state.p
 entry is its `to_redis` and `from_redis` too: both iterate the domain. The `-settings`
 registry's static bounds must equal it (a test compares them), and outside it
 `GuildConfig.__post_init__` reads a value as unset. A field that is not a number (as
-`debug_mode`, `timezone` and `loudness` are not) gets its own line in both: `to_redis`
+`debug_mode` and `loudness` are not) gets its own line in both: `to_redis`
 writes it only when set, `from_redis` reads an unrecognised value as unset — a field with a
 fixed set of values canonicalises on the way in through its enum's parser (`LoudnessMode.parse`), and the
 `-settings` CHOICE takes that enum's values as its `choices`, so a stored value and a typed
 one are accepted on the same terms →
 the store writes it with `GuildRedisStore.update_config`, which PERSISTs and takes
-`writer=`; a field that needs a write-boundary check or a second copy (as `timezone`
-and `volume` do) gets a dedicated writer instead, added to the set `update_config`
+`writer=`; a field that needs a write-boundary check or a second copy (as `volume`
+does) gets a dedicated writer instead, added to the set `update_config`
 refuses, that PERSISTs, takes `writer=` and
 **encodes through `GuildConfig(field=value).to_redis()` rather than by hand** (a
 single-field config serializes to exactly that field, so the wire format has one
@@ -114,9 +114,8 @@ writer's row in `GuildSettings._dispatch` (src/settings.py), where every other f
 falls through to `update_config`. `_dispatch` is the ONLY caller of the store's config
 writers (`TestGuildConfigHasOneWriter` fails any other), and everything writes through
 `GuildSettings.write`/`reset`, never the store → **validate at the write boundary if
-the value is user-typed** (see `valid_timezone`: a bad value stored here fails
-silently — the write succeeds, the command reports success, and the guild keeps the
-default forever) → a hot path reads it synchronously from `GuildSettings`' cache,
+the value is user-typed** (a bad value stored here fails silently — the write
+succeeds, the command reports success, and the guild keeps the default forever) → a hot path reads it synchronously from `GuildSettings`' cache,
 never by awaiting Redis on a send → a registry `SettingSpec` in the commit that wires
 the code reading it, whose `ConfigField` value is the key with `-` → `_`, plus `_secs`
 for a time value (registry invariants 2 and 10); a fixed-set field takes
@@ -126,6 +125,12 @@ test_guild_state.py,
 test_redis_client.py and test_settings.py. It goes in `guild:{id}:config`, NOT
 `guild:{id}:state`: that hash carries a 24h TTL and a setting stored there reverts on
 any guild idle for a day.
+
+**Retire a per-guild setting**: remove its spec, `ConfigField` constant and `GuildConfig`
+field, and add its wire name to `RETIRED_CONFIG_FIELDS` in `guild_state.py`. Every config
+write deletes those fields, so a guild's no-TTL hash sheds the value at its next write;
+reads ignore it until then. A removed chat key is a minor bump with a CHANGELOG section
+(golden rule 13).
 
 **Add a bot setting** (an owner-tunable, process-wide knob): declare it once in `config.py`,
 `<name in lowercase> = _secs("<NAME>", default, minimum=<a named floor>)` (`_count` for an

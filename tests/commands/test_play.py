@@ -2873,13 +2873,13 @@ class TestPlacementInsertsAndConfirmations:
     ) -> None:
         """queue_put_next, not queue_put_front: the loop's prefetch holds a claim a
         plain front-insert lands behind, and the song would play second under a
-        "next" embed. No "Est. playing at" either: the note names the song it
-        waits behind."""
+        "next" embed. Its start time is the one its own slot earns."""
         qobj = QueueObject(
             webpage_url="https://yt.com/v=1", title="Urgent", requester=mock_ctx.author
         )
         mp = mock_mp(qsize=3)
         mp.current_song = MagicMock(title="Current Banger")
+        mp.queued_eta = MagicMock(return_value="**<t:1790000180:t>**")
         mock_ctx.message.add_reaction = AsyncMock()
         mock_ctx.voice_client = connected_vc(mock_ctx)
 
@@ -2901,7 +2901,11 @@ class TestPlacementInsertsAndConfirmations:
         embed = mock_ctx.send.call_args.kwargs["embed"]
         assert "Playing next" in embed.title
         assert "Urgent" in embed.title
-        assert "Current Banger" in embed.description
+        assert embed.description.endswith(
+            "Plays after **Current Banger**.\nEst. playing at **<t:1790000180:t>**"
+        )
+        # By identity: the real lookup finds the entry the queue holds by `is`.
+        assert mp.queued_eta.call_args.args[0] is queued
 
     async def test_next_says_playback_is_paused(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -2927,7 +2931,9 @@ class TestPlacementInsertsAndConfirmations:
             cog=music_bot,
         )
 
-        assert "-resume" in mock_ctx.send.call_args.kwargs["embed"].description
+        description = mock_ctx.send.call_args.kwargs["embed"].description
+        assert "-resume" in description
+        assert "Est. playing at" not in description
 
     async def test_next_on_an_idle_bot_says_it_starts_now(
         self, music_bot: MusicBot, mock_ctx: MagicMock

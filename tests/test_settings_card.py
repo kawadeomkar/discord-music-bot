@@ -8,7 +8,7 @@ import pytest
 from src import config
 from src import settings_card as card
 from src.util import EMBED_FIELD_LIMIT
-from src.guild_state import DEFAULT_TIMEZONE, OFF_SECS, GuildConfig
+from src.guild_state import OFF_SECS, GuildConfig
 from src.settings import (
     SETTINGS,
     Parsed,
@@ -52,7 +52,6 @@ class TestServerValues:
         assert [shown for _, shown in _server_rows(None)] == [
             card.Shown(value=100.0, source="default"),
             card.Shown(value="off", source="default"),
-            card.Shown(value=DEFAULT_TIMEZONE, source="default"),
             card.Shown(value=300.0, source="default"),
             card.Shown(value=10.0, source="default"),
             card.Shown(value=3.0, source="default"),
@@ -65,7 +64,6 @@ class TestServerValues:
         stored = GuildConfig(
             volume=0.29,
             loudness="normalize",
-            timezone="Asia/Tokyo",
             idle_timeout_secs=600.0,
             alone_timeout_secs=120.0,
             np_refresh_secs=10.0,
@@ -76,7 +74,6 @@ class TestServerValues:
         assert [shown for _, shown in _server_rows(stored)] == [
             card.Shown(value=29, source="set here"),
             card.Shown(value="normalize", source="set here"),
-            card.Shown(value="Asia/Tokyo", source="set here"),
             card.Shown(value=600.0, source="set here"),
             card.Shown(value=120.0, source="set here"),
             card.Shown(value=10.0, source="set here"),
@@ -117,20 +114,6 @@ class TestServerValues:
             _server_rows(GuildConfig(volume=0.5), unsaved=frozenset({"volume"}))
         )
         assert rows[_spec("volume")] == card.Shown(value=50, source="not saved")
-
-    @pytest.mark.parametrize("stored", ["Mars/Olympus", "Europe/London](x)" * 70])
-    def test_an_unusable_stored_zone_renders_the_default_it_runs_on(
-        self, stored: str
-    ) -> None:
-        shown = card.server_shown(
-            _spec("timezone"),
-            GuildConfig(timezone=stored),
-            debug_default=False,
-            persisted=True,
-        )
-        assert shown == card.Shown(
-            value=DEFAULT_TIMEZONE, source=card.STORED_ZONE_UNUSABLE
-        )
 
 
 class TestBotValues:
@@ -225,7 +208,7 @@ class TestServerCard:
         rows = _server_rows(
             GuildConfig(
                 volume=1.0,
-                timezone="America/Argentina/ComodRivadavia",
+                loudness="normalize",
                 idle_timeout_secs=1800.0,
                 alone_timeout_secs=120.0,
                 np_refresh_secs=30.0,
@@ -236,7 +219,7 @@ class TestServerCard:
             unsaved=frozenset(
                 {
                     "volume",
-                    "timezone",
+                    "loudness",
                     "idle_timeout_secs",
                     "alone_timeout_secs",
                     "np_refresh_secs",
@@ -277,11 +260,7 @@ class TestServerCard:
             "\n"
             "**Loudness** · off · default\n"
             "How much the levels between songs are evened out.\n"
-            "`-settings loudness <value>` · `off`, `peak` or `normalize`\n"
-            "\n"
-            "**Timezone** · America/Los_Angeles · default\n"
-            "Time zone for estimated play times.\n"
-            "`-settings timezone <value>` · a city like Europe/London, or UTC"
+            "`-settings loudness <value>` · `off`, `peak` or `normalize`"
         )
         assert described(embed).endswith(
             "To change one, run the command under it with a value from its range."
@@ -331,8 +310,6 @@ def _lowest(spec: SettingSpec) -> str:
     """A value the setting accepts right now, as someone would type it."""
     if spec.kind is SettingKind.SWITCH:
         return "on"
-    if spec.kind is SettingKind.TIMEZONE:
-        return "UTC"
     if spec.kind is SettingKind.CHOICE:
         return spec.choices[0]
     return format_value(spec, write_range(spec)[0] or 0.0)
@@ -478,9 +455,9 @@ class TestDetail:
 
     def test_an_unread_store_is_named_first(self) -> None:
         embed = card.detail(
-            _spec("timezone"),
-            card.Shown(value=DEFAULT_TIMEZONE, source="default"),
-            default=DEFAULT_TIMEZONE,
+            _spec("loudness"),
+            card.Shown(value="off", source="default"),
+            default="off",
             read_failed=True,
         )
         assert described(embed).startswith("⚠️ Couldn't read")
@@ -559,7 +536,7 @@ class TestReplies:
         """Every value renders through format_value, which round-trips."""
         for key, value in (
             ("volume", 37),
-            ("timezone", "Asia/Tokyo"),
+            ("loudness", "peak"),
             ("idle-timeout", 630.0),
             ("alone-timeout", 95.0),
             ("np-refresh", 12.5),

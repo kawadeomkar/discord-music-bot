@@ -45,7 +45,6 @@ DEFAULT: Final = "default"
 NOT_SAVED: Final = "not saved"
 BOT_MINIMUM: Final = "bot minimum"
 OUTSIDE_CHAT_RANGE: Final = "outside chat range"
-STORED_ZONE_UNUSABLE: Final = "stored zone unusable"
 
 _SERVER_SPECS: Final = tuple(s for s in SETTINGS if s.scope is SettingScope.SERVER)
 _BOT_SPECS: Final = tuple(s for s in SETTINGS if s.scope is SettingScope.BOT)
@@ -112,14 +111,6 @@ def server_shown(
     the card's range prints it, and names the stored value: `5s`,
     `bot minimum; set here 3s`."""
     raw = getattr(stored, spec.field) if stored is not None and spec.field else None
-    if spec.kind is SettingKind.TIMEZONE and isinstance(raw, str):
-        # A stored name this host cannot resolve runs on the default zone, and is
-        # never rendered: the key is no-TTL and hand-editable, so it can be any text.
-        if GuildConfig(timezone=raw).tzinfo().key != raw:
-            default = server_default(spec, debug_default=debug_default)
-            return Shown(
-                value=default, source=STORED_ZONE_UNUSABLE if persisted else NOT_SAVED
-            )
     if raw is None:
         value = server_default(spec, debug_default=debug_default)
     elif isinstance(raw, (bool, str)):
@@ -296,7 +287,7 @@ def _names(spec: SettingSpec) -> str:
 
 def _accepts(spec: SettingSpec) -> str:
     text = allowed_text(spec, now=True)
-    if spec.kind in (SettingKind.SWITCH, SettingKind.TIMEZONE, SettingKind.CHOICE):
+    if spec.kind in (SettingKind.SWITCH, SettingKind.CHOICE):
         return f"Takes {text}"
     return f"Allowed {text}"
 

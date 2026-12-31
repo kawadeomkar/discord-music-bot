@@ -36,6 +36,7 @@ from src.guild_state import (
     parse_number_fields,
     CONFIG_DOMAIN,
     CONFIG_WRITER_FIELD,
+    RETIRED_CONFIG_FIELDS,
     ConfigField,
     GuildConfig,
     GuildPlaybackSnapshot,
@@ -49,7 +50,6 @@ from src.guild_state import (
     parse_history_entry,
     read_queue_entry,
     serialize_history_entry,
-    valid_timezone,
 )
 from src.util import get_logger
 
@@ -793,9 +793,9 @@ def _bot_op(
 
 
 # Config fields with a writer of their own: set_volume keeps the legacy :state
-# copy fresh, set_timezone validates, set_debug_mode is a switch.
+# copy fresh, set_debug_mode is a switch.
 _DEDICATED_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
-    {ConfigField.VOLUME, ConfigField.TIMEZONE, ConfigField.DEBUG_MODE}
+    {ConfigField.VOLUME, ConfigField.DEBUG_MODE}
 )
 _RESETTABLE_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     get_args(ResettableConfigField.__value__)
@@ -849,9 +849,11 @@ class GuildRedisStore:
 
     def _pipe_config_tail(self, pipe: Pipeline, writer: Optional[int]) -> None:
         """Queue what every config SET ends with: the CONFIG_WRITER_FIELD stamp when
-        a writer is given, and the PERSIST that keeps the key out of eviction."""
+        a writer is given, the delete of RETIRED_CONFIG_FIELDS, and the PERSIST that
+        keeps the key out of eviction."""
         if writer is not None:
             pipe.hset(self.config_key(), CONFIG_WRITER_FIELD, str(writer))
+        pipe.hdel(self.config_key(), *RETIRED_CONFIG_FIELDS)
         pipe.persist(self.config_key())
 
     # Queue operations
@@ -1409,8 +1411,8 @@ class GuildRedisStore:
         self, config: GuildConfig, *, writer: Optional[int] = None
     ) -> bool:
         """Persist the fields `config` sets. True when it landed. Refused, with
-        nothing sent, when it sets no field or sets volume, timezone or
-        debug_mode, which have writers of their own. An out-of-domain value
+        nothing sent, when it sets no field or sets volume or debug_mode, which
+        have writers of their own. An out-of-domain value
         arrives already unset by GuildConfig.__post_init__, so it is refused as
         an empty config."""
         mapping = config.to_redis()
@@ -1452,26 +1454,6 @@ class GuildRedisStore:
         pipe.hset(
             self.config_key(),
             mapping=_hset_mapping(GuildConfig(debug_mode=enabled).to_redis()),
-        )
-        self._pipe_config_tail(pipe, writer)
-        await pipe.execute()
-        return True
-
-    @_guild_op(default=False)
-    async def set_timezone(self, name: str, *, writer: Optional[int] = None) -> bool:
-        """Persist the IANA zone this guild renders ETAs in. True when it
-        landed. Stores the name as given (GuildConfig.tzinfo resolves at read
-        time). Validated here because an unusable name stored in a PERSISTed,
-        non-evictable key fails silently; a command should still validate first
-        so it can tell the user WHY, since False here cannot say whether the name
-        was bad or Redis was down."""
-        if not valid_timezone(name):
-            log.warning(f"[guild:{self.guild_id}] refusing unusable timezone {name!r}")
-            return False
-        pipe = self.redis.pipeline()
-        pipe.hset(
-            self.config_key(),
-            mapping=_hset_mapping(GuildConfig(timezone=name).to_redis()),
         )
         self._pipe_config_tail(pipe, writer)
         await pipe.execute()

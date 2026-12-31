@@ -14,10 +14,8 @@ import json
 import logging
 import math
 import re
-from zoneinfo import ZoneInfo, available_timezones
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from types import MappingProxyType
 from enum import Enum
 from typing import (
@@ -190,7 +188,6 @@ def _parked_song(raw: dict[bytes, bytes], owner: str) -> SongQueueEntry | None:
 type ConfigFieldName = Literal[
     "debug_mode",
     "volume",
-    "timezone",
     "loudness",
     "idle_timeout_secs",
     "alone_timeout_secs",
@@ -201,7 +198,6 @@ type ConfigFieldName = Literal[
 # volume has its own reset, which also clears the legacy :state copy.
 type ResettableConfigField = Literal[
     "debug_mode",
-    "timezone",
     "loudness",
     "idle_timeout_secs",
     "alone_timeout_secs",
@@ -218,7 +214,6 @@ class ConfigField:
 
     DEBUG_MODE: Final = "debug_mode"
     VOLUME: Final = "volume"
-    TIMEZONE: Final = "timezone"
     LOUDNESS: Final = "loudness"
     IDLE_TIMEOUT: Final = "idle_timeout_secs"
     ALONE_TIMEOUT: Final = "alone_timeout_secs"
@@ -239,6 +234,10 @@ def is_config_field(name: str) -> TypeIs[ConfigFieldName]:
 # Not a setting: the application id of the bot that last wrote a setting to the
 # hash, stamped by the store's writers when given one. GuildConfig never reads it.
 CONFIG_WRITER_FIELD: Final = "writer_app_id"
+
+# Fields of settings that no longer exist. Every config write deletes them, so a
+# guild's hash holds only settings that do.
+RETIRED_CONFIG_FIELDS: Final = ("timezone",)
 
 
 class LoudnessMode(Enum):
@@ -273,14 +272,11 @@ def _stored_loudness(value: str) -> str | None:
     return mode.value if mode is not None else None
 
 
-# The zone every guild renders ETAs in until it picks one; the schema layer
-# validates against the same default it hands back.
-DEFAULT_TIMEZONE: Final[str] = "America/Los_Angeles"
 # A player's volume until its guild's stored one is restored, and after a reset.
 DEFAULT_VOLUME: Final = 1.0
 
-# Beside DEFAULT_TIMEZONE because the -settings registry, the playback loop and the
-# voice watchdog all read them, and this module imports nothing from src at runtime.
+# Here because the -settings registry, the playback loop and the voice watchdog
+# all read them, and this module imports nothing from src at runtime.
 DEFAULT_IDLE_TIMEOUT_SECS: Final = 300.0
 DEFAULT_ALONE_TIMEOUT_SECS: Final = 10.0
 # slow_notice_secs' stored "off". Falsy, and still a set value: never test it for
@@ -330,31 +326,6 @@ def _admitted(field: ConfigFieldName, value: float | None) -> float | None:
     return None
 
 
-# Zone names already proven unusable on this host. ZoneInfo caches successful
-# lookups only; a failed one is a filesystem miss plus a log line on every
-# render. Capped because this key outlives builds and can be hand-edited.
-_UNUSABLE_ZONES: Final[set[str]] = set()
-_MAX_UNUSABLE_ZONES: Final[int] = 256
-
-# The longest real IANA name is 32 chars ("America/Argentina/ComodRivadavia").
-_MAX_TIMEZONE_NAME: Final[int] = 64
-
-
-@lru_cache(maxsize=1)
-def _known_zones() -> frozenset[str]:
-    """Every zone this host can name. available_timezones() walks the whole tz
-    database, and the answer cannot change without a restart."""
-    return frozenset(available_timezones())
-
-
-def valid_timezone(name: str) -> bool:
-    """The WRITE boundary's check: a bad name stored unvalidated fails silently
-    (the write succeeds, the command reports success, ETAs stay on the default
-    forever). Membership, not `ZoneInfo(name)`: ZoneInfo resolves BY PATH, so
-    `zone.tab` and `leapseconds` construct fine without being zones."""
-    return 0 < len(name) <= _MAX_TIMEZONE_NAME and name in _known_zones()
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class GuildConfig:
     """A guild's DURABLE preferences, in its own key: guild:{id}:state carries a
@@ -366,9 +337,6 @@ class GuildConfig:
 
     debug_mode: bool | None = None
     volume: float | None = None
-    # An IANA name, not a ZoneInfo: the wire stays human-readable. Resolved by
-    # tzinfo(), which is also where an unusable name degrades.
-    timezone: str | None = None
     # A LoudnessMode value, not the enum: the wire stays human-readable and the
     # stored string is what -settings echoes back. Resolved by loudness_mode(),
     # which is where an unusable one degrades. Absent means the guild never chose.
@@ -397,8 +365,6 @@ class GuildConfig:
         mapping: dict[str, str] = {}
         if self.debug_mode is not None:
             mapping[ConfigField.DEBUG_MODE] = "1" if self.debug_mode else "0"
-        if self.timezone is not None:
-            mapping[ConfigField.TIMEZONE] = self.timezone
         if self.loudness is not None:
             mapping[ConfigField.LOUDNESS] = self.loudness
         # Every numeric field is in CONFIG_DOMAIN, under its attribute's name.
@@ -414,24 +380,6 @@ class GuildConfig:
         passthrough path."""
         return LoudnessMode.parse(self.loudness or "") or LoudnessMode.OFF
 
-    def tzinfo(self) -> ZoneInfo:
-        """The guild's zone, or the default when it has not chosen a usable one.
-        Resolved at read time because the tz database is a property of the host:
-        a name that resolved when set can stop resolving after a base-image
-        change, and a default beats a render path that raises."""
-        # tzdata is a declared dependency, so the default always resolves.
-        if self.timezone is None or self.timezone in _UNUSABLE_ZONES:
-            return ZoneInfo(DEFAULT_TIMEZONE)
-        try:
-            return ZoneInfo(self.timezone)
-        except Exception:  # noqa: BLE001 — any unusable name falls back
-            log.warning(
-                f"guild_state: unknown timezone {self.timezone!r}; using default"
-            )
-            if len(_UNUSABLE_ZONES) < _MAX_UNUSABLE_ZONES:
-                _UNUSABLE_ZONES.add(self.timezone)
-            return ZoneInfo(DEFAULT_TIMEZONE)
-
     @classmethod
     def from_redis(cls, raw: dict[bytes, bytes]) -> Self:
         """Deserialize raw HGETALL output; an empty dict yields all-unset. An
@@ -439,7 +387,6 @@ class GuildConfig:
         builds, and one bad field must not cost the guild its whole config."""
         return cls(
             debug_mode={"1": True, "0": False}.get(_b_str(raw, ConfigField.DEBUG_MODE)),
-            timezone=_b_str(raw, ConfigField.TIMEZONE) or None,
             loudness=_stored_loudness(_b_str(raw, ConfigField.LOUDNESS)),
             **{field: _b_float(raw, field) for field in CONFIG_DOMAIN},
         )

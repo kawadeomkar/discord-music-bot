@@ -296,7 +296,7 @@ class TestQueueSource:
         assert isinstance(result, QueueObject)
 
 
-_ROWS = "`1` [**Song A**](https://x) · `3:00` · Est. playing at **9:41 PM PDT**"
+_ROWS = "`1` [**Song A**](https://x) · `3:00` · Est. playing at **<t:1790000180:t>**"
 
 
 def _enqueue_mp(mock_ctx: MagicMock) -> MagicMock:

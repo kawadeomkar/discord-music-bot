@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import Any, cast, get_args
 
 import discord
-from zoneinfo import ZoneInfo
 
 import pytest
 from unittest.mock import MagicMock
@@ -19,8 +18,8 @@ from src.queue_item import NpCard, QueueObject, SearchAsk
 from src.youtube import YTDL
 from tests.helpers import give_queue_object
 from src.guild_state import (
+    RETIRED_CONFIG_FIELDS,
     CONFIG_DOMAIN,
-    DEFAULT_TIMEZONE,
     OFF_SECS,
     ConfigDomain,
     ConfigField,
@@ -41,7 +40,6 @@ from src.guild_state import (
     parse_queue_entry,
     read_queue_entry,
     serialize_history_entry,
-    valid_timezone,
     parse_number_fields,
 )
 from tests.helpers import members
@@ -2594,112 +2592,15 @@ class TestStoredVolumeMigration:
         assert snapshot.stored_volume == 0.3
 
 
-class TestGuildConfigTimezone:
-    """The zone a guild renders ETAs in. Stored as an IANA name and resolved at
-    read time, because the tz database belongs to the host, not to the value."""
+class TestRetiredConfigFields:
+    def test_a_retired_field_in_the_hash_reads_as_nothing(self) -> None:
+        """A guild that set one before it was retired keeps it in the hash until
+        its next config write."""
+        raw = {b"timezone": b"Europe/London", b"volume": b"0.5"}
+        assert GuildConfig.from_redis(raw) == GuildConfig(volume=0.5)
 
-    def test_unset_resolves_to_the_default(self) -> None:
-        assert GuildConfig().tzinfo() == ZoneInfo(DEFAULT_TIMEZONE)
-
-    def test_a_stored_name_round_trips(self) -> None:
-        config = GuildConfig(timezone="Europe/London")
-        assert config.to_redis() == {ConfigField.TIMEZONE: "Europe/London"}
-        assert config.tzinfo() == ZoneInfo("Europe/London")
-        raw = {ConfigField.TIMEZONE.encode(): b"Europe/London"}
-        assert GuildConfig.from_redis(raw).timezone == "Europe/London"
-
-    @pytest.mark.parametrize(
-        "name", ["Mars/Olympus", "not a zone", "PST", "../../etc/passwd", ""]
-    )
-    def test_an_unusable_name_falls_back_rather_than_raising(self, name: str) -> None:
-        """A stored name comes back from Redis, where a hand edit or a host whose tz
-        database lacks it can leave one this cannot resolve, and a render path that
-        raises would take the whole embed down. Includes a
-        traversal-shaped string: ZoneInfo resolves names against the tz database
-        by path, so it must not be handed one that escapes it.
-        """
-        assert GuildConfig(timezone=name).tzinfo() == ZoneInfo(DEFAULT_TIMEZONE)
-
-    def test_an_empty_stored_value_reads_as_unset(self) -> None:
-        raw = {ConfigField.TIMEZONE.encode(): b""}
-        assert GuildConfig.from_redis(raw).timezone is None
-
-
-class TestValidTimezone:
-    """The WRITE-boundary check. tzinfo()'s fallback covers a name that stopped
-    resolving; this stops an unusable one being stored in the first place, because
-    that failure is silent — the write succeeds and the guild keeps the default."""
-
-    @pytest.mark.parametrize(
-        "name", ["America/Los_Angeles", "Europe/London", "UTC", "Asia/Kolkata"]
-    )
-    def test_real_zones_are_accepted(self, name: str) -> None:
-        assert valid_timezone(name) is True
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "",
-            "Mars/Olympus",
-            "PST",
-            "not a zone",
-            "../../../etc/passwd",
-            "/etc/passwd",
-            "UTC\x00",
-            "x" * 65,
-        ],
-    )
-    def test_unusable_names_are_refused(self, name: str) -> None:
-        assert valid_timezone(name) is False
-
-    def test_an_oversized_name_is_rejected_before_the_zone_set_is_touched(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Membership alone would reject it, so the length guard only earns its keep
-        by short-circuiting FIRST: GuildSettings.write hands it user text, and
-        hashing a megabyte string to look it up in a set is work an unauthenticated
-        command should not be able to ask for."""
-
-        def explode() -> frozenset[str]:
-            raise AssertionError("zone set consulted for an oversized name")
-
-        monkeypatch.setattr(guild_state, "_known_zones", explode)
-        assert valid_timezone("x" * 100_000) is False
-        assert valid_timezone("") is False
-
-    @pytest.mark.parametrize("name", ["zone.tab", "leapseconds", "iso3166.tab"])
-    def test_tz_database_files_that_are_not_zones_are_refused(self, name: str) -> None:
-        """ZoneInfo resolves BY PATH, so these construct without raising — they are
-        real files in the tz database. Membership in available_timezones() is what
-        separates a zone from a data file sitting next to one."""
-        assert valid_timezone(name) is False
-
-
-class TestUnusableZoneCache:
-    def test_a_bad_name_is_only_resolved_and_logged_once(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A failed ZoneInfo lookup is a filesystem miss and it logs. A stored name
-        is read on a render path, so an unresolvable one would pay both on every
-        single render."""
-        guild_state._UNUSABLE_ZONES.discard("Mars/Olympus")
-        config = GuildConfig(timezone="Mars/Olympus")
-        with caplog.at_level(logging.WARNING):
-            for _ in range(5):
-                assert config.tzinfo() == ZoneInfo(DEFAULT_TIMEZONE)
-        assert len([r for r in caplog.records if "Mars/Olympus" in r.message]) == 1
-        guild_state._UNUSABLE_ZONES.discard("Mars/Olympus")
-
-    def test_the_cache_is_bounded(self) -> None:
-        """Bounded rather than trusted: the write boundary validates, but this key
-        outlives builds and can be hand-edited."""
-        guild_state._UNUSABLE_ZONES.clear()
-        try:
-            for n in range(guild_state._MAX_UNUSABLE_ZONES + 50):
-                GuildConfig(timezone=f"Nowhere/Zone{n}").tzinfo()
-            assert len(guild_state._UNUSABLE_ZONES) == guild_state._MAX_UNUSABLE_ZONES
-        finally:
-            guild_state._UNUSABLE_ZONES.clear()
+    def test_no_live_field_is_retired(self) -> None:
+        assert not set(RETIRED_CONFIG_FIELDS) & members(ConfigField)
 
 
 class TestConfigFieldNames:
@@ -2746,7 +2647,6 @@ class TestConfigDomain:
     def test_every_numeric_config_field_has_a_domain(self) -> None:
         numeric = members(ConfigField) - {
             ConfigField.DEBUG_MODE,
-            ConfigField.TIMEZONE,
             ConfigField.LOUDNESS,
         }
         assert set(CONFIG_DOMAIN) == numeric

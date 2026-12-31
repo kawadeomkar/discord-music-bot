@@ -17,6 +17,24 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.65.0 — 2026-12-30
+
+**Play times now show in each reader's own time zone.** "Est. playing at" in `-queue`
+and on the queued-song and playlist cards, and "Estimated finish" on Now Playing, used to
+render in one zone per server: US/Pacific unless someone had set
+`-settings timezone`. Each is now a Discord timestamp, which every reader's client shows
+in their own zone and clock format. A time a day or more away also shows its date. The
+`-play --next` reply now says when the song is expected to start, too. While playback is
+paused it leaves the time out, because nothing is counting down.
+
+**`-settings timezone` is gone**, since nothing reads a server zone any more. Typing it
+gets the usual reply for a setting that does not exist. A server that had set one keeps the
+stored value until its next settings change, which deletes it; until then it is ignored.
+
+- **Nothing to do** beyond deploying the new image.
+- **Rolling back** brings the old renderings back. A server whose stored zone was already
+  deleted shows US/Pacific until someone sets `-settings timezone` again.
+
 ## 2.64.2 — 2026-12-30
 
 **A song cut off by a crash or a deploy now comes back as a resume.** When the bot

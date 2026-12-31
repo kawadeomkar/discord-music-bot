@@ -7,7 +7,6 @@ import json
 import logging
 from dataclasses import replace
 from pathlib import Path
-from zoneinfo import ZoneInfo
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +28,7 @@ from src.guild_state import (
     CONFIG_WRITER_FIELD,
     ConfigField,
     GuildConfig,
+    LoudnessMode,
     GuildPlaybackSnapshot,
     GuildRecoveryGate,
     GuildStateData,
@@ -1814,60 +1814,6 @@ class TestSetVolume:
         assert await broken_store.set_volume(0.5) is False  # must not raise
 
 
-class TestSetTimezone:
-    """Write half of `-settings timezone`, which reaches it through
-    GuildSettings.write."""
-
-    async def test_a_real_zone_is_stored(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        assert await store.set_timezone("Europe/London") is True
-        assert (await fake_redis.hgetall(store.config_key()))[b"timezone"] == (
-            b"Europe/London"
-        )
-
-    async def test_the_write_clears_an_expiry_it_finds(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        """PERSIST, like every config write. Seeded with a TTL first on purpose:
-        asserting `ttl == -1` on a key nothing ever expires passes whether or not
-        the PERSIST is there, so it would pin nothing. A real expiry can be left by
-        an older build or a hand-edit, and under volatile-lru it makes the key an
-        eviction candidate — a setting silently reverting with no log line."""
-        await fake_redis.hset(store.config_key(), "debug_mode", "1")
-        await fake_redis.expire(store.config_key(), 60)
-        assert await fake_redis.ttl(store.config_key()) > 0
-
-        assert await store.set_timezone("Europe/London") is True
-
-        assert await fake_redis.ttl(store.config_key()) == -1
-
-    @pytest.mark.parametrize(
-        "name", ["Mars/Olympus", "", "../../../etc/passwd", "zone.tab", "x" * 200]
-    )
-    async def test_an_unusable_name_is_refused_rather_than_stored(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis, name: str
-    ) -> None:
-        """This is the first user-typed string that will reach guild:{id}:config —
-        PERSISTed, excluded from every TTL path, non-evictable. Storing a bad one
-        fails silently: the write succeeds, the command says so, and the guild's
-        ETAs stay on the default forever."""
-        assert await store.set_timezone(name) is False
-        assert await fake_redis.hgetall(store.config_key()) == {}
-
-    async def test_a_refusal_does_not_disturb_an_existing_choice(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await store.set_timezone("Europe/London")
-        assert await store.set_timezone("Mars/Olympus") is False
-        assert (await fake_redis.hgetall(store.config_key()))[b"timezone"] == (
-            b"Europe/London"
-        )
-
-    async def test_swallows_redis_error(self, broken_store: GuildRedisStore) -> None:
-        assert await broken_store.set_timezone("UTC") is False  # must not raise
-
-
 class TestConfigWritesUseTheSchemaEncoder:
     """Every config setter encodes through GuildConfig.to_redis rather than by
     hand, so the wire format lives in one place and a setter cannot drift from what
@@ -1878,14 +1824,12 @@ class TestConfigWritesUseTheSchemaEncoder:
     ) -> None:
         await store.set_debug_mode(False)
         await store.set_volume(0.25)
-        await store.set_timezone("Europe/London")
 
         config = await stored_config(store)
 
         # False, not None: an explicit opt-out must survive the round trip.
         assert config.debug_mode is False
         assert config.volume == 0.25
-        assert config.timezone == "Europe/London"
 
     @pytest.mark.parametrize(
         "change",
@@ -2126,8 +2070,8 @@ class TestReadConfig:
     async def test_the_writer_stamp_is_not_a_setting(
         self, store: GuildRedisStore
     ) -> None:
-        await store.set_timezone("Europe/London", writer=1234)
-        assert await store.read_config() == GuildConfig(timezone="Europe/London")
+        await store.set_debug_mode(True, writer=1234)
+        assert await store.read_config() == GuildConfig(debug_mode=True)
 
 
 class TestUpdateConfig:
@@ -2137,13 +2081,12 @@ class TestUpdateConfig:
         "change",
         [
             GuildConfig(volume=0.5, idle_timeout_secs=900.0),
-            GuildConfig(timezone="Europe/London"),
             GuildConfig(debug_mode=True),
             GuildConfig(),
             # Out of domain: __post_init__ has already unset it.
             GuildConfig(idle_timeout_secs=5.0),
         ],
-        ids=["volume", "timezone", "debug_mode", "empty", "out-of-domain"],
+        ids=["volume", "debug_mode", "empty", "out-of-domain"],
     )
     async def test_a_dedicated_or_empty_config_is_refused_with_nothing_sent(
         self,
@@ -2152,8 +2095,8 @@ class TestUpdateConfig:
         change: GuildConfig,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """volume would skip set_volume's legacy copy and timezone
-        set_timezone's validation, so they are refused rather than written."""
+        """volume would skip set_volume's legacy copy, so it is refused rather
+        than written."""
         assert await store.update_config(change) is False
         assert await fake_redis.exists(store.config_key()) == 0
         assert "update_config refused" in caplog.text
@@ -2203,9 +2146,6 @@ _STAMPING_WRITES: list[Any] = [
     pytest.param(lambda s, w: s.migrate_volume(0.5, writer=w), id="migrate_volume"),
     pytest.param(lambda s, w: s.set_debug_mode(True, writer=w), id="set_debug_mode"),
     pytest.param(
-        lambda s, w: s.set_timezone("Europe/London", writer=w), id="set_timezone"
-    ),
-    pytest.param(
         lambda s, w: s.update_config(GuildConfig(idle_timeout_secs=600.0), writer=w),
         id="update_config",
     ),
@@ -2242,6 +2182,28 @@ class TestConfigWriterStamp:
         assert stamp == b"1"
 
 
+class TestRetiredConfigFieldsAreDeleted:
+    """Every config SET deletes RETIRED_CONFIG_FIELDS, so a guild's hash sheds a
+    retired setting at its next write instead of carrying it forever: the key has
+    no TTL and is never evicted."""
+
+    @pytest.mark.parametrize("write", _STAMPING_WRITES)
+    async def test_each_writer_deletes_them(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis, write: Any
+    ) -> None:
+        await fake_redis.hset(store.config_key(), "timezone", "Europe/London")
+        assert await write(store, None) is True
+        raw = await fake_redis.hgetall(store.config_key())
+        assert raw and b"timezone" not in raw
+
+    async def test_a_read_does_not(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        await fake_redis.hset(store.config_key(), "timezone", "Europe/London")
+        assert await store.read_config() == GuildConfig()
+        assert await fake_redis.hexists(store.config_key(), "timezone")
+
+
 class TestResetConfigFields:
     async def test_deletes_only_the_named_fields(self, store: GuildRedisStore) -> None:
         await store.set_debug_mode(True)
@@ -2268,7 +2230,7 @@ class TestResetConfigFields:
         assert await store.reset_config_fields() is False
 
     async def test_swallows_redis_error(self, broken_store: GuildRedisStore) -> None:
-        assert await broken_store.reset_config_fields(ConfigField.TIMEZONE) is False
+        assert await broken_store.reset_config_fields(ConfigField.LOUDNESS) is False
 
 
 class TestResetVolume:
@@ -3936,30 +3898,18 @@ class TestGuildConfigStore:
         ):
             assert await store.set_debug_mode(True) is False
 
-    async def test_a_timezone_round_trips(self, fake_redis: Any) -> None:
-        store = GuildRedisStore(fake_redis, 42)
-        assert await store.set_timezone("Europe/London") is True
-        config = await stored_config(store)
-        assert config.timezone == "Europe/London"
-        assert config.tzinfo() == ZoneInfo("Europe/London")
-
-    async def test_the_timezone_never_expires(self, fake_redis: Any) -> None:
-        store = GuildRedisStore(fake_redis, 42)
-        await store.set_timezone("Europe/London")
-        assert await fake_redis.ttl(store.config_key()) == -1
-
     async def test_settings_do_not_clobber_each_other(self, fake_redis: Any) -> None:
         """One hash: each write is an HSET of the fields it sets, so setting a
-        timezone must not drop the guild's debug choice or volume."""
+        loudness must not drop the guild's debug choice or volume."""
         store = GuildRedisStore(fake_redis, 42)
         await store.set_debug_mode(True)
         await store.set_volume(0.4)
-        await store.set_timezone("Europe/London")
+        await store.update_config(GuildConfig(loudness=LoudnessMode.PEAK.value))
         await store.update_config(GuildConfig(idle_timeout_secs=600.0))
         config = await stored_config(store)
         assert config.debug_mode is True
         assert config.volume == 0.4
-        assert config.timezone == "Europe/London"
+        assert config.loudness == LoudnessMode.PEAK.value
         assert config.idle_timeout_secs == 600.0
 
     async def test_clearing_removes_the_key(self, fake_redis: Any) -> None:

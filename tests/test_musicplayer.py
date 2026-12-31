@@ -6,10 +6,8 @@ import asyncio
 import contextlib
 import functools
 import dataclasses
-import datetime
 import logging
 import re
-from zoneinfo import ZoneInfo
 import time
 from typing import Any, Never, Optional, cast
 from collections.abc import (
@@ -34,7 +32,6 @@ from src.guild_history import GuildHistory
 
 from src.guild_queue import GuildQueue, RemoveMode, RemoveOutcome, remove_matcher
 from src.guild_state import (
-    DEFAULT_TIMEZONE,
     ConfigField,
     GuildConfig,
     GuildStateData,
@@ -57,7 +54,6 @@ from src.musicplayer import (
     _STREAM_PLAY_ATTEMPTS,
     _reached_end,
     fmt_eta,
-    _fmt_finish_time,
 )
 from src.redis_client import HISTORY_CACHE_LIMIT
 from src.util import (
@@ -244,25 +240,13 @@ class TestOutboxNotifyWiring:
 # ── Formatter helpers ─────────────────────────────────────────────────────────
 
 
-class TestFmtFinishTime:
-    def test_matches_clock_format(self) -> None:
-        """PST or PDT: the suffix follows the zone's own abbreviation now, so half
-        the year US/Pacific is legitimately PDT."""
-        rendered = _fmt_finish_time(90, ZoneInfo(DEFAULT_TIMEZONE))
-        assert re.match(r"^\d{1,2}:\d{2} (AM|PM) P[SD]T$", rendered)
-
-    def test_the_suffix_follows_the_configured_zone(self) -> None:
-        """A guild set to London must not be quoted London time labelled PST — the
-        suffix was a hardcoded literal before the zone became configurable."""
-        rendered = _fmt_finish_time(90, ZoneInfo("Europe/London"))
-        assert re.match(r"^\d{1,2}:\d{2} (AM|PM) (GMT|BST)$", rendered)
-
-    def test_no_uncertainty_prefix(self) -> None:
-        # Unlike fmt_eta(), a song's own remaining duration is never
-        # uncertain — no "~" prefix and no bold markdown wrapping.
-        result = _fmt_finish_time(90, ZoneInfo(DEFAULT_TIMEZONE))
-        assert not result.startswith("~")
-        assert "**" not in result
+@pytest.fixture
+def still_clock(monkeypatch: pytest.MonkeyPatch) -> float:
+    """One instant for the whole test. An ETA is a moment in epoch seconds, and an
+    expectation read a microsecond apart from the card can straddle a second."""
+    now = 1_790_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    return now
 
 
 # ── QueuePut ─────────────────────────────────────────────────────────────────
@@ -3641,10 +3625,8 @@ class TestEtaWalkTo:
     it — which is the estimate a song appended now earns."""
 
     def _eta_at(self, mp: MusicPlayer, index: int) -> str:
-        now_pst, walk = mp._eta_walk_to(index)
-        return fmt_eta(
-            now_pst + datetime.timedelta(seconds=walk.cumulative_secs), walk.uncertain
-        )
+        now, walk = mp._eta_walk_to(index)
+        return fmt_eta(now, walk.cumulative_secs, walk.uncertain)
 
     def test_index_one_is_the_bare_seed(self, music_player: MusicPlayer) -> None:
         seed_queue(
@@ -3680,10 +3662,8 @@ class TestEtaWalkTo:
         _, walk = music_player._eta_walk_to(3)
         assert walk.cumulative_secs == seed.cumulative_secs + 150
 
-    def test_matches_clock_format(self, music_player: MusicPlayer) -> None:
-        assert re.match(
-            r"^\*\*\d{1,2}:\d{2} (AM|PM) P[SD]T\*\*$", self._eta_at(music_player, 1)
-        )
+    def test_it_is_a_discord_timestamp(self, music_player: MusicPlayer) -> None:
+        assert re.match(r"^\*\*<t:\d+:t>\*\*$", self._eta_at(music_player, 1))
 
     def test_uncertain_when_current_song_has_no_duration_secs(
         self, music_player: MusicPlayer
@@ -3741,7 +3721,7 @@ class TestEtaWalkTo:
                 duration=60,
             ),
         )
-        now_pst, walk = music_player._queue_eta_seed()
+        now, walk = music_player._queue_eta_seed()
         walk = advance_walk(walk, music_player.queue._items[0])
         expected_line = queue_row(
             QueueObject(
@@ -3751,13 +3731,68 @@ class TestEtaWalkTo:
                 duration=60,
             ),
             2,
-            now=now_pst,
+            now=now,
             walk=walk,
         )
         assert self._eta_at(music_player, 2) in expected_line
 
 
 # ── BuildNowPlayingEmbed ──────────────────────────────────────────────────────
+
+
+@pytest.mark.usefixtures("still_clock")
+class TestQueuedEta:
+    """The `-play --next` reply's start time: the ETA the song's queue row shows."""
+
+    def _queue_two(self, mp: MusicPlayer, author: MagicMock) -> QueueObject:
+        first = QueueObject(
+            webpage_url="https://yt.com/v=1", title="A", requester=author, duration=60
+        )
+        second = QueueObject(
+            webpage_url="https://yt.com/v=2", title="B", requester=author, duration=90
+        )
+        seed_queue(mp.queue, first, second)
+        return second
+
+    def test_it_is_the_eta_its_slot_earns(
+        self,
+        music_player: MusicPlayer,
+        mock_song: MagicMock,
+        mock_author: MagicMock,
+        still_clock: float,
+    ) -> None:
+        music_player.current_song = mock_song  # 210 s long, nothing played yet
+        item = self._queue_two(music_player, mock_author)
+        assert music_player.queued_eta(item) == f"**<t:{int(still_clock) + 270}:t>**"
+
+    def test_paused_it_has_none(
+        self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
+    ) -> None:
+        """Paused, the playing song's remaining time is not running down, so no
+        moment is the start."""
+        music_player.current_song = mock_song
+        mocked(music_player._guild.voice_client).is_paused.return_value = True
+        assert (
+            music_player.queued_eta(self._queue_two(music_player, mock_author)) is None
+        )
+
+    def test_with_nothing_playing_it_has_none(
+        self, music_player: MusicPlayer, mock_author: MagicMock
+    ) -> None:
+        music_player.current_song = None
+        assert (
+            music_player.queued_eta(self._queue_two(music_player, mock_author)) is None
+        )
+
+    def test_a_song_no_longer_queued_has_none(
+        self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
+    ) -> None:
+        music_player.current_song = mock_song
+        gone = QueueObject(
+            webpage_url="https://yt.com/v=1", title="A", requester=mock_author
+        )
+        self._queue_two(music_player, mock_author)
+        assert music_player.queued_eta(gone) is None
 
 
 class TestPlaylistFacts:
@@ -3804,9 +3839,10 @@ class TestPlaylistFacts:
             ahead=2, runtime=(600, False)
         ).split("\n")
         assert first == "Total Duration: **10m**  ·  Songs ahead: **2**"
-        now_pst, walk = music_player._eta_walk_to(3)
-        eta = now_pst + datetime.timedelta(seconds=walk.cumulative_secs)
-        assert second == f"Est. playing at {fmt_eta(eta, walk.uncertain)}"
+        now, walk = music_player._eta_walk_to(3)
+        assert second == (
+            f"Est. playing at {fmt_eta(now, walk.cumulative_secs, walk.uncertain)}"
+        )
         assert not second.startswith("Est. playing at ~")
 
     def test_a_lazy_track_ahead_makes_the_start_time_approximate(
@@ -3898,12 +3934,11 @@ class TestQueuedRows:
 
         first, second = _card_rows(music_player, tracks, ahead=1).split("\n")
 
-        now_pst, walk = music_player._eta_walk_to(2)
-        start = now_pst + datetime.timedelta(seconds=walk.cumulative_secs)
-        assert f"Est. playing at {fmt_eta(start, False)}" in first
+        now, walk = music_player._eta_walk_to(2)
+        start = walk.cumulative_secs
+        assert f"Est. playing at {fmt_eta(now, start, False)}" in first
         # Behind a Spotify length, which is an estimate.
-        later = start + datetime.timedelta(seconds=100)
-        assert f"Est. playing at {fmt_eta(later, True)}" in second
+        assert f"Est. playing at {fmt_eta(now, start + 100, True)}" in second
 
     def test_they_are_the_rows_queue_shows_for_the_same_tracks(
         self, music_player: MusicPlayer, mock_song: MagicMock
@@ -4127,7 +4162,7 @@ class TestBuildNowPlayingEmbed:
         embed = music_player._build_now_playing_embed(mock_song)
         requester_line = described(embed).split("\n")[-1]
         assert re.search(
-            r"Requester: \[.*\].*Estimated finish: \d{1,2}:\d{2} (AM|PM) P[SD]T$",
+            r"Requester: \[.*\].*Estimated finish: <t:\d+:t>$",
             requester_line,
         )
 
@@ -4189,9 +4224,8 @@ class TestBuildNowPlayingEmbed:
         embed = music_player._build_now_playing_embed(
             mock_song, position_override=210.0
         )
-        # Scoped to the bar line, not the whole description: that also carries
-        # "Estimated finish: <wall clock>", and fmt_duration(30) is "0:30" — a
-        # substring of "10:30 PM PST". Unscoped, this fails for two minutes a day.
+        # Scoped to the bar line, where the position renders: the rest of the
+        # description carries other times.
         bar_line = next(line for line in described(embed).splitlines() if "🔘" in line)
         assert fmt_duration(210) in bar_line
         assert fmt_duration(30) not in bar_line
@@ -4213,8 +4247,7 @@ class TestBuildNowPlayingEmbed:
         mock_song.start_offset = 60
         mock_song.elapsed_secs = 30.0
         embed = music_player._build_now_playing_embed(mock_song)
-        # Scoped to the bar line for the same reason as the position-override
-        # test: "0:30" is a substring of "10:30 PM PST".
+        # Scoped to the bar line, as in the position-override test.
         bar_line = next(line for line in described(embed).splitlines() if "🔘" in line)
         assert fmt_duration(90) in bar_line
         assert fmt_duration(30) not in bar_line
@@ -7808,8 +7841,8 @@ class TestFinalizeNowPlaying:
 
         message.edit.assert_awaited_once()
         embed = message.edit.call_args.kwargs["embeds"][0]
-        # Scoped to the bar line: the description also carries "Estimated finish:
-        # <wall clock>", and "3:04" is a substring of "3:04 AM PDT".
+        # Scoped to the bar line, where the position renders: the rest of the
+        # description carries other times.
         bar_line = next(line for line in described(embed).splitlines() if "🔘" in line)
         assert fmt_duration(210) in bar_line
         assert fmt_duration(184) not in bar_line
@@ -8553,7 +8586,7 @@ class TestBuildNextUpEmbed:
         embed = music_player._build_next_up_embed()
         assert embed is not None
         assert "Est. playing at" in described(embed)
-        assert re.search(r"\*\*\d{1,2}:\d{2} (AM|PM) P[SD]T\*\*", described(embed))
+        assert re.search(r"\*\*<t:\d+:t>\*\*", described(embed))
 
     def test_eta_matches_current_song_estimated_finish(
         self, music_player: MusicPlayer, mock_song: MagicMock
@@ -8927,11 +8960,8 @@ class TestQueueEntryCard:
 
         # Derived from the SEED, not from _eta_walk_to — an expectation computed
         # by the code under test moves with it and asserts nothing.
-        now_pst, seed = music_player._queue_eta_seed()
-        expected = fmt_eta(
-            now_pst + datetime.timedelta(seconds=seed.cumulative_secs + 1200),
-            seed.uncertain,
-        )
+        now, seed = music_player._queue_eta_seed()
+        expected = fmt_eta(now, seed.cumulative_secs + 1200, seed.uncertain)
         card = music_player.build_queued_song_embed(third)
 
         assert f"Est. playing at {expected}" in described(card)
@@ -14353,29 +14383,25 @@ class TestResumeEntryDisplay:
         assert "starts at `1:30`" in described(embed)
 
 
+@pytest.mark.usefixtures("still_clock")
 class TestEstimatedFinishUsesRemaining:
-    def test_offset_start_finishes_sooner(
-        self, music_player: MusicPlayer, live_song: MagicMock
-    ) -> None:
-        from src.musicplayer import _fmt_finish_time
+    """A Discord timestamp of what is left of the song, plain: a playing song's
+    remaining time is known, so no "~" and no bold."""
 
+    def test_offset_start_finishes_sooner(
+        self, music_player: MusicPlayer, live_song: MagicMock, still_clock: float
+    ) -> None:
         live_song.start_offset = 100  # 110s of the 210s song remain
-        before = _fmt_finish_time(110, music_player.timezone)
         embed = music_player._build_now_playing_embed(live_song)
-        after = _fmt_finish_time(110, music_player.timezone)
-        assert (before in described(embed)) or (after in described(embed))
+        assert f"Estimated finish: <t:{int(still_clock) + 110}:t>" in described(embed)
 
     def test_position_override_shrinks_remaining(
-        self, music_player: MusicPlayer, live_song: MagicMock
+        self, music_player: MusicPlayer, live_song: MagicMock, still_clock: float
     ) -> None:
-        from src.musicplayer import _fmt_finish_time
-
-        before = _fmt_finish_time(10, music_player.timezone)
         embed = music_player._build_now_playing_embed(
             live_song, position_override=200.0
         )
-        after = _fmt_finish_time(10, music_player.timezone)
-        assert (before in described(embed)) or (after in described(embed))
+        assert f"Estimated finish: <t:{int(still_clock) + 10}:t>" in described(embed)
 
 
 class TestHistorySkipMarker:
@@ -16295,28 +16321,30 @@ class TestRestoreOrdersAgainstSettingsWrites:
         assert music_player.volume == 0.8
         assert await store.read_config() == GuildConfig(volume=0.8)
 
-    async def test_a_timezone_write_after_the_read_survives_restore(
+    async def test_a_loudness_write_after_the_read_survives_restore(
         self, music_player: MusicPlayer, mock_ctx: MagicMock
     ) -> None:
         store = music_player.store
         assert store is not None
-        await store.set_timezone("Asia/Tokyo")
+        await store.update_config(GuildConfig(loudness=LoudnessMode.NORMALIZE.value))
         guild_settings = mock_ctx.cog.guild_settings
         real_snapshot = type(store).get_playback_snapshot
 
-        async def snapshot_then_zone(self_: object) -> object:
+        async def snapshot_then_loudness(self_: object) -> object:
             snapshot = await real_snapshot(self_)  # pyright: ignore[reportArgumentType]
             await guild_settings.write(
                 music_player._guild.id,
-                GuildConfig(timezone="Europe/London"),
+                GuildConfig(loudness=LoudnessMode.PEAK.value),
                 player=music_player,
             )
             return snapshot
 
-        with patch.object(type(store), "get_playback_snapshot", new=snapshot_then_zone):
+        with patch.object(
+            type(store), "get_playback_snapshot", new=snapshot_then_loudness
+        ):
             await music_player._restore_state()
 
-        assert music_player.timezone == ZoneInfo("Europe/London")
+        assert music_player.loudness is LoudnessMode.PEAK
 
     async def test_a_volume_reset_during_the_migrations_lock_wait_is_not_undone(
         self, music_player: MusicPlayer, fake_redis: aioredis.Redis, mock_ctx: MagicMock
@@ -16398,22 +16426,22 @@ class TestRestoreAdoptsAnUnsavedSetting:
         assert music_player.volume == 0.3
         assert await store.read_config() == GuildConfig(volume=0.8)
 
-    async def test_an_unsaved_zone_is_used_over_the_stored_one(
+    async def test_an_unsaved_loudness_is_used_over_the_stored_one(
         self, music_player: MusicPlayer, mock_ctx: MagicMock
     ) -> None:
         store = music_player.store
         assert store is not None
-        await store.set_timezone("Asia/Tokyo")
+        await store.update_config(GuildConfig(loudness=LoudnessMode.NORMALIZE.value))
         with patch.object(
-            GuildRedisStore, "set_timezone", new=AsyncMock(return_value=False)
+            GuildRedisStore, "update_config", new=AsyncMock(return_value=False)
         ):
             await mock_ctx.cog.guild_settings.write(
-                music_player._guild.id, GuildConfig(timezone="Europe/London")
+                music_player._guild.id, GuildConfig(loudness=LoudnessMode.PEAK.value)
             )
 
         await music_player._restore_state()
 
-        assert music_player.timezone == ZoneInfo("Europe/London")
+        assert music_player.loudness is LoudnessMode.PEAK
 
     async def test_without_redis_the_cached_values_still_apply(
         self,
@@ -16424,49 +16452,15 @@ class TestRestoreAdoptsAnUnsavedSetting:
     ) -> None:
         guild_settings = mock_ctx.cog.guild_settings
         await guild_settings.write(mock_guild.id, GuildConfig(volume=0.3))
-        await guild_settings.write(mock_guild.id, GuildConfig(timezone="Europe/London"))
+        await guild_settings.write(
+            mock_guild.id, GuildConfig(loudness=LoudnessMode.PEAK.value)
+        )
         player = MusicPlayer(mock_bot, mock_guild, mock_channel, mock_ctx.cog)
 
         await player._restore_state()
 
         assert player.volume == 0.3
-        assert player.timezone == ZoneInfo("Europe/London")
-
-
-class TestGuildTimezoneOnRestore:
-    """ETAs follow the guild's stored zone instead of a hardcoded Pacific."""
-
-    async def test_a_stored_zone_is_adopted(
-        self, music_player: MusicPlayer, fake_redis: aioredis.Redis
-    ) -> None:
-        assert music_player.store is not None
-        await music_player.store.set_timezone("Europe/London")
-        await music_player._restore_state()
-        assert music_player.timezone == ZoneInfo("Europe/London")
-
-    async def test_a_guild_with_no_zone_keeps_the_default(
-        self, music_player: MusicPlayer
-    ) -> None:
-        await music_player._restore_state()
-        assert music_player.timezone == ZoneInfo(DEFAULT_TIMEZONE)
-
-    async def test_an_unusable_stored_zone_degrades_to_the_default(
-        self, music_player: MusicPlayer
-    ) -> None:
-        """Rendering must not raise on a name the host's tz database lost."""
-        assert music_player.store is not None
-        await music_player.store.set_timezone("Mars/Olympus")
-        await music_player._restore_state()
-        assert music_player.timezone == ZoneInfo(DEFAULT_TIMEZONE)
-
-    async def test_the_eta_renders_in_the_guilds_zone(
-        self, music_player: MusicPlayer
-    ) -> None:
-        """End to end: the suffix is the zone's own abbreviation, so a London guild
-        is never quoted London time labelled PST."""
-        music_player.timezone = ZoneInfo("Europe/London")
-        rendered = _fmt_finish_time(90, music_player.timezone)
-        assert re.match(r"^\d{1,2}:\d{2} (AM|PM) (GMT|BST)$", rendered)
+        assert player.loudness is LoudnessMode.PEAK
 
 
 class TestRetiredFlag:
