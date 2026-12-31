@@ -102,7 +102,7 @@ event.
 A finding left open is a bug the check expects: it passes while the bug is there, and a
 different break that needs the same trigger first is filed under the same finding, so reread
 `--known` output after changing nearby code. A fixed finding's number is not reused; the next
-one is finding 6.
+one is finding 7.
 
 **Finding 5: a restart plays again a song that stopped before the loop waited on it.**
 Found 2026-12-28 at e4d3a0af, narrowed in 2.63.8. The start transaction parks the song in
@@ -119,6 +119,15 @@ song that is not playing and not owed its rest, and the loop had not reached
 the loop waited is a new break. A fix has to send the delete when the song stops, from the
 `after` callback, landing after this song's start transaction and before the next one's.
 
+**Finding 6: a restart plays again a song a command stopped, if the process dies before
+its end runs.** Found 2026-12-30 while adding `-jump`. `vc.stop()` leaves the park in place;
+it goes when the player thread calls `after` and the loop, woken, deletes it. A process
+death in between (one audio frame and a loop pass) re-queues the stopped song. `-skip` stops
+a song the same way and is not modelled, so only `-jump` reaches it here; `interject` does
+not, because its MULTI deletes the park before it stops the song. Trigger: `STOPPED_PARK`
+in `world.py`, set when the process dies while Redis parks the song `Voice.stop()` stopped
+and its end has not run. A fix deletes the park before the stop, as `interject` does.
+
 ## What it covers
 
 Last confirmed to describe the code at commit **b66d1ff1**.
@@ -132,15 +141,16 @@ Last confirmed to describe the code at commit **b66d1ff1**.
 | `src/util.py` | `cancel_task` |
 | `src/play_pipeline.py` | copied by hand into `COMMANDS` in `check.py`: the order in which `enqueue_single`, `enqueue_playlist` and `interject_flow` settle the prefetch, take the place lock and insert |
 | `src/commands/remove.py` | copied by hand into `COMMANDS`: `-remove <link>` scores its tier under the place lock (`PlayRegistry.between_puts`) and removes after releasing it; `--pos` removes without the lock |
+| `src/commands/jump.py` | copied by hand into `COMMANDS`: removes `1..N-1` with `through=N`, without the place lock, then `stop_if_live` on the song read before the removal unless #1 was starting |
 
 To see whether it needs another look:
 
 ```bash
-git log --oneline b66d1ff1..HEAD -- src/guild_queue.py src/musicplayer.py src/redis_client.py src/guild_state.py src/util.py src/play_pipeline.py src/commands/remove.py
+git log --oneline b66d1ff1..HEAD -- src/guild_queue.py src/musicplayer.py src/redis_client.py src/guild_state.py src/util.py src/play_pipeline.py src/commands/remove.py src/commands/jump.py
 ```
 
 The check runs the real code, so most changes need no edit here. Read those commits for a
-new wait, a new Redis command, or a changed order in `play_pipeline.py` or `commands/remove.py`. Move the commit
+new wait, a new Redis command, or a changed order in `play_pipeline.py`, `commands/remove.py` or `commands/jump.py`. Move the commit
 above forward only after you have done that and the check describes the new code. If it has
 fallen far behind, use `/maintain-formal-verification-skill`.
 

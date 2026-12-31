@@ -3776,6 +3776,35 @@ class TestRemovePositions:
         assert gq.display_items() == [items[0], items[2]]
         assert gq._cursor == 1
 
+    async def test_through_is_kept_and_clears_what_is_before_it(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """`-jump 3`: #1 and #2 go, and #3, the target, heads the queue."""
+        items = [_qobj(n, mock_author) for n in range(1, 5)]
+        await gq.put(items)
+
+        outcome = await gq.remove_positions([1, 2], through=3)
+
+        assert outcome.removed == items[:2]
+        assert outcome.target is items[2]
+        assert outcome.missing == ()
+        assert gq.display_items() == items[2:]
+
+    async def test_a_through_past_the_end_removes_nothing(
+        self, gq: GuildQueue, mock_author: MagicMock
+    ) -> None:
+        """Judged in the same state as what it clears: `-jump 4` on a queue a
+        concurrent removal shrank to three must not empty it and skip into nothing."""
+        items = [_qobj(n, mock_author) for n in range(1, 4)]
+        await gq.put(items)
+
+        outcome = await gq.remove_positions([1, 2, 3], through=4)
+
+        assert outcome.removed == []
+        assert outcome.missing == (4,)
+        assert outcome.size == 3
+        assert gq.display_items() == items
+
     async def test_a_position_past_the_end_removes_nothing(
         self, gq: GuildQueue, mock_author: MagicMock
     ) -> None:

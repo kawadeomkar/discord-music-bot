@@ -1218,9 +1218,12 @@ class MusicPlayer:
             return replace(outcome, blocked="playing")
         return outcome
 
-    async def queue_remove_positions(self, positions: Sequence[int]) -> RemoveOutcome:
-        """Remove whatever sits at these `-queue` positions when this runs. #1 held
-        by the prefetch is settled first, so the next song is removable.
+    async def queue_remove_positions(
+        self, positions: Sequence[int], *, through: Optional[int] = None
+    ) -> RemoveOutcome:
+        """Remove whatever sits at these `-queue` positions when this runs; `through`
+        is a position that must exist and stays (GuildQueue.remove_positions). #1
+        held by the prefetch is settled first, so the next song is removable.
 
         Nothing is settled for a removal that cannot happen: settling kills a
         completed prefetch's FFmpeg and re-resolves from scratch, and
@@ -1229,16 +1232,20 @@ class MusicPlayer:
         removal at all. The check runs in the mutex hold that remove_positions'
         own does, so the two agree."""
 
+        needed = (*positions, *(() if through is None else (through,)))
+
         def wants_head() -> bool:
             return (
                 1 in positions
-                and all(p <= self.queue.display_size() for p in positions)
+                and all(p <= self.queue.display_size() for p in needed)
                 and self._prefetch_task is not None
                 and self.queue.claimed_head() is not None
             )
 
         return await self._remove_from_queue(
-            lambda settle: self.queue.remove_positions(positions, settle=settle),
+            lambda settle: self.queue.remove_positions(
+                positions, settle=settle, through=through
+            ),
             wants_head=wants_head,
         )
 

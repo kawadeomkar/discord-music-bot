@@ -17,6 +17,16 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.0 — 2026-12-30
+
+**`-jump <position>` works.** It skips straight to the song at that position in
+`-queue`: the song playing and every queued song before that one are skipped and removed
+from the queue, the reply lists them, and that song plays now. `-jump 1` is the same as
+`-skip`. Until now the command only replied that it was in development.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.65.0 — 2026-12-30
 
 **Play times now show in each reader's own time zone.** "Est. playing at" in `-queue`

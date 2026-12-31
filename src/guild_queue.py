@@ -362,6 +362,8 @@ class RemoveOutcome:
     # positions past the end of the queue (which remove nothing at all).
     starting: tuple[int, ...] = ()
     missing: tuple[int, ...] = ()
+    # The item at remove_positions' `through`, read in the same hold.
+    target: Optional[QueueObject] = None
     # How long the queue was when `missing` was decided, under the mutex. The
     # reply quotes it rather than re-reading: between the removal and the send a
     # `-play` can land, and a size read after it would contradict the refusal.
@@ -775,16 +777,19 @@ class GuildQueue:
         positions: Sequence[int],
         *,
         settle: Callable[[], Awaitable[None]] = _nothing_to_settle,
+        through: Optional[int] = None,
     ) -> RemoveOutcome:
         """Remove the items at these 1-indexed display positions. Every position is
         read from the same state under the mutex, so removing one cannot shift
         another. A claimed position is kept and reported in `starting`; any
         position past the end removes nothing and is reported in `missing`.
-        `settle` runs under the mutex before the positions are read: see
-        _nothing_to_settle."""
+        `through` must exist too but is not removed: `-jump`'s target, judged in
+        the same state as what it clears. `settle` runs under the mutex before the
+        positions are read: see _nothing_to_settle."""
+        asked = {*positions, *(() if through is None else (through,))}
         async with self._mutex:
             await settle()
-            missing = tuple(sorted(p for p in set(positions) if p > len(self._items)))
+            missing = tuple(sorted(p for p in asked if p > len(self._items)))
             if missing:
                 return RemoveOutcome(
                     removed=[],
@@ -792,6 +797,7 @@ class GuildQueue:
                     missing=missing,
                     size=len(self._items),
                 )
+            target = None if through is None else self._items[through - 1]
             wanted = set(positions)
             starting = tuple(sorted(p for p in wanted if p <= self._cursor))
             picked = [
@@ -805,6 +811,7 @@ class GuildQueue:
             removed=[item for _, item in picked],
             positions=[pos for pos, _ in picked],
             starting=starting,
+            target=target,
         )
 
     async def _remove_picked(
