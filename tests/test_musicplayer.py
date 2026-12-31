@@ -42,7 +42,7 @@ from src.guild_state import (
     parse_queue_entry,
 )
 from src.redis_client import GuildRedisStore
-from src import config, musicplayer, wire
+from src import config, musicplayer, redis_client, wire
 from src.commands import restart as restart_cmd
 from src.queue_rows import EtaWalk, advance_walk, queue_row
 from src.musicplayer import (
@@ -15628,6 +15628,106 @@ class TestTheParkGoesWhenTheSongStops:
 
         assert outcome is not None and outcome.resume_position is None
         assert await _parked_title(music_player) == "Live Song"
+
+
+class TestACommandUnparksTheSongItStops:
+    """-skip, -jump and -restart stop the live song themselves. The loop deletes the
+    park only once the song's `after` runs, so each deletes it first, and a restart
+    in between cannot re-queue a song a command stopped."""
+
+    async def test_the_park_is_gone_once_the_song_is_stopped(
+        self, music_player: MusicPlayer, live_song: MagicMock, mock_vc: MagicMock
+    ) -> None:
+        music_player.current_song = live_song
+        await _park_live_song(music_player)
+
+        assert await music_player.stop_live(live_song, mock_vc)
+
+        mock_vc.stop.assert_called_once()
+        assert await _parked_title(music_player) is None
+
+    async def test_the_unpark_is_sent_once_and_before_the_stop(
+        self, music_player: MusicPlayer, live_song: MagicMock, mock_vc: MagicMock
+    ) -> None:
+        """One attempt: a re-send landing after the next song's start transaction
+        would delete that song's park."""
+        music_player.current_song = live_song
+        order: list[tuple[str, bool]] = []
+        real_clear = GuildRedisStore.clear_song_end_state
+
+        async def clear(store: GuildRedisStore) -> None:
+            order.append(("unpark", redis_client._SEND_ONCE.get()))
+            await real_clear(store)
+
+        mock_vc.stop.side_effect = lambda: order.append(("stop", False))
+        with patch.object(GuildRedisStore, "clear_song_end_state", clear):
+            await music_player.stop_live(live_song, mock_vc)
+
+        assert order == [("unpark", True), ("stop", False)]
+
+    async def test_a_song_already_stopped_is_neither_unparked_nor_stopped(
+        self, music_player: MusicPlayer, live_song: MagicMock, mock_vc: MagicMock
+    ) -> None:
+        """Whoever stopped it leaves the park to the loop, which deletes it when the
+        song's `after` runs."""
+        music_player.current_song = live_song
+        await _park_live_song(music_player)
+        music_player.note_deliberate_stop()
+
+        assert not await music_player.stop_live(live_song, mock_vc)
+
+        mock_vc.stop.assert_not_called()
+        assert await _parked_title(music_player) == "Live Song"
+
+    async def test_a_song_that_ends_during_the_unpark_is_not_stopped(
+        self, music_player: MusicPlayer, live_song: MagicMock, mock_vc: MagicMock
+    ) -> None:
+        """Its end let the loop move on, and stopping now would cut off the next
+        song."""
+        music_player.current_song = live_song
+        await _park_live_song(music_player)
+        real_clear = GuildRedisStore.clear_song_end_state
+
+        async def clear_while_the_song_ends(store: GuildRedisStore) -> None:
+            await real_clear(store)
+            music_player.play_next.set()
+
+        with patch.object(
+            GuildRedisStore, "clear_song_end_state", clear_while_the_song_ends
+        ):
+            assert not await music_player.stop_live(live_song, mock_vc)
+
+        mock_vc.stop.assert_not_called()
+
+    async def test_a_slow_unpark_does_not_hold_the_stop(
+        self, music_player: MusicPlayer, live_song: MagicMock, mock_vc: MagicMock
+    ) -> None:
+        """Past the bound the stop goes ahead, and the park waits for the loop."""
+        music_player.current_song = live_song
+        await _park_live_song(music_player)
+
+        async def never_answers(_store: GuildRedisStore) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(GuildRedisStore, "clear_song_end_state", never_answers),
+            patch.object(musicplayer, "_UNPARK_TIMEOUT_SECS", 0.01),
+        ):
+            async with asyncio.timeout(5):
+                assert await music_player.stop_live(live_song, mock_vc)
+
+        mock_vc.stop.assert_called_once()
+        assert await _parked_title(music_player) == "Live Song"
+
+    async def test_without_redis_the_stop_goes_straight_through(
+        self, music_player: MusicPlayer, live_song: MagicMock, mock_vc: MagicMock
+    ) -> None:
+        music_player.current_song = live_song
+        music_player.store = None
+
+        assert await music_player.stop_live(live_song, mock_vc)
+
+        mock_vc.stop.assert_called_once()
 
 
 class TestRestartAgainstTheRealLoop:

@@ -43,7 +43,7 @@ from src.guild_state import (
     NowPlayingData,
     SongQueueEntry,
 )
-from src.redis_client import GuildRedisStore
+from src.redis_client import GuildRedisStore, send_once
 from src.settings import WriteMode
 from src.telemetry import get_tracer
 from src.util import (
@@ -131,6 +131,10 @@ _IN_BAND_RESOLVE_TIMEOUT_SECS = 300.0
 # mutex. Past it the song plays unpersisted and the queue notes its mirror as
 # stale (GuildQueue.note_mirror_write).
 _START_WRITE_TIMEOUT = 5.0
+
+# Ceiling on the unpark a command sends before it stops the live song. Past it the
+# stop goes ahead and the loop deletes the park once the song's `after` runs.
+_UNPARK_TIMEOUT_SECS = 1.0
 
 # How often a playing song re-arms the TTL-managed guild keys. A song start
 # re-arms them too, so this matters only for one song longer than GUILD_TTL.
@@ -2297,6 +2301,30 @@ class MusicPlayer:
         self.note_deliberate_stop()
         vc.stop()
         return True
+
+    async def unpark_live(self, song: YTDL) -> None:
+        """Delete the park while `song` is still live, ahead of a command stopping
+        it: a restart re-queues whatever is parked, and the loop deletes the park
+        only after the song's `after` runs. Bounded by _UNPARK_TIMEOUT_SECS. See
+        docs/ARCHITECTURE.md#the-parked-song."""
+        if self.store is None or not self.still_live(song):
+            return
+        try:
+            async with asyncio.timeout(_UNPARK_TIMEOUT_SECS):
+                # One attempt: a re-send landing after the next song's start
+                # transaction would delete that song's park.
+                with send_once():
+                    await self.store.clear_song_end_state()
+        except TimeoutError:
+            log.warning(
+                f"unpark before a stop took over {_UNPARK_TIMEOUT_SECS}s in guild "
+                f"{self._guild.id}; the loop deletes the park when the song ends"
+            )
+
+    async def stop_live(self, song: YTDL, vc: discord.VoiceClient) -> bool:
+        """The stop a command issues: unpark_live, then stop_if_live."""
+        await self.unpark_live(song)
+        return self.stop_if_live(song, vc)
 
     def holds_prefetch(self, task: asyncio.Task[Optional[YTDL]]) -> bool:
         """Whether `task` is the one in the prefetch slot, the task loop() settles."""

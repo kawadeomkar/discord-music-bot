@@ -117,7 +117,7 @@ async def run(
     landed = f"**{echo(item_label(outcome.target))}**" if outcome.target else "it"
     # Only the song playing before the removal: one that ended during it already
     # let the next start, and stopping that would skip the target.
-    if mp.stop_if_live(current, vc):
+    if await mp.stop_live(current, vc):
         skipped = f"**{echo(current.title or '?')}**"
         skipped += f" and {dropped}" if removed else ""
         summary = f"⏭ Skipped {skipped} — {landed} plays now."

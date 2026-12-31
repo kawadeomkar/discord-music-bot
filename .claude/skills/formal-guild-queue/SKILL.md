@@ -108,25 +108,18 @@ one is finding 7.
 Found 2026-12-28 at e4d3a0af, narrowed in 2.63.8. The start transaction parks the song in
 the state hash, and `_restore_state` re-queues whatever is parked. Once the loop is in
 `play_next.wait()`, the song's end deletes the park before the loop's next wait outside the
-process, and `interject` deletes it in the MULTI that pushes the resume tail. But
+process, `interject` deletes it in the MULTI that pushes the resume tail, and `-skip`,
+`-jump` and `-restart` delete it before they stop the song (`unpark_live`). But
 `vc.play()` comes before the start transaction, and the loop awaits that transaction and
-the Now Playing post before it reaches `play_next.wait()`: a song that stops in between
-(a `-skip` while its card posts) stays parked until the loop gets there. It takes no
+the Now Playing post before it reaches `play_next.wait()`: a song that ends on its own in
+between (while its card posts), or that a command stops while its start transaction is
+still to land, stays parked until the loop gets there. It takes no
 command: the restored A starts, A ends while its card posts, the process dies, and A plays
 again. Trigger: `STALE_PARK` in `world.py`, set when the process dies while Redis parks a
 song that is not playing and not owed its rest, and the loop had not reached
 `play_next.wait()` for the last song it started (`World.waited`). The same stale park after
 the loop waited is a new break. A fix has to send the delete when the song stops, from the
 `after` callback, landing after this song's start transaction and before the next one's.
-
-**Finding 6: a restart plays again a song a command stopped, if the process dies before
-its end runs.** Found 2026-12-30 while adding `-jump`. `vc.stop()` leaves the park in place;
-it goes when the player thread calls `after` and the loop, woken, deletes it. A process
-death in between (one audio frame and a loop pass) re-queues the stopped song. `-skip` stops
-a song the same way and is not modelled, so only `-jump` reaches it here; `interject` does
-not, because its MULTI deletes the park before it stops the song. Trigger: `STOPPED_PARK`
-in `world.py`, set when the process dies while Redis parks the song `Voice.stop()` stopped
-and its end has not run. A fix deletes the park before the stop, as `interject` does.
 
 ## What it covers
 
@@ -135,13 +128,13 @@ Last confirmed to describe the code at commit **b66d1ff1**.
 | File | Covered |
 |---|---|
 | `src/guild_queue.py` | `GuildQueue` |
-| `src/musicplayer.py` | `start`, `_restore_state`, `loop`, `_prefetch_next_song`, `ensure_prefetch`, `settle_prefetch`, `_cancel_prefetch`, `_neutralize_prefetch`, `_restart_prefetch`, `_retire_failed_dequeue`, `interject`, `still_live`, `stop_if_live`, `removal_tier`, `_remove_from_queue`, and `queue_put`, `queue_put_next`, `queue_get`, `queue_clear`, `queue_shuffle`, `queue_remove`, `queue_remove_positions` |
+| `src/musicplayer.py` | `start`, `_restore_state`, `loop`, `_prefetch_next_song`, `ensure_prefetch`, `settle_prefetch`, `_cancel_prefetch`, `_neutralize_prefetch`, `_restart_prefetch`, `_retire_failed_dequeue`, `interject`, `still_live`, `stop_if_live`, `unpark_live`, `stop_live`, `removal_tier`, `_remove_from_queue`, and `queue_put`, `queue_put_next`, `queue_get`, `queue_clear`, `queue_shuffle`, `queue_remove`, `queue_remove_positions` |
 | `src/redis_client.py` | `_guild_op`, the `GuildRedisStore` methods that write the queue or park the playing song, `clear_song_end_state` and `get_playback_snapshot` |
 | `src/guild_state.py` | reading the parked song back: `GuildStateData.from_redis`, `crashed_position_at`, `SongQueueEntry.from_crashed_state` |
 | `src/util.py` | `cancel_task` |
 | `src/play_pipeline.py` | copied by hand into `COMMANDS` in `check.py`: the order in which `enqueue_single`, `enqueue_playlist` and `interject_flow` settle the prefetch, take the place lock and insert |
 | `src/commands/remove.py` | copied by hand into `COMMANDS`: `-remove <link>` scores its tier under the place lock (`PlayRegistry.between_puts`) and removes after releasing it; `--pos` removes without the lock |
-| `src/commands/jump.py` | copied by hand into `COMMANDS`: removes `1..N-1` with `through=N`, without the place lock, then `stop_if_live` on the song read before the removal unless #1 was starting |
+| `src/commands/jump.py` | copied by hand into `COMMANDS`: removes `1..N-1` with `through=N`, without the place lock, then `stop_live` on the song read before the removal unless #1 was starting |
 
 To see whether it needs another look:
 
@@ -219,8 +212,9 @@ Then check that it can still fail. In a scratch worktree, make one of these brea
   `_cancel_heartbeat_task()` (`"--only=the bot may die"`, about 15 seconds)
 - `interject`: change `unpark=resume is not None` to `unpark=False`
   (`"--only=the bot may die"`, about 20 seconds)
+- `stop_live`: delete `await self.unpark_live(song)` (`--only=-jump`, about 15 seconds)
 
-Only the restart scenarios reach the last five: every other scenario starts with the
+Only the restart scenarios reach the last six: every other scenario starts with the
 restore done, and no process dies.
 
 Two breaks it does not catch. Deleting `self._generation += 1` from `GuildQueue.clear`: in

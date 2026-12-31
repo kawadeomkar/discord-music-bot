@@ -93,13 +93,14 @@ async def remove_pos12(w: World) -> None:
 
 async def jump2(w: World) -> None:
     # As commands/jump.py drives it: no place lock; #1 removed with #2 judged in the
-    # same hold, then the song read before the removal stopped only while still live.
+    # same hold, then the song read before the removal unparked and stopped, only
+    # while still live.
     current = w.mp.current_song
     if current is None or w.mp.queue.display_size() < 2:
         return
     outcome = await w.mp.queue_remove_positions(range(1, 2), through=2)
     if not (outcome.missing or outcome.starting):
-        w.mp.stop_if_live(current, w.voice)
+        await w.mp.stop_live(current, w.voice)
 
 
 COMMANDS: dict[str, Callable[[World], Any]] = {
@@ -245,7 +246,6 @@ def broken(w: World) -> Optional[tuple[str, str]]:
 # it takes. A promise broken after that trigger is filed here and not reported as new.
 KNOWN: dict[str, tuple[str, int]] = {
     world.STALE_PARK: ("finding 5", 0),
-    world.STOPPED_PARK: ("finding 6", 1),
 }
 
 

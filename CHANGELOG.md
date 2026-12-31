@@ -17,6 +17,17 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.3 — 2026-12-31
+
+**A restart just after a skip no longer plays the skipped song again.** `-skip`, `-jump`
+and `-restart` stopped the playing song but left it recorded as playing until its end
+was processed, a moment later. A crash or deploy in that moment brought the skipped song
+back, and after a `-restart` played it twice. Each now clears that record before it
+stops the song. When Redis is slow to answer, the stop waits at most a second for it.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.66.2 — 2026-12-31
 
 **A link with a port plays.** `-play http://nas.lan:8096/…`, or any other link that names
