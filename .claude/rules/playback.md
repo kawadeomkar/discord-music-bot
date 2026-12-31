@@ -450,10 +450,11 @@ carry as an accepted ISSUE: with the lock released between them, a `put_front` s
 in that tick read a cursor of 0, LPUSHed ahead of the entry the pending LPOP was about to
 retire, and the LPOP ate the new song. Cost is one Redis round trip under the mutex per
 song start (p50 ~2.4ms, p99 ~5.4ms, measured against `redis:7-alpine` through Docker
-Desktop's published port), **bounded by `_START_WRITE_TIMEOUT` (5s)** — the pool sets no
-`socket_timeout`, so an unbounded write parks `-play`/`-clear`/`-shuffle`/`-remove` for
-that guild for as long as Redis stalls, measured past 20s against one that accepts and
-then stops answering. **It is the only write under the hold.** A start transaction that
+Desktop's published port), **bounded by `_START_WRITE_TIMEOUT` (5s)** — a stalled Redis
+holds the write for its connect and socket timeouts, 5s each, and parks
+`-play`/`-clear`/`-shuffle`/`-remove` for that guild meanwhile. It runs under
+`send_once()`, since a re-sent transaction would LPOP twice. **It is the only write under
+the hold.** A start transaction that
 does not land — timed out, swallowed by `@_guild_op`, or never dispatched because
 `vc.play()` raised after the settle — leaves the list one entry ahead of memory, and the
 loop reports that through `GuildQueue.note_mirror_write()` rather than repairing it in

@@ -1681,7 +1681,7 @@ Counted per distinct serialization, never `LREM … 0`: two enqueues of one song
 
 **No residual window against a concurrent mutation**: the loop settles its claim through `commit_dequeue()`, the async context manager that holds the bulk mutex across the caller's own store dispatch, so the in-memory settle and the start transaction's server-side LPOP land under one hold. This closed the window a separate commit-then-dispatch used to leave open, where a bulk mutation scheduled in that event-loop tick raced the LPOP server-side. A caller with no Redis write to make passes an empty body.
 
-The hold is bounded by `_START_WRITE_TIMEOUT` (5s, musicplayer.py). The pool sets no `socket_timeout`, so an unbounded write would park `-play`/`-clear`/`-shuffle`/`-remove` for that guild for as long as Redis stalls — measured past 20s against one that accepts and then stops answering. A `socket_timeout` on the pool would be the wrong lever: redis-py runs the whole `MULTI/EXEC` through `call_with_retry` and `retry_on_error` already lists `RedisTimeoutError`, so a read timeout would re-execute the transaction and LPOP twice. Cancellation is not retried, and redis-py disconnects the connection on `BaseException`, so nothing poisoned returns to the pool. The start transaction is the ONLY write under the hold: a second one through the same stalled pool would park the guild for the rest of the stall, which is what the bound exists to prevent.
+The hold is bounded by `_START_WRITE_TIMEOUT` (5s, musicplayer.py). Without it a stalled Redis would park `-play`/`-clear`/`-shuffle`/`-remove` for that guild for the write's connect and socket timeouts, 5s each. The transaction runs under `send_once()` ([Redis connection retry](#redis-connection-retry)): redis-py runs the whole `MULTI/EXEC` through `call_with_retry`, and a re-sent one whose first reply was lost would LPOP twice. Cancellation is not retried, and redis-py disconnects the connection on `BaseException`, so nothing poisoned returns to the pool. The start transaction is the ONLY write under the hold: a second one through the same stalled pool would park the guild for the rest of the stall, which is what the bound exists to prevent.
 
 **A start transaction that does not land leaves the list one entry ahead of memory, and the queue records that rather than repairing it in place.** `pop_queue_and_start_song` is `@_guild_op`-wrapped, so a Redis failure is swallowed and returns `False`; the timeout reaches the same conclusion, and so does a `vc.play()` that raises after the settle (the report is in a `finally`). In every case the in-memory settle already happened, so an LPOP at the next start would retire the wrong entry — replaying a song after a crash and recording it twice in `play_history`, forever. The loop tells the queue through `GuildQueue.note_mirror_write(landed, retired)`, and while `mirror_dirty` is set the next song start calls `rebuild_queue_and_start_song` — DEL + RPUSH from memory plus the state and snapshot HSETs in one MULTI — instead of the LPOP, so the song is parked over a correct list or nothing changed. Any `-clear`/`-shuffle`/`-remove` rebuild clears the flag in passing (the LREM shortcut is refused over a stale list, since LREM keeps whatever it does not name), and a further failure leaves it set. Cost under a persistently slow Redis is one bounded attempt per song start. A crash inside the window restores the song from its stale entry and replays it: a duplicate, never a loss — the state the list holds then is exactly what it held before the start, and restore already replays from it.
 
@@ -2229,8 +2229,8 @@ channel off every other request. What that costs is exactness in an estimate —
 sibling placing in between leaves the quoted time one song short, the same ±1
 `enqueue_depth()` already carries against a queue the loop keeps moving.
 
-`PLACE_TIMEOUT_SECS` exists because the pool sets no `socket_timeout`, so a Redis
-that accepts and then stalls has no bound of its own; it is outer to the lock, so a
+`PLACE_TIMEOUT_SECS` exists because a Redis that accepts and then stalls holds the
+write for its connect and socket timeouts, 5s each; it is outer to the lock, so a
 request parked behind a stalled sibling gives up on its own clock. It is 7s rather
 than 5s so that it outlives `_START_WRITE_TIMEOUT`, the 5s a song start may hold the
 queue mutex for against that same stall. Equal bounds expire together, and a placer
@@ -3331,6 +3331,30 @@ counting attempts against a real connect distinguishes them. Without an explicit
 `Retry`, redis-py also synthesises `Retry(NoBackoff(), 1)` for a non-empty
 `retry_on_error` — one immediate reattempt and no backoff.
 
+**A write that a re-send would apply twice is sent once.** The pool's `socket_timeout`
+is redis-py's own 5s default, written out, and the policy above re-sends a call whose
+reply timed out or whose connection dropped. Either can happen after the server
+applied the command. Measured against a real server through a proxy that delivers each
+command at once and holds the reply past the timeout: one `push_queue` left four copies
+in the list, and one whose second attempt answered in time reported success with two.
+
+`send_once()` sets a context variable for the task that enters it, and the pool's
+`Retry` reads it through its `is_retryable` hook, so a failed attempt inside the block
+is raised instead of re-sent. The six list writers run under it: `push_queue`,
+`push_queue_batch`, `push_queue_front`, `pop_queue`, `pop_queue_and_start_song` and
+`remove_queue_entries`. A failure reports not-landed, `GuildQueue` marks its mirror
+stale, and the next song start rebuilds the list. The flag also covers the connect and
+the health-check PING inside the block, so a write that finds a dead pooled connection
+fails instead of reconnecting, and the same rebuild repairs it.
+
+Three writers keep the retry:
+
+- **The rebuilds** restate the whole list, so a re-send lands the same list.
+- **`push_history`**: a re-sent push shows one play twice in `-history`, where a lost
+  one would drop it, and the outbox copy dedups on `play_history_dedup`.
+- **`acquire_recovery_lock`** checks a refusal against the key before believing it,
+  because a re-sent `SET NX` answers None to its own token.
+
 ### yt-dlp client strategy
 
 The bot names **no client of its own**: `_EXTRACTOR_ARGS` passes `default`, which is
@@ -4403,9 +4427,9 @@ reads anything else as unset wherever a `GuildConfig` is built, the legacy `:sta
 volume included. `MusicBot.guild_settings` (`GuildSettings`, `src/settings.py`) caches
 each guild's config and is the only writer of the key.
 
-- **Hot paths never await it.** They read synchronously (`peek`), because the Redis pool
-  has no `socket_timeout` and an awaited read against a stalled Redis would hang the
-  playback loop or a send. `TestHotPathsNeverAwaitSettings` fails an await on
+- **Hot paths never await it.** They read synchronously (`peek`), because an awaited
+  read against a stalled Redis holds for its socket timeout and the pool's retries,
+  and would stall the playback loop or a send for all of it. `TestHotPathsNeverAwaitSettings` fails an await on
   `guild_settings` in the hot-path modules, allowing exactly one: restore's SEED write.
 - **Three readers fill the cache.** A restoring player seeds it from the snapshot it
   already reads (`seed`); `on_ready` hydrates every guild before recovery

@@ -45,13 +45,15 @@ assumes it owns the server it is pointed at.
 import asyncio
 import os
 import warnings
+from urllib.parse import urlsplit
 from collections.abc import AsyncIterator, Iterator
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 import pytest
 import redis.asyncio as aioredis
 
 from redis.exceptions import OutOfMemoryError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from src.guild_state import (
     GuildConfig,
@@ -71,6 +73,7 @@ from src.redis_client import (
     BotConfigStore,
     GuildRedisStore,
     ack_outbox,
+    create_redis_pool,
     ensure_outbox_group,
     outbox_depth,
     outbox_pending_below,
@@ -1252,3 +1255,111 @@ class TestTheParkedSongBlob:
         assert ended[0] == "hashtable"
 
         print(f"\n{store.state_key()}: idle={idle} playing={playing} ended={ended}")
+
+
+class _LateReplyProxy:
+    """Passes each command to the server at once and holds the reply to a
+    queue write past the client's socket timeout: the write applies, and only
+    its reply is late. Yields a REDIS_URL for create_redis_pool()."""
+
+    _WRITES = (b"RPUSH", b"LPUSH", b"LPOP", b"LREM")
+    _HOLD = 0.6  # seconds, against the URL's socket_timeout of 0.3
+
+    def __init__(self, redis_url: str) -> None:
+        self._target = urlsplit(redis_url)
+        self._server: Optional[asyncio.Server] = None
+
+    async def _pump(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        late: asyncio.Event,
+        upstream: bool,
+    ) -> None:
+        try:
+            while data := await reader.read(65536):
+                if upstream and any(w in data.upper() for w in self._WRITES):
+                    late.set()
+                elif not upstream and late.is_set():
+                    late.clear()
+                    await asyncio.sleep(self._HOLD)
+                writer.write(data)
+                await writer.drain()
+        except OSError:
+            pass
+        finally:
+            writer.close()
+
+    async def _handle(
+        self, client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter
+    ) -> None:
+        server_r, server_w = await asyncio.open_connection(
+            self._target.hostname, self._target.port
+        )
+        late = asyncio.Event()
+        await asyncio.gather(
+            self._pump(client_r, server_w, late, upstream=True),
+            self._pump(server_r, client_w, late, upstream=False),
+        )
+
+    async def __aenter__(self) -> str:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        port = self._server.sockets[0].getsockname()[1]
+        return f"redis://127.0.0.1:{port}{self._target.path or '/0'}?socket_timeout=0.3"
+
+    async def __aexit__(self, *_exc: object) -> None:
+        assert self._server is not None
+        self._server.close()
+        await self._server.wait_closed()
+
+
+class TestALateReplyIsNotResent:
+    """What fakeredis cannot show: a write the server applied whose reply missed
+    the socket timeout. The pool re-sends a failed call, and every re-sent copy
+    applies too, so the queue's list writers run under send_once().
+    See docs/ARCHITECTURE.md#redis-connection-retry."""
+
+    @staticmethod
+    def _entry() -> SongQueueEntry:
+        return SongQueueEntry(
+            webpage_url="https://yt.com/v=1", title="S", requester_id=1
+        )
+
+    async def test_a_queue_write_lands_once_and_reports_not_landed(
+        self,
+        redis: aioredis.Redis,
+        redis_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with _LateReplyProxy(redis_url) as url:
+            monkeypatch.setenv("REDIS_URL", url)
+            pool = create_redis_pool()
+            store = GuildRedisStore(aioredis.Redis(connection_pool=pool), guild_id=1)
+            try:
+                assert await store.push_queue(self._entry()) is False
+                assert await redis.llen(store.queue_key()) == 1
+                await redis.rpush(store.queue_key(), self._entry().to_redis())
+                assert await store.remove_queue_entries([self._entry()]) == 0
+                assert await redis.llen(store.queue_key()) == 1
+            finally:
+                await pool.disconnect()
+
+    async def test_the_same_write_outside_send_once_lands_four_times(
+        self,
+        redis: aioredis.Redis,
+        redis_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The control: the pool's policy, unrestricted, sends the RPUSH four
+        times and the server applies each, so the single copy above is the
+        policy and not the proxy."""
+        async with _LateReplyProxy(redis_url) as url:
+            monkeypatch.setenv("REDIS_URL", url)
+            pool = create_redis_pool()
+            client = aioredis.Redis(connection_pool=pool)
+            try:
+                with pytest.raises(RedisTimeoutError):
+                    await client.rpush("queue", b"x")
+                assert await redis.llen("queue") == 4
+            finally:
+                await pool.disconnect()

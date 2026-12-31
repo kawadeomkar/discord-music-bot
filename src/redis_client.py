@@ -4,8 +4,16 @@ import asyncio
 import os
 import re
 import secrets
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import aclosing
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import aclosing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from typing import (
@@ -149,6 +157,31 @@ def _fmt_position(secs: float) -> str:
 
 # ── Connection lifecycle ──────────────────────────────────────────────────────
 
+# redis-py's own default, written out: a reply slower than this is a
+# RedisTimeoutError, which the pool's retry policy re-sends.
+_SOCKET_TIMEOUT = 5  # seconds
+
+# True inside send_once() for the task that entered it.
+_SEND_ONCE: ContextVar[bool] = ContextVar("redis_send_once", default=False)
+
+
+def _may_resend(_error: Exception) -> bool:
+    """The pool's is_retryable hook, consulted on each failed attempt."""
+    return not _SEND_ONCE.get()
+
+
+@contextmanager
+def send_once() -> Iterator[None]:
+    """Give each Redis call in the block one attempt, for a write a re-send
+    would apply twice (RPUSH, LPUSH, LPOP, LREM). The error that triggers a
+    retry can arrive after the server applied the command, so the call fails
+    instead. See docs/ARCHITECTURE.md#redis-connection-retry."""
+    token = _SEND_ONCE.set(True)
+    try:
+        yield
+    finally:
+        _SEND_ONCE.reset(token)
+
 
 def create_redis_pool() -> aioredis.ConnectionPool:
     """Create the application-wide connection pool. Call once at startup."""
@@ -157,6 +190,7 @@ def create_redis_pool() -> aioredis.ConnectionPool:
         max_connections=20,
         decode_responses=False,
         socket_keepalive=True,
+        socket_timeout=_SOCKET_TIMEOUT,
         health_check_interval=30,
         retry_on_timeout=True,
         # redis-py's OWN exception classes: `redis.exceptions.ConnectionError`
@@ -168,7 +202,7 @@ def create_redis_pool() -> aioredis.ConnectionPool:
         # restart. `redis.asyncio.retry.Retry`, not `redis.retry.Retry`: same
         # name and constructor, but only the async one awaits, and only attempt
         # counts tell them apart. docs/ARCHITECTURE.md#redis-connection-retry.
-        retry=Retry(ExponentialBackoff(), 3),
+        retry=Retry(ExponentialBackoff(), 3, is_retryable=_may_resend),
         socket_connect_timeout=5,
     )
 
@@ -857,6 +891,10 @@ class GuildRedisStore:
         pipe.persist(self.config_key())
 
     # Queue operations
+    #
+    # The list writers run under send_once(): a re-sent push, pop or LREM moves
+    # the list twice. A failure reports not-landed and the caller marks its
+    # mirror stale; the rebuilds restate the whole list, so they keep the retry.
 
     @_guild_op(default=False)
     async def push_queue(self, entry: SongQueueEntry) -> bool:
@@ -866,7 +904,8 @@ class GuildRedisStore:
         pipe = self.redis.pipeline()
         pipe.rpush(self.queue_key(), entry.to_redis())
         self._pipe_expire_all(pipe)
-        await pipe.execute()
+        with send_once():
+            await pipe.execute()
         return True
 
     @_guild_op(default=False)
@@ -879,7 +918,8 @@ class GuildRedisStore:
         pipe = self.redis.pipeline()
         pipe.rpush(self.queue_key(), *[e.to_redis() for e in entries])
         self._pipe_expire_all(pipe)
-        await pipe.execute()
+        with send_once():
+            await pipe.execute()
         return True
 
     @_guild_op(default=False)
@@ -899,7 +939,8 @@ class GuildRedisStore:
         if unpark:
             self._pipe_unpark(pipe)
         self._pipe_expire_all(pipe)
-        await pipe.execute()
+        with send_once():
+            await pipe.execute()
         return True
 
     @_guild_op(default=False)
@@ -909,7 +950,8 @@ class GuildRedisStore:
         False is what lets finish_failed_dequeue mark the mirror stale."""
         # At-most-once: LPOP has no ack, so a crash after this loses the song
         # from Redis. Accepted — the in-memory deque is the source of truth.
-        await self.redis.lpop(self.queue_key())
+        with send_once():
+            await self.redis.lpop(self.queue_key())
         return True
 
     def _now_playing_state_mapping(
@@ -978,7 +1020,8 @@ class GuildRedisStore:
         # A guild playing a long queue writes nothing else to this key, and the
         # state key it recovers alongside is re-armed every heartbeat.
         pipe.expire(self.queue_key(), GUILD_TTL)
-        await pipe.execute()
+        with send_once():
+            await pipe.execute()
         return True
 
     @_guild_op(default=False)
@@ -1061,7 +1104,8 @@ class GuildRedisStore:
             # redis-py's stub types `value` as str; its encoder takes bytes.
             pipe.lrem(self.queue_key(), count, blob)  # pyright: ignore[reportArgumentType]
         pipe.expire(self.queue_key(), GUILD_TTL)
-        replies = await pipe.execute()
+        with send_once():
+            replies = await pipe.execute()
         return sum(cast(list[int], replies[:-1]))  # the last reply is the EXPIRE
 
     # History operations
@@ -1542,13 +1586,14 @@ class GuildRedisStore:
         per-acquisition random token, so release can prove the lock it deletes
         is still the one this store acquired."""
         token = secrets.token_hex(16)
-        result = await self.redis.set(
-            self._recovery_lock_key(), token, nx=True, ex=self._RECOVERY_LOCK_TTL
-        )
-        if result is True:
-            self._recovery_lock_token = token
-            return True
-        return False
+        key = self._recovery_lock_key()
+        result = await self.redis.set(key, token, nx=True, ex=self._RECOVERY_LOCK_TTL)
+        # A SET re-sent after its first reply was lost answers None to our own
+        # token, so a refusal is checked against the key before it is believed.
+        if result is not True and await self.redis.get(key) != token.encode():
+            return False
+        self._recovery_lock_token = token
+        return True
 
     @_guild_op(default=None)
     async def release_recovery_lock(self) -> None:

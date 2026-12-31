@@ -380,8 +380,8 @@ class TestResumeCommand:
     async def test_reports_a_restore_that_has_not_landed_yet(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        """The pool sets no socket_timeout, so a stalled Redis leaves the restore
-        pending forever. Waiting it out is a command that never answers at all."""
+        """A stalled Redis holds the restore through every socket timeout and
+        retry. Waiting it out is a command that answers only after all of them."""
         mock_ctx.voice_client = None
         mp = self._cold_mp(discord.Embed(title="▶️ Resumed from queue"))
         mp.wait_for_restore = AsyncMock(return_value=False)

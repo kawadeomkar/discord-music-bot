@@ -47,7 +47,7 @@ from src.util import (
 log = get_logger(__name__)
 
 # Bound on a -play's place section: the wait for the guild's lock plus one Redis
-# round trip. The pool sets no socket_timeout, so this is the only bound on it.
+# round trip, which a stalled server holds for its connect and socket timeouts.
 # Above musicplayer._START_WRITE_TIMEOUT (5s), which a song start holds the queue
 # mutex for against the same stall: equal bounds expire together, so a request that
 # could have landed the moment the mutex freed reports a stall instead.

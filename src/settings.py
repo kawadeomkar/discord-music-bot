@@ -1352,9 +1352,9 @@ def allowed_text(spec: SettingSpec, *, now: bool = False) -> str:
 
 # ── Bot settings: the operator's overrides of config's accessors ─────────────
 
-# Every Redis call a settings path awaits runs under this. The pool has no
-# socket_timeout, so a Redis that accepts connections and then stops answering
-# would otherwise hold the caller for good.
+# Every Redis call a settings path awaits runs under this. A Redis that accepts
+# connections and then stops answering holds each call for its socket timeout
+# and the pool's retries, well past this.
 CONFIG_IO_TIMEOUT_SECS: Final[float] = 2.0
 
 # The bot specs stored in bot:{application_id}:config: every one but debug-default.

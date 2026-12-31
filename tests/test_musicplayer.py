@@ -5043,9 +5043,9 @@ class TestPlaybackGate:
     async def test_wait_for_restore_gives_up_at_its_timeout(
         self, music_player: MusicPlayer
     ) -> None:
-        """The pool sets no socket_timeout, so a Redis that accepts the connection
-        and then stalls never finishes the restore — an unbounded wait here is a
-        command that never answers."""
+        """A Redis that accepts the connection and then stalls holds the restore
+        through every socket timeout and retry — an unbounded wait here is a
+        command that answers only after all of them."""
         music_player._restore_complete.clear()
 
         assert await music_player.wait_for_restore(timeout=0.01) is False
@@ -9585,8 +9585,9 @@ class TestIdleTimeout:
     async def test_a_stalled_store_does_not_hold_the_loop_from_its_wait(
         self, music_player: MusicPlayer
     ) -> None:
-        """The pool has no socket_timeout. The setting comes from the cache, so a
-        Redis that accepts and never answers cannot keep the loop from its wait."""
+        """A stalled Redis holds each call for its socket timeout and the pool's
+        retries. The setting comes from the cache, so a Redis that accepts and
+        never answers cannot keep the loop from its wait."""
         music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).return_value = False
         reached = asyncio.Event()
@@ -11794,8 +11795,8 @@ class TestStreamRetry:
 
 
 async def _never_answers(*_args: Any, **_kwargs: Any) -> None:
-    """A store call that accepts and then never returns — what a stalled Redis
-    looks like on a pool that sets no socket_timeout."""
+    """A store call that accepts and then never returns: a stalled Redis at its
+    worst, with no socket timeout to end the call."""
     await asyncio.Event().wait()
 
 
@@ -12168,9 +12169,9 @@ class TestLoopAdditional:
     ) -> None:
         """A Redis that accepts and then stops answering must not park the guild.
 
-        EVERY list write stalls here, not just the LPOP: the pool sets no
-        socket_timeout, so the ceiling is the only thing between a song start and
-        -play/-clear/-shuffle/-remove queueing up behind it forever — and a repair
+        EVERY list write stalls here, not just the LPOP: the ceiling is what keeps
+        a song start from holding -play/-clear/-shuffle/-remove behind it for the
+        write's connect and socket timeouts, or forever here — and a repair
         attempted under the same mutex through the same pool would park them just
         the same. The song plays either way; the queue records the stale mirror
         and leaves the list alone, so a crash replays from the stale entry rather

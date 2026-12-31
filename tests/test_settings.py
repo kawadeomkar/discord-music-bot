@@ -2590,8 +2590,8 @@ def _awaits_reaching_guild_settings(tree: ast.AST) -> list[tuple[str, int]]:
 
 
 class TestHotPathsNeverAwaitSettings:
-    """The pool has no socket_timeout, so a hot path that awaited a settings read
-    would hang for as long as Redis stalls. Hot paths read synchronously."""
+    """A hot path that awaited a settings read would stall for the read's socket
+    timeout and the pool's retries. Hot paths read synchronously."""
 
     @pytest.mark.parametrize(
         "name",

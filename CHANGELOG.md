@@ -17,6 +17,20 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.1 — 2026-12-31
+
+**A slow or dropped Redis reply no longer doubles or loses a queued song.** When Redis
+answered a queue change late, or its connection dropped just after one, the bot sent the
+change again and Redis could apply both. The queue saved for a restart then held a song
+twice or was missing one, and nothing showed it until the bot restarted. Queue changes
+are now sent once. When the reply is lost the bot rewrites the saved queue at the next
+song start, as it already did for a change that failed outright. A restart that hit the
+same lost reply on its recovery lock skipped resuming that server, and now recognises
+the lock as its own.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.66.0 — 2026-12-30
 
 **`-jump <position>` works.** It skips straight to the song at that position in

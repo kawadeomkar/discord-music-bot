@@ -1003,9 +1003,9 @@ class TestAloneTimeoutSetting:
     async def test_the_bot_still_leaves_when_the_store_stalls(
         self, music_bot_with_redis: MusicBot, mock_guild: MagicMock
     ) -> None:
-        """The pool has no socket_timeout. The countdown's number comes from the
-        cache, so a Redis that accepts and never answers cannot keep the bot in
-        its channel."""
+        """A stalled Redis holds each call for its socket timeout and the pool's
+        retries. The countdown's number comes from the cache, so a Redis that
+        accepts and never answers cannot keep the bot in its channel."""
         cog = music_bot_with_redis
         mp = MagicMock()
         mp.home_channel = MagicMock(spec=discord.TextChannel)
