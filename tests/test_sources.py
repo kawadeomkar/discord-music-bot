@@ -1151,9 +1151,8 @@ class TestRoutingUnchanged:
             ("M.I.A.", _search("M.I.A.")),
             ("AC/DC", _search("AC/DC")),
             ("never gonna give you up", _search("never gonna give you up")),
-            # No `/` after the host, or a port before it: not a link.
+            # No `/` after the host: not a link.
             ("https://youtube.com", _search("https://youtube.com")),
-            ("https://example.com:8080/x", _search("https://example.com:8080/x")),
         ],
     )
     def test_route(self, text: str, expected: Route) -> None:
@@ -1304,6 +1303,44 @@ class TestDiscordWrappers:
         )
 
 
+class TestALinkMayNameAPort:
+    """A port sits between the host and the `/`. The host alone routes the link and
+    is what the archive records; the page id keeps the port, so two servers on one
+    host are two items."""
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("http://nas.lan:8096/a", _other("http://nas.lan:8096/a", "nas.lan")),
+            ("nas.lan:8096/a", _other("nas.lan:8096/a", "nas.lan")),
+            (
+                "https://Example.COM:8443/A",
+                _other("https://example.com:8443/A", "example.com"),
+            ),
+            (
+                "http://127.0.0.1:8080/x",
+                _other("http://127.0.0.1:8080/x", "127.0.0.1"),
+            ),
+            (
+                f"https://www.youtube.com:443/watch?v={_VIDEO}",
+                _youtube(f"https://www.youtube.com:443/watch?v={_VIDEO}"),
+            ),
+            # No digits, more than five, or no `/` after them: not a port.
+            ("https://example.com:/x", _search("https://example.com:/x")),
+            ("https://example.com:123456/x", _search("https://example.com:123456/x")),
+            ("https://example.com:8080", _search("https://example.com:8080")),
+            # An undotted host is no link, with a port or without one.
+            ("localhost:8080/x", _search("localhost:8080/x")),
+        ],
+    )
+    def test_route(self, text: str, expected: Route) -> None:
+        assert _route(text) == expected
+
+    def test_the_page_id_keeps_the_port(self) -> None:
+        assert parse_input("http://nas.lan:8096/a/").source_id == "nas.lan:8096/a"
+        assert parse_input("nas.lan:9000/a").source_id == "nas.lan:9000/a"
+
+
 class TestIsLink:
     @pytest.mark.parametrize(
         "text",
@@ -1315,6 +1352,8 @@ class TestIsLink:
             "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy",
             "www.youtube.com/watch?v=aBcDeF",
             f"open.spotify.com/track/{_TRACK}",
+            "http://nas.lan:8096/a",
+            "nas.lan:8096/a",
         ],
     )
     def test_links(self, text: str) -> None:
@@ -1329,6 +1368,8 @@ class TestIsLink:
             "ytsearch:never gonna give you up",
             f"https://youtu.be/{_VIDEO} live",
             "spotify:wrapped",
+            "localhost:8080/x",
+            "https://example.com:8080",
             "https://" + "a." * (LINK_MAX_CHARS // 2) + "com/",
             # A slash in a title is not a path: both of these are real searches.
             "AC/DC Back in Black",
@@ -1375,6 +1416,8 @@ class TestLinkParsingIsLinear:
             "-" * 3990,
             "spotify:user:" + "a" * 3977,
             "<" * 1995 + ">" * 1995,
+            "a.b:1" * (LINK_MAX_CHARS // 5),
+            "https://a.b:" + "1" * (LINK_MAX_CHARS - 12),
         ],
         ids=lambda token: f"{token[:8]}…x{len(token)}",
     )

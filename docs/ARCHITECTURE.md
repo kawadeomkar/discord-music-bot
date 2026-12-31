@@ -763,7 +763,7 @@ flowchart TD
     Input["Raw input string"]
     Unwrap["unquote, then strip Discord's wrappers\nand trailing punctuation"]
     IsURI{"spotify:kind:id URI?"}
-    IsLink{"one token, at most 2,048 chars,\nhttp(s) or dotted host, then /?"}
+    IsLink{"one token, at most 2,048 chars,\nhttp(s) or dotted host, optional :port, then /?"}
     Host{"host, lowercased"}
     IsPL{"playlist\n(list= param)?"}
     SPKind{"track or playlist,\nwith an id?"}
@@ -800,6 +800,10 @@ What counts as a link:
 - **Scheme and host.** `http`, `https`, or no scheme at all, then a dotted host followed by
   `/`. That keeps `will.i.am`, `Dr.Dre` and `98/99` searches. A token whose link does not
   start it (`listen:https://…`, `ftp://…`, `user@host`) is a search.
+- **Port.** One to five digits after the host (`http://nas.lan:8096/…`). The host alone
+  routes the link and is the archive's `query_source`; the page id keeps the port, so two
+  servers on one host are two items. A link to a server on your own network still needs its
+  host and port in `HOSTGUARD_ALLOW_HOSTS`.
 - **Wrappers.** `<link>` (Discord's embed suppression), `||link||`, `[text](link)`, a code
   span and parentheses come off, up to three deep, along with a sentence's trailing
   `.,!?;:`. The unwrap runs before the argument is split into words, because a masked
