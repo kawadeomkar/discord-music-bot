@@ -369,12 +369,13 @@ cmd_down() {
         for _ in $(seq 1 50); do pid_alive "$p" || break; sleep 0.1; done
     fi
     # Removes only this run's archive container: named vmb-pg-*, labelled with this run.
+    # -v takes the anonymous volume the image's VOLUME line gave it; rm alone keeps it.
     if [ -f "$inst/pg.container" ] && docker_ok; then
         p="$(cat "$inst/pg.container")"
         if [[ "$p" == vmb-pg-* ]] \
             && [ "$(docker container inspect -f '{{index .Config.Labels "vmb.run"}}' "$p" 2>/dev/null)" = "$(basename "$run")" ]; then
             docker logs "$p" > "$run/evidence/postgres.log" 2>&1 || true
-            docker rm -f "$p" >/dev/null && note "archive Postgres $p removed"
+            docker rm -f -v "$p" >/dev/null && note "archive Postgres $p removed, with its volume"
         fi
     fi
     [ -f "$inst/bot.log" ] && cp "$inst/bot.log" "$run/evidence/bot.log"

@@ -173,8 +173,9 @@ $V down      # SIGINT the bot (graceful close), kill leftovers WE started, stop 
 ```
 
 It stops only processes this run started, including ones a crashed bot orphaned, and never
-matches by name alone. An `--archive` run's container goes too, after its log is copied
-to `evidence/postgres.log`: only a `vmb-pg-*` container labelled with this run's id. It
+matches by name alone. An `--archive` run's container goes too, with its data volume,
+after its log is copied to `evidence/postgres.log`: only a `vmb-pg-*` container labelled
+with this run's id. It
 removes the instance dir and keeps `evidence/`. Close the Chrome
 tab you opened and leave the user's voice state alone. A bot that fails to start is torn
 down by `up` itself, and a run whose bot died is cleaned up by the next `up`.
