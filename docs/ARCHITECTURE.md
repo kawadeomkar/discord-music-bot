@@ -1905,7 +1905,11 @@ readers use, built by `_parked_song`:
 `from_crashed_state` is then `replace(state.current_song, ts=position, persisted=False)` —
 the entry, at the resume offset, with the LPOP already committed. `ts` is set there
 unconditionally, so a blob's own offset never reaches playback; the recovered position
-does. The entry carries the `thumbnail`, so a recovered head's queue row keeps its cover,
+does. The entry is a resume (`is_resume`) when that position is past the blob's own `ts`,
+where the song started: the song was heard, so it is announced as resuming, its rows
+read "resumes at", and like an interjection's tail it records its play even if its
+stream then fails, since the crashed process never recorded it. A crash before the first
+heartbeat leaves the position at the start, and the song comes back as a plain start. The entry carries the `thumbnail`, so a recovered head's queue row keeps its cover,
 and the card's ids, which reach two places: `_dispose_previous_np_card`, which deletes a
 card by them, and
 `play_history.message_id`/`channel_id` when `_flush_played` archives a head a removal

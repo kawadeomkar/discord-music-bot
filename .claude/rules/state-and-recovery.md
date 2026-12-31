@@ -127,7 +127,8 @@ on_ready (cold start / session loss; NOT WebSocket resume; skipped when redis is
                 last_position_secs (no clock read), capped at the snapshot's own
                 parked duration − 10s (EOF guard, no IO), rebuilt via
                 SongQueueEntry.from_crashed_state (persisted=False, interjected flag
-                preserved) → queue.restore_crashed at the FRONT; state cleared
+                preserved, is_resume set once the position is past the parked
+                ts) → queue.restore_crashed at the FRONT; state cleared
                 unconditionally so a failed re-queue can't loop every restart
               • restore_entries() for the pending queue, history.restore(), refresh_ttl()
               • finally: _restore_complete.set() — loop() blocks on this before its

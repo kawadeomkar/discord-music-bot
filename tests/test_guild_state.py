@@ -1928,6 +1928,7 @@ class TestFromCrashedState:
             duration=180,
             uploader="Chan",
             persisted=False,
+            is_resume=True,
         )
 
     def test_persisted_false_and_position_none_passthrough(self) -> None:
@@ -1946,7 +1947,8 @@ class TestFromCrashedState:
         """is_resume and start_paused are BEHAVIOUR, not attribution: without them a
         resume tail restarts as a fresh song — no resume announcement, the whole
         duration billed by _remaining_secs, the NP-card cleanup skipped, and a stack
-        parked while paused coming back playing."""
+        parked while paused coming back playing. Crashed at its own offset, before a
+        heartbeat: the tail's first 137 seconds were heard under the fragment."""
         state = GuildStateData(
             current_song=SongQueueEntry(
                 webpage_url="https://yt.com/v=tail",
@@ -1954,6 +1956,7 @@ class TestFromCrashedState:
                 is_resume=True,
                 start_paused=True,
                 requester_id=None,
+                ts=137,
             )
         )
 
@@ -1963,17 +1966,37 @@ class TestFromCrashedState:
         assert entry.is_resume is True
         assert entry.start_paused is True
 
-    def test_a_fresh_song_stays_fresh_after_a_crash(self) -> None:
-        # The other half: recovery must not INVENT the flag. Synthesizing it from
-        # ts > 0 is the open FIXME, and it moves user-visible wording.
+    @staticmethod
+    def _recovered(position: int | None, *, ts: int | None = None) -> SongQueueEntry:
         state = GuildStateData(
             current_song=SongQueueEntry(
-                webpage_url="https://x", title="T", requester_id=None
+                webpage_url="https://x", title="T", requester_id=None, ts=ts
             )
         )
-        entry = SongQueueEntry.from_crashed_state(state, position=42)
+        entry = SongQueueEntry.from_crashed_state(state, position=position)
         assert entry is not None
-        assert (entry.is_resume, entry.start_paused) == (False, False)
+        return entry
+
+    def test_a_song_heard_before_the_crash_comes_back_as_a_resume(self) -> None:
+        """It is announced as resuming, its rows read "resumes at", and it records
+        its play even if its stream then fails: the crashed process never did."""
+        entry = self._recovered(42)
+        assert (entry.is_resume, entry.start_paused) == (True, False)
+
+    def test_a_timestamped_song_is_a_resume_once_past_its_start(self) -> None:
+        assert self._recovered(95, ts=90).is_resume is True
+
+    @pytest.mark.parametrize(
+        ("position", "ts"),
+        [(90, 90), (0, None), (None, None), (None, 90), (80, 90)],
+    )
+    def test_a_song_not_heard_past_its_start_stays_fresh(
+        self, position: int | None, ts: int | None
+    ) -> None:
+        """The start transaction seeds the recorded position with the song's own
+        start, so a crash before the first heartbeat reads back exactly that. 80
+        under 90 is the caller's duration cap pulling the position back."""
+        assert self._recovered(position, ts=ts).is_resume is False
 
     def test_interjected_flag_survives_crash(self) -> None:
         # A crash mid-interjection must not demote the recovered song. Attribution

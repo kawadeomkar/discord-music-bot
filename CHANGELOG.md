@@ -17,6 +17,18 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.64.2 — 2026-12-30
+
+**A song cut off by a crash or a deploy now comes back as a resume.** When the bot
+restarts mid-song it plays the rest of that song first. It used to announce it as
+"Starting song at 2:17", as if someone had asked for that start time. It now says
+"⏮ Resuming **…** at `2:17`", the queue shows it as resuming, and its play is recorded in
+history even if its stream then fails, since it was heard before the crash. A song the
+crash caught before any of it played still starts as a plain song.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.64.0 — 2026-12-30
 
 **The bot no longer opens links that lead into its own network.** A link the bot does

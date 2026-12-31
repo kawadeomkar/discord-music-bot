@@ -3232,7 +3232,7 @@ class TestTheParkedBlob:
         # Recovery re-queues exactly what was playing, at the resume offset.
         assert SongQueueEntry.from_crashed_state(
             GuildStateData.from_redis(raw), position=42
-        ) == replace(current, ts=42, persisted=False)
+        ) == replace(current, ts=42, persisted=False, is_resume=True)
 
 
 class TestPopQueueAndStartSong:
