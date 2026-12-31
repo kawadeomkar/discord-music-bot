@@ -4057,9 +4057,9 @@ class TestTheSlowNoticeIsTheServers:
     async def test_the_notice_still_posts_when_the_store_stalls(
         self, music_bot_with_redis: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        """The pool has no socket_timeout. The delay comes from the cache, so a
-        Redis that accepts and never answers holds neither the request nor its
-        notice."""
+        """A stalled Redis holds each call for its socket timeout and the pool's
+        retries. The delay comes from the cache, so a Redis that accepts and never
+        answers holds neither the request nor its notice."""
         cog = music_bot_with_redis
         mock_ctx.voice_client = connected_vc(mock_ctx)
         cog.get_mp = MagicMock(return_value=mock_mp())

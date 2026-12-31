@@ -149,6 +149,134 @@ class TestCreateRedisPool:
         assert attempts == 4
 
 
+class _LostReplies:
+    """A pool from create_redis_pool() whose connections never open a socket:
+    every send is recorded, and every reply is lost the way a stalled read is.
+    Patched on the pool's own connection class, so the retry decision under
+    test is the one redis-py makes."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The retry count is what is asserted; waiting out the backoff is not.
+        monkeypatch.setattr(redis_client, "ExponentialBackoff", NoBackoff)
+        self.pool = create_redis_pool()
+        self.sent: list[bytes] = []
+        cls = self.pool.connection_class
+
+        async def send(_self: Any, command: Any, *_a: Any, **_k: Any) -> None:
+            parts = command if isinstance(command, list) else [command]
+            self.sent.append(b"".join(bytes(p) for p in parts))
+
+        async def lose(_self: Any, *_a: Any, **_k: Any) -> Any:
+            await asyncio.sleep(0)  # a real read yields, so concurrent calls interleave
+            raise RedisTimeoutError("Timeout reading from socket")
+
+        async def nothing(_self: Any, *_a: Any, **_k: Any) -> None:
+            return None
+
+        async def unread(_self: Any, *_a: Any, **_k: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(cls, "connect", nothing)
+        monkeypatch.setattr(cls, "disconnect", nothing)
+        monkeypatch.setattr(cls, "can_read", unread)
+        monkeypatch.setattr(cls, "send_packed_command", send)
+        monkeypatch.setattr(cls, "read_response", lose)
+        self.store = GuildRedisStore(aioredis.Redis(connection_pool=self.pool), 1)
+
+    def sends_of(self, command: bytes) -> int:
+        return sum(command in sent for sent in self.sent)
+
+
+def _queued(n: int = 1) -> SongQueueEntry:
+    return SongQueueEntry(
+        webpage_url=f"https://yt.com/v={n}", title=f"S{n}", requester_id=n
+    )
+
+
+class TestSendOnce:
+    """The pool retries a failed call three times, but a write whose reply was
+    lost may already have applied: re-sent, an RPUSH queues a song twice and an
+    LPOP retires the next song's entry. The list writers run under send_once(),
+    which gives them one attempt; everything else keeps the retry.
+    See docs/ARCHITECTURE.md#redis-connection-retry."""
+
+    def test_socket_timeout_is_set_explicitly(self) -> None:
+        conn = create_redis_pool().make_connection()
+        assert conn.socket_timeout == redis_client._SOCKET_TIMEOUT == 5
+
+    def test_the_flag_holds_only_inside_the_block(self) -> None:
+        error = RedisTimeoutError("lost")
+        assert redis_client._may_resend(error) is True
+        with redis_client.send_once():
+            assert redis_client._may_resend(error) is False
+        assert redis_client._may_resend(error) is True
+
+    def test_the_flag_is_reset_when_the_block_raises(self) -> None:
+        with pytest.raises(RedisTimeoutError), redis_client.send_once():
+            raise RedisTimeoutError("lost")
+        assert redis_client._may_resend(RedisTimeoutError("lost")) is True
+
+    @pytest.mark.parametrize(
+        ("method", "args", "command", "not_landed"),
+        [
+            ("push_queue", (_queued(),), b"RPUSH", False),
+            ("push_queue_batch", ([_queued()],), b"RPUSH", False),
+            ("push_queue_front", ([_queued()],), b"LPUSH", False),
+            ("pop_queue", (), b"LPOP", False),
+            ("pop_queue_and_start_song", (_queued(), 1000.0), b"LPOP", False),
+            ("remove_queue_entries", ([_queued()],), b"LREM", 0),
+        ],
+    )
+    async def test_a_list_writer_is_sent_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        args: tuple[Any, ...],
+        command: bytes,
+        not_landed: object,
+    ) -> None:
+        lost = _LostReplies(monkeypatch)
+        assert await getattr(lost.store, method)(*args) == not_landed
+        assert lost.sends_of(command) == 1
+
+    @pytest.mark.parametrize(
+        ("method", "args", "command"),
+        [
+            ("get_guild_state", (), b"HGETALL"),
+            ("rebuild_queue", ([_queued()],), b"RPUSH"),
+            (
+                "rebuild_queue_and_start_song",
+                (_queued(), [_queued(2)], 1000.0),
+                b"RPUSH",
+            ),
+            ("heartbeat", (12.0, 1000.0), b"HSET"),
+        ],
+    )
+    async def test_an_idempotent_call_keeps_its_retries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        args: tuple[Any, ...],
+        command: bytes,
+    ) -> None:
+        """The control: the same lost reply is sent four times here, so the
+        harness counts retries and the split is real. A rebuild restates the
+        whole list, so sending it again lands the same list."""
+        lost = _LostReplies(monkeypatch)
+        await getattr(lost.store, method)(*args)
+        assert lost.sends_of(command) == 4
+
+    async def test_a_concurrent_call_outside_the_block_keeps_its_retries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The flag belongs to the task that entered the block, so a read
+        sharing the pool while a write runs under it is still retried."""
+        lost = _LostReplies(monkeypatch)
+        await asyncio.gather(lost.store.pop_queue(), lost.store.get_guild_state())
+        assert lost.sends_of(b"LPOP") == 1
+        assert lost.sends_of(b"HGETALL") == 4
+
+
 class TestGetRedis:
     def test_returns_redis_client(self) -> None:
         pool = create_redis_pool()
@@ -2953,6 +3081,22 @@ class TestRecoveryLock:
     ) -> None:
         result = await broken_store.acquire_recovery_lock()
         assert result is False
+
+    async def test_acquire_owns_a_lock_whose_first_reply_was_lost(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        """The pool re-sends SET NX after a lost reply; when the first send
+        applied, the second answers None against our own token. Believing it
+        would skip this guild's restore with nobody else running one."""
+        applied = fake_redis.set
+
+        async def apply_then_refuse(*args: Any, **kwargs: Any) -> None:
+            await applied(*args, **kwargs)
+
+        with patch.object(fake_redis, "set", new=apply_then_refuse):
+            assert await store.acquire_recovery_lock() is True
+        await store.release_recovery_lock()
+        assert await fake_redis.exists(store._recovery_lock_key()) == 0
 
     async def test_release_deletes_a_lock_this_store_acquired(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis

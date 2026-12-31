@@ -128,8 +128,8 @@ _PLAYBACK_GATE_TIMEOUT = DEFAULT_IDLE_TIMEOUT_SECS
 _IN_BAND_RESOLVE_TIMEOUT_SECS = 300.0
 
 # Ceiling on the start transaction, the one Redis write under the queue's bulk
-# mutex; the pool sets no socket_timeout. Past it the song plays unpersisted and
-# the queue notes its mirror as stale (GuildQueue.note_mirror_write).
+# mutex. Past it the song plays unpersisted and the queue notes its mirror as
+# stale (GuildQueue.note_mirror_write).
 _START_WRITE_TIMEOUT = 5.0
 
 # How often a playing song re-arms the TTL-managed guild keys. A song start
@@ -137,8 +137,8 @@ _START_WRITE_TIMEOUT = 5.0
 _TTL_REARM_SECS = 3600.0
 
 # How long a command waits for wait_for_restore() before giving up and saying so.
-# Bounded because the pool sets no socket_timeout, so a server that accepts the
-# connection then stalls would hang the command outright.
+# Bounded because a server that accepts the connection then stalls holds each
+# restore read for its socket timeout and the pool's retries.
 RESTORE_WAIT_SECS = 5.0
 
 # How long a warm -play waits for its restore before reading the ask-time queue

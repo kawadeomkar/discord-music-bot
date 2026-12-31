@@ -405,7 +405,7 @@ async def _resolve_and_place(
 
         # Every placement waits: put_front LPUSHes the list restore_entries
         # replays in memory, and a put() before the replay lands ahead of entries
-        # Redis lists behind it. Bounded — the pool sets no socket_timeout.
+        # Redis lists behind it. Bounded, since a stalled Redis holds the restore.
         if not await mp.wait_for_restore(timeout=RESTORE_WAIT_SECS):
             # Cold start ONLY: abandon_cold_start cancels tasks and
             # disconnects, which on a warm player stops the music mid-song.

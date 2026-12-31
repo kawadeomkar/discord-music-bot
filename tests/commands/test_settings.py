@@ -696,8 +696,8 @@ class TestReplies:
         settings_ctx: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The pool has no socket_timeout: without the bound, a Redis that accepts
-        and never answers would hold the command, and its reply, for good."""
+        """Without the bound, a Redis that accepts and never answers would hold
+        the command, and its reply, for its socket timeout and the pool's retries."""
         monkeypatch.setattr("src.settings.CONFIG_IO_TIMEOUT_SECS", 0.05)
         never = asyncio.Event()
 

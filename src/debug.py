@@ -80,9 +80,9 @@ _PROCESS_START = time.time()
 # The CPU sampling window; also the loop-lag measurement, so the two share one wait.
 _CPU_WINDOW_SECS = 0.5
 _GIT_PROBE_TIMEOUT_SECS = 2.0
-# Bound on the whole Redis probe, window included: the pool sets no
-# socket_timeout, so a server that accepts the socket and never answers would
-# otherwise run to the dashboard deadline.
+# Bound on the whole Redis probe, window included: a server that accepts the
+# socket and never answers holds each read for its socket timeout and the pool's
+# retries, which would otherwise run to the dashboard deadline.
 _REDIS_PROBE_TIMEOUT_SECS = _CPU_WINDOW_SECS + 3.0
 # Postgres samples over a longer window: pg_stat_database flushes a backend's
 # stats at transaction end and at most about once a second, so a shorter delta
@@ -1528,8 +1528,8 @@ async def _runtime_blocks(tasks: int) -> dict[str, list[str]]:
 async def _redis_blocks(inputs: DebugInputs) -> dict[str, list[str]]:
     """Redis and Checks from one probe: Checks reads the same post-window
     snapshot the Redis rates are computed from, so the two blocks cannot
-    disagree about the same instant. Bounded explicitly — the pool sets no
-    socket_timeout — and failing here costs these two blocks and nothing else."""
+    disagree about the same instant. Bounded by _REDIS_PROBE_TIMEOUT_SECS, and
+    failing here costs these two blocks and nothing else."""
     async with asyncio.timeout(_REDIS_PROBE_TIMEOUT_SECS):
         redis_before = await read_redis_sample(inputs.redis)
         await asyncio.sleep(_CPU_WINDOW_SECS)

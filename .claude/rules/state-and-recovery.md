@@ -173,8 +173,8 @@ raise or not, so it cannot park forever.
 
 **Five** call sites wait on the restore before touching the queue, bounded by
 `RESTORE_WAIT_SECS` (musicplayer.py): `-play` (one site, covering warm and cold),
-`-resume`, `-shuffle`, `-clear` and `-remove`. The pool sets `socket_connect_timeout` but no `socket_timeout`,
-so a Redis that accepts the connection and then stalls would hang the command outright.
+`-resume`, `-shuffle`, `-clear` and `-remove`. A Redis that accepts the connection and then
+stalls holds each restore read for its socket timeout and the pool's retries.
 The two cold-start paths must not **insert** against an unread snapshot — `-play`
 front-inserting there double-queues the song — and the other three must not **rebuild**
 the mirror from a deque the restore has not filled, which deletes the saved queue
