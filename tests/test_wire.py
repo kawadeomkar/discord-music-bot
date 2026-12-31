@@ -175,5 +175,5 @@ def test_sort_keys_orders_nested_objects() -> None:
 def test_discord_py_runs_on_the_stdlib_codec() -> None:
     """discord.py encodes gateway traffic with orjson whenever it is importable.
     A failure means a dependency brought it back, or this venv predates its
-    removal: `poetry sync --with test,lint,dev --extras charts`."""
+    removal: `poetry sync --with test,lint,dev,mutation --extras charts`."""
     assert not discord.utils.HAS_ORJSON

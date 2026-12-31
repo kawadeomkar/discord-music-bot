@@ -77,7 +77,8 @@ VENV_BIN := if env('VIRTUAL_ENV', '') != '' { env('VIRTUAL_ENV', '') / "bin" } e
 # hooks. Flip the default here and those pins are what keep them from silently moving
 # into Docker.
 #
-# Mount src/ and tests/ as SUBDIRECTORIES, never the repo root. The image keeps its
+# Mount src/, tests/ and scripts/ (which tests import and ruff checks) as SUBDIRECTORIES,
+# never the repo root. The image keeps its
 # virtualenv at /app/.venv and puts it on PATH, so mounting over /app would shadow the
 # venv and every tool below would vanish. pyproject.toml is mounted read-only so
 # ruff/pytest/pyright read the working tree's config rather than the copy baked into
@@ -87,7 +88,7 @@ VENV_BIN := if env('VIRTUAL_ENV', '') != '' { env('VIRTUAL_ENV', '') / "bin" } e
 # only, a schema change passes `just test` and fails `DOCKER=1 just test`
 # against the stale copy — and dep_hash() covers only poetry.lock/pyproject.toml,
 # so no rebuild is triggered to explain it.
-DOCKER_MOUNTS := '-v "' + REPO + '/src:/app/src" -v "' + REPO + '/tests:/app/tests" -v "' + REPO + '/migrations:/app/migrations:ro" -v "' + REPO + '/pyproject.toml:/app/pyproject.toml:ro"'
+DOCKER_MOUNTS := '-v "' + REPO + '/src:/app/src" -v "' + REPO + '/tests:/app/tests" -v "' + REPO + '/scripts:/app/scripts" -v "' + REPO + '/migrations:/app/migrations:ro" -v "' + REPO + '/pyproject.toml:/app/pyproject.toml:ro"'
 
 # Two run modes, and the difference is not cosmetic:
 #
@@ -142,10 +143,10 @@ default:
 
 # ── Setup ────────────────────────────────────────────────────────────────────
 
-# Create the venv with main + test + lint + dev dependencies
+# Create the venv with main + test + lint + dev + mutation dependencies
 [group('setup')]
 install:
-    poetry install --with test,lint,dev --extras charts
+    poetry install --with test,lint,dev,mutation --extras charts
 
 # Install the git hooks (ruff on commit, `just check` on push)
 [group('setup')]
@@ -355,6 +356,17 @@ test-ffmpeg *ARGS: _venv_pytest
     command -v ffmpeg >/dev/null || { echo "ffmpeg not on PATH — this tier spawns the real binary." >&2; exit 1; }
     RUN_FFMPEG_TESTS=1 {{ PYTEST_NATIVE }} -p no:xdist -m ffmpeg --no-cov --tb=short -q "$@"
 
+# Mutation testing for one src module with cosmic-ray (the venv's `mutation` group)
+#
+# Each mutant runs in a worker's copy of the working tree, never in the checkout. The
+# recipe starts its own workers and stops them, with their test runs, when it ends or
+# is interrupted. MUTATE_WORKERS overrides the worker count. Not part of `check`: a
+# module takes minutes. Reading the results: .claude/rules/testing.md.
+[doc('Mutation-test one src module with cosmic-ray (slow; venv only)')]
+[group('check')]
+mutate PATH *ARGS: _venv_pytest
+    {{ quote(VENV_BIN / 'python') }} -m scripts.mutate "$@"
+
 # Check this file's own formatting (~0.01s)
 [group('check')]
 fmt-justfile:
@@ -406,7 +418,7 @@ pins:
         check_extra "the Dockerfile test stage" Dockerfile \
             "poetry install --only=main,test,lint --extras=$want_extra "
         check_extra "just install" justfile \
-            "poetry install --with test,lint,dev --extras $want_extra\$"
+            "poetry install --with test,lint,dev,mutation --extras $want_extra\$"
     fi
 
     just_image="$(sed -n 's/^IMAGE := "\(.*\)"$/\1/p' justfile)"

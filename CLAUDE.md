@@ -124,7 +124,7 @@ All dev commands go through `just` (must be installed system-wide, not only in t
 the pre-push hook depends on it). Run `just` alone to list recipes.
 
 ```bash
-just install        # venv with main + test + lint + dev groups (contributors)
+just install        # venv with main + test + lint + dev + mutation groups (contributors)
 just hooks          # install pre-commit (fast) + pre-push (just check) git hooks
 just hooks-run      # run every hook over every file, not just staged ones
 just hooks-update   # bump pinned hook revs in .pre-commit-config.yaml

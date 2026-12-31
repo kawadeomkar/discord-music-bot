@@ -2,6 +2,7 @@
 paths:
   - "tests/**"
   - "pyproject.toml"
+  - "scripts/mutate.py"
 ---
 
 # Testing: layout, the seams the suite installs, and the two opt-in tiers
@@ -152,3 +153,36 @@ stays serial because worker startup (~4s flat) cannot amortize over a narrow
 selection, and because execnet does not forward worker stdout — `-s` is silently
 swallowed under `-n` and `--pdb` disables it. `just test tests/` is the escape hatch:
 the whole suite, serially, to reproduce a parallel-only failure.
+
+## Mutation testing: `just mutate`
+
+`just mutate src/<module>.py` runs cosmic-ray against one module and reports the
+mutants the tests still pass on. cosmic-ray comes from the optional `mutation` group:
+`just install` takes it, and no CI job or image installs it. It runs on the venv
+under either `DOCKER` value. It is not a merge gate: one module takes minutes
+(`guild_queue.py`: 807 mutants, 177 s on 12 workers of an 18-core Mac, and 6 to 10
+minutes while other work holds most of its cores).
+
+- **What runs.** First an unmutated baseline, which must pass. Then, for each
+  mutant, the module's mirror (`tests/<same dir>/test_<stem>.py`), serially with
+  `-x` and `--no-cov`. Extra arguments are appended to that pytest command:
+  `just mutate src/guild_queue.py tests/test_musicplayer.py` widens it. A narrow run
+  overcounts survivors. When 189 survivors from `guild_queue.py`, `queue_rows.py` and
+  `wire.py` were rerun against the wider set of tests that use those modules, 66 died.
+- **Where it runs.** Each mutant is applied in a worker's copy of the working tree,
+  uncommitted edits included, never in the checkout. The recipe starts its workers
+  and stops them, with every test run they started, when it ends or is interrupted.
+  `MUTATE_WORKERS` sets the count (default: two thirds of the cores). Each mutant
+  gets ten baseline durations, 30 s at least: the baseline runs alone and the
+  mutants run on most cores at once. A run past that counts as killed, because a
+  mutant that deletes an `asyncio.timeout()` guard hangs its test. The summary lists
+  timed-out mutants by line, so a slow survivor can be spotted.
+  While a run lasts, each worker listens on a 127.0.0.1 port without authentication
+  and runs the test command a request names: don't run it on a shared host.
+- **Reading the results.** `mutants/<module>/report.txt` holds each survivor's
+  diff, and the summary lists survivors by source line. Each run replaces the
+  previous run's directory; `session.sqlite` is there to query. A survivor is either
+  a gap, where behavior changes and no test notices, or equivalent, where nothing
+  observable changes. One example is `def dumps(value, *, sort_keys=False)` becoming
+  `def dumps(value, /, sort_keys=False)`: every caller passes `sort_keys` by keyword.
+  Explain an equivalent survivor; don't write a test for it.

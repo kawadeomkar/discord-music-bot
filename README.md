@@ -325,7 +325,7 @@ test image can do neither. They need `just install` as well as Docker.
 
 | Recipe | Does |
 |---|---|
-| `just install` | Create the venv with main + test + lint + dev dependencies |
+| `just install` | Create the venv with main + test + lint + dev + mutation dependencies |
 | `just setup` | Create or refresh `.env` with a generated Postgres password (wraps `./setup_env.sh`) |
 | `just services` | Start the backing services `just run` needs — Postgres included only when the archive is enabled |
 | `just hooks` | Install the git hooks (see [Git hooks](#git-hooks)) |

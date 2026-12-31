@@ -1,5 +1,5 @@
 [tool.poetry]
-version = "2.66.5"
+version = "2.66.6"
 requires-poetry = '>=2.0'
 
 packages = [
@@ -39,7 +39,7 @@ asyncpg = ">=0.32.0"
 # rather than a hard dep. See docs/ARCHITECTURE.md#the-charts-extra.
 matplotlib = { version = "^3.11", optional = true }
 
-# The three groups below are optional, which is what makes `--with` mean anything.
+# The groups below are optional, which is what makes `--with` mean anything.
 # Poetry installs every NON-optional group by default and `--with` is documented as
 # "the optional dependency groups to include" — so while these were non-optional,
 # `just install`'s `--with test,lint,dev` selected nothing that a bare `poetry install`
@@ -140,6 +140,15 @@ optional = true
 # contributors install `just` system-wide (see README), which is also what makes the
 # pre-push hook work. Keep this >= the justfile's `set minimum-version`.
 rust-just = "1.59.0"
+
+[tool.poetry.group.mutation]
+optional = true
+
+[tool.poetry.group.mutation.dependencies]
+# `just mutate`'s engine, in its own group so only `just install` gets it: no CI job
+# or image installs it. Pinned exactly: 8.10.0 declares Python only up to 3.13 and is
+# the release measured working on 3.14 here. See .claude/rules/testing.md.
+cosmic-ray = "8.10.0"
 
 [tool.pyright]
 # The single source of truth for pyright, read by both CI and Pylance. Settings
