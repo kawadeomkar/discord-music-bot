@@ -173,9 +173,10 @@ def _may_resend(_error: Exception) -> bool:
 @contextmanager
 def send_once() -> Iterator[None]:
     """Give each Redis call in the block one attempt, for a write a re-send
-    would apply twice (RPUSH, LPUSH, LPOP, LREM). The error that triggers a
-    retry can arrive after the server applied the command, so the call fails
-    instead. See docs/ARCHITECTURE.md#redis-connection-retry."""
+    would apply twice (RPUSH, LPUSH, LPOP, LREM) or too late (the unpark ahead
+    of a stop). The error that triggers a retry can arrive after the server
+    applied the command, so the call fails instead. See
+    docs/ARCHITECTURE.md#redis-connection-retry."""
     token = _SEND_ONCE.set(True)
     try:
         yield

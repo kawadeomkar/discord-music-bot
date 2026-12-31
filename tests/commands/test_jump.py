@@ -1,5 +1,6 @@
 """Tests for `-jump` (src/commands/jump.py)."""
 
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -9,6 +10,7 @@ from src.guild_queue import RemoveOutcome
 from src.musicbot import MusicBot
 from src.musicplayer import MusicPlayer
 from src.queue_item import QueueObject
+from src.youtube import YTDL
 from tests.helpers import command_callback, recording_span
 
 
@@ -28,7 +30,8 @@ def _vc(*, playing: bool = True, paused: bool = False) -> discord.VoiceClient:
 
 def _mp(outcome: RemoveOutcome, *, size: int = 5, live: bool = True) -> MagicMock:
     # spec'd: a bare MagicMock invents still_live and queue_remove_positions, so a
-    # rename would leave these green. stop_if_live is the real one over still_live.
+    # rename would leave these green. stop_live and stop_if_live are the real ones
+    # over still_live; unpark_live is the spec'd AsyncMock.
     mp = MagicMock(spec=MusicPlayer)
     mp.current_song = MagicMock(title="Playing")
     mp.wait_for_restore = AsyncMock(return_value=True)
@@ -39,6 +42,11 @@ def _mp(outcome: RemoveOutcome, *, size: int = 5, live: bool = True) -> MagicMoc
     mp.stop_if_live = MagicMock(
         side_effect=lambda song, vc: MusicPlayer.stop_if_live(mp, song, vc)
     )
+
+    async def stop_live(song: object, vc: discord.VoiceClient) -> bool:
+        return await MusicPlayer.stop_live(mp, cast(YTDL, song), vc)
+
+    mp.stop_live = AsyncMock(side_effect=stop_live)
     return mp
 
 
@@ -102,6 +110,23 @@ class TestJump:
         await _jump(music_bot, mock_ctx, "1", mp=mp, vc=vc)
 
         assert order == ["mark", "stop"]
+
+    async def test_unparks_the_song_before_stopping_it(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """A restart re-queues whatever is parked, so a crash between the stop and
+        the loop's own unpark would play the skipped song again."""
+        order: list[str] = []
+        mp = _mp(RemoveOutcome(removed=[], positions=[], target=_song(1)))
+        playing = mp.current_song
+        mp.unpark_live = AsyncMock(side_effect=lambda song: order.append("unpark"))
+        vc = _vc()
+        vc.stop = MagicMock(side_effect=lambda: order.append("stop"))
+
+        await _jump(music_bot, mock_ctx, "1", mp=mp, vc=vc)
+
+        assert order == ["unpark", "stop"]
+        mp.unpark_live.assert_awaited_once_with(playing)
 
     async def test_jump_1_skips_and_removes_nothing(
         self, music_bot: MusicBot, mock_ctx: MagicMock

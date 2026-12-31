@@ -154,6 +154,10 @@ async def restart_current(
         resolving = mp.ensure_prefetch()
         await asyncio.wait({resolving}, timeout=_RESTART_RESOLVE_TIMEOUT)
         result = _restart_result(mp, current, restart, resolving)
+        if result is RestartResult.RESTARTING:
+            await mp.unpark_live(current)
+            # Judged again, since the loop can move during the unpark.
+            result = _restart_result(mp, current, restart, resolving)
         # Nothing awaits from the verdict to the stop, so the loop cannot move
         # between them; the hand-over is recorded after the stop for the same reason.
         if result is RestartResult.RESTARTING and mp.stop_if_live(current, vc):

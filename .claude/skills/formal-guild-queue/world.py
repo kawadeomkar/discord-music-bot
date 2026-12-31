@@ -410,10 +410,6 @@ def _judged(remove: Any) -> Any:
 # until the loop gets there, so a restart in between plays it again.
 STALE_PARK = "the process died while Redis parked a song it owed no rest of"
 
-# Finding 6: a song a command stops stays parked until its `after` callback runs and
-# the loop deletes the park, so a restart in between plays it again.
-STOPPED_PARK = "the process died while Redis parked a song stopped before its end ran"
-
 
 class _SongWait(asyncio.Event):
     """play_next, recording that the loop is waiting out the song it started."""
@@ -640,9 +636,6 @@ class World:
         stale = parked is not None and (again is None or label(again.queued) != parked)
         if stale and not self.waited:
             self.triggers.add(STALE_PARK)
-        stopped = self.voice.song if self.voice.stopped else None
-        if stale and stopped is not None and label(stopped.queued) == parked:
-            self.triggers.add(STOPPED_PARK)
         unsaved = {*+self.inserting}
         unsaved |= {label(i) for i in self.queue._items if not i.persisted}
         for name in unsaved:

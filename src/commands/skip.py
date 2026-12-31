@@ -22,22 +22,24 @@ async def run(ctx: commands.Context, *, mp: Optional[MusicPlayer]) -> None:
     if not (vc.is_playing() or vc.is_paused()):
         return
 
-    # Before stop(), which clears current_song. Primitives, not the object —
-    # the player thread calls cleanup() on it.
+    # Before stop(), which clears current_song. The notice keeps primitives, not
+    # the object — the player thread calls cleanup() on it.
+    song = mp.current_song if mp is not None else None
     skipped_title: Optional[str] = None
     skipped_position = ""
-    if vc.is_paused() and mp is not None:
-        song = mp.current_song
-        if song is not None:
-            skipped_title = song.title
-            # position_secs is frozen while paused: the exact leave point.
-            skipped_position = fmt_duration(int(song.position_secs))
+    if vc.is_paused() and song is not None:
+        skipped_title = song.title
+        # position_secs is frozen while paused: the exact leave point.
+        skipped_position = fmt_duration(int(song.position_secs))
 
-    # Before vc.stop(): a skip inside ffmpeg's startup window otherwise looks
-    # like a stream that never opened.
-    if mp is not None:
-        mp.note_deliberate_stop()
-    vc.stop()
+    # Either way the stop is marked deliberate first: a skip inside ffmpeg's
+    # startup window otherwise looks like a stream that never opened.
+    if mp is not None and song is not None:
+        await mp.stop_live(song, vc)
+    else:
+        if mp is not None:
+            mp.note_deliberate_stop()
+        vc.stop()
 
     coros: list[Coroutine[Any, Any, Any]] = []
     if not ctx.invoked_parents:

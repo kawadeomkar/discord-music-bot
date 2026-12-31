@@ -22,6 +22,7 @@ from src.guild_queue import GuildQueue
 from src.guild_state import SongQueueEntry, parse_queue_entry
 from src.musicbot import MusicBot
 from src.musicplayer import MusicPlayer
+from src.redis_client import GuildRedisStore
 from src.util import cancel_task
 from src.youtube import YTDL
 from tests.helpers import (
@@ -1428,6 +1429,93 @@ class TestRestartCurrent:
             restart_cmd._restart_result(music_player, live_song, restart, resolving)
             is self._LANDED[command]
         )
+        await cancel_task(music_player._prefetch_task)
+
+    async def test_unparks_the_song_before_stopping_it(
+        self,
+        music_player: MusicPlayer,
+        live_song: MagicMock,
+        mock_vc: MagicMock,
+        restarter: MagicMock,
+    ) -> None:
+        """The restart copy is queued at the front, so a park left until the song's
+        `after` runs would have a restart in between play the song twice: its rest
+        from the park, then the copy from the top."""
+        music_player.current_song = live_song
+        assert music_player.store is not None
+        await music_player.store.set_current_song_state(
+            SongQueueEntry(
+                webpage_url=live_song.webpage_url, title="Live Song", requester_id=1
+            ),
+            play_start_epoch=0.0,
+        )
+        order: list[str] = []
+        real_clear = GuildRedisStore.clear_song_end_state
+
+        async def clear(store: GuildRedisStore) -> None:
+            order.append("unpark")
+            await real_clear(store)
+
+        mock_vc.stop = MagicMock(side_effect=lambda: order.append("stop"))
+        with patch.object(GuildRedisStore, "clear_song_end_state", clear):
+            outcome = await restart_cmd.restart_current(
+                music_player, mock_vc, requester=restarter, **RESTART_ASK
+            )
+
+        assert outcome is not None and outcome.result is RestartResult.RESTARTING
+        assert order == ["unpark", "stop"]
+        state = await music_player.store.get_guild_state()
+        assert state is not None and state.current_song is None
+
+    @pytest.mark.parametrize("command", ["clear", "shuffle", "next"])
+    async def test_a_command_landing_during_the_unpark_stops_nothing(
+        self,
+        music_player: MusicPlayer,
+        live_song: MagicMock,
+        mock_vc: MagicMock,
+        restarter: MagicMock,
+        mock_author: MagicMock,
+        command: str,
+    ) -> None:
+        """The verdict is judged again after the unpark, which can outlast a
+        command that moves the copy off the head."""
+        music_player.current_song = live_song
+        await music_player.queue.put(
+            [
+                QueueObject(
+                    webpage_url=f"https://yt.com/v={v}",
+                    title=f"Song {v}",
+                    requester=mock_author,
+                )
+                for v in "bcde"
+            ]
+        )
+        real_clear = GuildRedisStore.clear_song_end_state
+
+        async def clear_while_a_command_lands(store: GuildRedisStore) -> None:
+            await real_clear(store)
+            await self._land(music_player, command, mock_author)
+
+        async def resolve() -> Optional[MagicMock]:
+            # A stream over the claimed item, which a neutralize rebuilds from.
+            return restarted_song(music_player.queue.get_nowait())
+
+        with (
+            patch.object(
+                MusicPlayer,
+                "_prefetch_next_song",
+                new=AsyncMock(side_effect=resolve),
+            ),
+            patch.object(
+                GuildRedisStore, "clear_song_end_state", clear_while_a_command_lands
+            ),
+        ):
+            outcome = await restart_cmd.restart_current(
+                music_player, mock_vc, requester=restarter, **RESTART_ASK
+            )
+
+        assert outcome is not None and outcome.result is self._LANDED[command]
+        mock_vc.stop.assert_not_called()
         await cancel_task(music_player._prefetch_task)
 
     async def test_marks_the_stop_as_deliberate_before_stopping(
