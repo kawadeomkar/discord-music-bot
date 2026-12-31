@@ -123,7 +123,7 @@ the loop waited is a new break. A fix has to send the delete when the song stops
 
 ## What it covers
 
-Last confirmed to describe the code at commit **b66d1ff1**.
+Last confirmed to describe the code at commit **07b223ad**.
 
 | File | Covered |
 |---|---|
@@ -139,7 +139,7 @@ Last confirmed to describe the code at commit **b66d1ff1**.
 To see whether it needs another look:
 
 ```bash
-git log --oneline b66d1ff1..HEAD -- src/guild_queue.py src/musicplayer.py src/redis_client.py src/guild_state.py src/util.py src/play_pipeline.py src/commands/remove.py src/commands/jump.py
+git log --oneline 07b223ad..HEAD -- src/guild_queue.py src/musicplayer.py src/redis_client.py src/guild_state.py src/util.py src/play_pipeline.py src/commands/remove.py src/commands/jump.py
 ```
 
 The check runs the real code, so most changes need no edit here. Read those commits for a
