@@ -111,9 +111,11 @@ src/
 scripts/              # run by hand, never imported by the bot — so the runtime image
                       # does not carry them. ytdl_formats.py is `just ytdl-formats
                       # <url>` (the format yt-dlp selects and the fallback ladder the
-                      # retry would walk; run at every yt-dlp bump), deploy.sh is
-                      # `just deploy`'s no-`just` twin. The TEST image copies this
-                      # directory, because their tests are a merge gate like any other
+                      # retry would walk; run at every yt-dlp bump), mutate.py is
+                      # `just mutate <path>` (cosmic-ray on one module, see testing.md),
+                      # deploy.sh is `just deploy`'s no-`just` twin. The TEST image
+                      # copies this directory, because their tests are a merge gate
+                      # like any other
 migrations/           # NNNN_*.sql, applied in numeric order; the ONLY source of schema
 docs/ARCHITECTURE.md  # the only tracked file under docs/ — anchor target for comments (rule 2)
 tests/                # one test_<module>.py per src module, commands/ mirroring src/commands/,

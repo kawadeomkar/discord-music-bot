@@ -90,6 +90,9 @@ enqueue.json
 # locally used to leave an untracked file behind.
 requirements-audit.txt
 
+# Written by `just mutate`: each run's cosmic-ray config, session and report.
+mutants/
+
 # Translations
 *.mo
 *.pot

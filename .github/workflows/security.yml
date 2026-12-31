@@ -39,12 +39,13 @@ jobs:
           install: 'false'
           poetry-plugins: poetry-plugin-export
 
-      # `--with=test,lint` is load-bearing now that those groups are optional in
-      # pyproject.toml — without it the audit would silently cover runtime
+      # `--with=test,lint,mutation` is load-bearing now that those groups are optional
+      # in pyproject.toml — without it the audit would silently cover runtime
       # dependencies only. (While the groups were non-optional this flag was a no-op
-      # that happened to describe what poetry did anyway.)
+      # that happened to describe what poetry did anyway.) `mutation` is installed by
+      # `just install` alone, so this audit is the only check that covers it.
       - name: Export requirements for pip-audit
-        run: poetry export --without-hashes --with=test,lint -f requirements.txt -o requirements-audit.txt
+        run: poetry export --without-hashes --with=test,lint,mutation -f requirements.txt -o requirements-audit.txt
 
       - name: Run pip-audit
         uses: pypa/gh-action-pip-audit@v1.1.0
