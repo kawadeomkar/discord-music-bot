@@ -331,10 +331,11 @@ LINK_MAX_CHARS: Final = 2048
 
 # Anchored, so re.match tries one start position, and every quantified run stops
 # at a literal its own class cannot match, so even a failing match is linear. A
-# scheme-less token is a link only when a dotted host is followed by `/`, which
-# keeps `will.i.am` a search. See docs/ARCHITECTURE.md#source-resolution.
+# token is a link only when a dotted host, with or without a port, is followed by
+# `/`, which keeps `will.i.am` a search. The group is the host alone.
+# See docs/ARCHITECTURE.md#source-resolution.
 _LINK_RE: Final = re.compile(
-    r"(?:https?://)?(?:www\.)?([\w-]+(?:\.[\w-]+)+)/", re.IGNORECASE
+    r"(?:https?://)?(?:www\.)?([\w-]+(?:\.[\w-]+)+)(?::\d{1,5})?/", re.IGNORECASE
 )
 
 # `spotify:track:<id>`, and the legacy `spotify:user:<name>:playlist:<id>`.
@@ -452,7 +453,7 @@ def _parse_link(
             if is_youtube_host(host)
             else _soundcloud_id(parts.path)
             if host == SOUNDCLOUD_PHONE_HOST
-            else _page_id(host, parts)
+            else _page_id(parts)
         ),
         query_source=normalize_query_host(host),
     )
@@ -510,16 +511,16 @@ _TRACKING_KEYS: Final = frozenset(
 )
 
 
-def _page_id(host: str, parts: SplitResult) -> str:
-    """A link to another site as one spelling: host without `www.`, path without
-    a trailing `/`, the query less tracking keys and sorted, no scheme and no
-    fragment. The path keeps its case."""
+def _page_id(parts: SplitResult) -> str:
+    """A link to another site as one spelling: host and port without `www.`, path
+    without a trailing `/`, the query less tracking keys and sorted, no scheme and
+    no fragment. The path keeps its case."""
     kept = sorted(
         (key, value)
         for key, value in parse_qsl(parts.query, keep_blank_values=True)
         if key not in _TRACKING_KEYS and not key.startswith("utm_")
     )
-    page = host.removeprefix("www.") + parts.path.rstrip("/")
+    page = parts.netloc.removeprefix("www.") + parts.path.rstrip("/")
     return f"{page}?{urlencode(kept)}" if kept else page
 
 

@@ -17,6 +17,17 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.2 — 2026-12-31
+
+**A link with a port plays.** `-play http://nas.lan:8096/…`, or any other link that names
+a port after its host, was searched on YouTube as text instead of opened. It is now read
+as a link, so a server you allowed in `HOSTGUARD_ALLOW_HOSTS` on a port other than 80 or
+443 can be played, and a private address with a port gets the private-network refusal
+instead of a search result.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.66.1 — 2026-12-31
 
 **A slow or dropped Redis reply no longer doubles or loses a queued song.** When Redis
