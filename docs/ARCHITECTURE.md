@@ -47,6 +47,7 @@ _Durable-tier update: 2026-08-02 — history, Redis eviction, deployment topolog
     - [Postgres credential handling](#postgres-credential-handling)
     - [History backfill](#history-backfill)
 15. [Subsystem Invariants](#subsystem-invariants)
+    - [Redis connection pool](#redis-connection-pool)
     - [Redis connection retry](#redis-connection-retry)
     - [yt-dlp client strategy](#yt-dlp-client-strategy)
     - [Spotify playlist paging](#spotify-playlist-paging)
@@ -3329,6 +3330,19 @@ regress:
 Long-form context for invariants outside the archive tier. Source comments state the
 rule and link here for the reasoning.
 
+### Redis connection pool
+
+`create_redis_pool` builds a `BlockingConnectionPool` of 20 connections. A call past the
+cap waits up to 10 s (`_POOL_WAIT_SECS`) for a connection to come back, then fails with
+redis-py's `ConnectionError("No connection available.")`, which `@_guild_op` swallows
+like any other Redis error. The wait is in `get_connection`, before `call_with_retry`,
+so it is never re-sent. The burst that reliably passes the cap is `on_ready`'s: one
+`restore_guild` per guild in one tick, each opening with the recovery lock's `SET NX`.
+redis-py's `ConnectionPool` raises `MaxConnectionsError` past its cap instead, which
+`@_guild_op` would turn into a skipped restore for every guild past the twentieth.
+fakeredis has no pool, so only the redis tier reaches the cap: `TestConfigReadsSurviveTheConnectionCap` fans 60 config reads and 60 lock takes out
+at once.
+
 ### Redis connection retry
 
 The pool's `retry_on_error` must name **redis-py's** `ConnectionError`/`TimeoutError`,
@@ -4454,7 +4468,7 @@ each guild's config and is the only writer of the key.
   already reads (`seed`); `on_ready` hydrates every guild before recovery
   (`_recover_after_ready` awaits one `hydrate` pass, then spawns the restores, so the
   pass's batches — one pool connection at a time — finish before the per-guild fan-out
-  reaches the pool's cap; each batch is merged before the next is read, so no stretch
+  takes every connection the pool has; each batch is merged before the next is read, so no stretch
   between awaits grows with the guild count), with a retry that backs off from 1s to 60s for any guild a
   failed or timed-out batch left out; and `load` reads one guild on demand,
   single-flight, for a command. A read that fails caches nothing: an unread guild
@@ -4574,6 +4588,8 @@ Every `GuildRedisStore` method catches and logs Redis exceptions internally. Red
 `lock:guild:{id}:recovery` (`SET NX EX 60`) admits one restore per guild at a time. Its contention is mostly *not* cross-instance — `AutoShardedBot` puts every shard in one process, and Discord routes a guild to exactly one shard, so even multi-process sharding gives a guild exactly one restorer. What it does contend with is repetition inside one process: `on_ready` re-dispatches on any reconnect that fails to RESUME, and `restore_guild`'s `guild.id in cog.mps` early-out does not cover the window, because `mps[guild.id]` is assigned only *after* the voice connect. Two processes overlap only when their shard assignments do — a surge-style rolling deploy, or a second bot started by hand against the same Redis.
 
 The lock is not the last line of defence there. `abc.Connectable.connect` registers the voice client via `state._add_voice_client(...)` **before** its first await, so a second concurrent `restore_guild` in the same process raises `ClientException` and never reaches `MusicPlayer(...)`. The lock's job is to stop the duplicated work and the duplicated user-facing notice ahead of that.
+
+`acquire_recovery_lock` answers True (this restore holds it), False (another does) or None (Redis failed). `restore_guild` skips the guild on either refusal, logging a failure as a WARNING that names the lock and a held lock as a restore already in progress; a skipped guild is retried by the next `on_ready`. A failed `SET` that landed leaves the lock to its TTL.
 
 The 60 s TTL auto-expires if the holder crashes before releasing. The value is a per-acquisition random token so release can compare-and-delete under WATCH/MULTI: a holder whose lock expired mid-recovery must not delete the lock its successor now owns, which would admit a third restore and produce exactly the double-restore the lock prevents.
 

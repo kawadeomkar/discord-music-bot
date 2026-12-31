@@ -184,11 +184,19 @@ def send_once() -> Iterator[None]:
         _SEND_ONCE.reset(token)
 
 
-def create_redis_pool() -> aioredis.ConnectionPool:
-    """Create the application-wide connection pool. Call once at startup."""
-    return aioredis.ConnectionPool.from_url(
+# How long a call waits for a pooled connection once all of them are out. Past it
+# the call fails with redis-py's ConnectionError, which @_guild_op swallows.
+_POOL_WAIT_SECS = 10.0
+
+
+def create_redis_pool() -> aioredis.BlockingConnectionPool:
+    """Create the application-wide connection pool. Call once at startup. A call
+    past the 20-connection cap waits for one to come back: on_ready's restore per
+    guild goes past it. See docs/ARCHITECTURE.md#redis-connection-pool."""
+    return aioredis.BlockingConnectionPool.from_url(
         os.getenv("REDIS_URL", "redis://localhost:6379"),
         max_connections=20,
+        timeout=_POOL_WAIT_SECS,
         decode_responses=False,
         socket_keepalive=True,
         socket_timeout=_SOCKET_TIMEOUT,
@@ -1581,11 +1589,12 @@ class GuildRedisStore:
     def _recovery_lock_key(self) -> str:
         return f"lock:guild:{self.guild_id}:recovery"
 
-    @_guild_op(default=False)
-    async def acquire_recovery_lock(self) -> bool:
-        """SET NX EX — True if this store won the lock. The value is a
-        per-acquisition random token, so release can prove the lock it deletes
-        is still the one this store acquired."""
+    @_guild_op(default=None)
+    async def acquire_recovery_lock(self) -> Optional[bool]:
+        """SET NX EX — True if this store won the lock, False if another holds
+        it, None if Redis failed. The value is a per-acquisition random token, so
+        release can prove the lock it deletes is still the one this store
+        acquired."""
         token = secrets.token_hex(16)
         key = self._recovery_lock_key()
         result = await self.redis.set(key, token, nx=True, ex=self._RECOVERY_LOCK_TTL)

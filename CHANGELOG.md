@@ -17,6 +17,18 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.4 — 2026-12-31
+
+**Every server resumes after a restart, not only the first twenty.** On startup the bot
+restores every server with something queued at once, and Redis allowed it 20
+connections. A server past the twentieth was refused one, skipped, and logged as
+"Recovery already in progress", so its queue sat idle until someone ran `-play`. Calls
+past the 20 now wait for a free connection (up to 10 seconds). A server skipped because
+Redis itself failed is now logged as a warning naming the failure.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.66.3 — 2026-12-31
 
 **A restart just after a skip no longer plays the skipped song again.** `-skip`, `-jump`

@@ -134,7 +134,13 @@ async def restore_guild(cog: MusicBot, guild: discord.Guild) -> None:
     # One restore per guild at a time: on_ready re-fires on any reconnect that
     # fails to RESUME, and mps[guild.id] is set only after the connect below.
     # See docs/ARCHITECTURE.md#distributed-recovery-lock
-    if not await store.acquire_recovery_lock():
+    acquired = await store.acquire_recovery_lock()
+    if acquired is None:
+        # The lock expires on its TTL if the SET landed; the next on_ready retries.
+        trace.get_current_span().set_attribute("restore.lock_failed", True)
+        log.warning(f"Recovery skipped for guild {guild.id}: recovery lock failed")
+        return
+    if not acquired:
         trace.get_current_span().set_attribute("restore.skipped_lock", True)
         log.info(f"Recovery already in progress for guild {guild.id}, skipping")
         return

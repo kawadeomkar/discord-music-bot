@@ -127,7 +127,8 @@ class TestOnReady:
         self, music_bot_with_redis: MusicBot, mock_guild: MagicMock
     ) -> None:
         """The hydrate's batches hold one pool connection at a time; the restore
-        fan-out is what reaches the pool's cap, so it starts only after the pass."""
+        fan-out takes every connection the pool has, so it starts only after the
+        pass."""
         guilds = list(music_bot_with_redis.bot.guilds)
         order: list[str] = []
         passed_guilds = []
@@ -261,6 +262,31 @@ class TestRestoreGuildLock:
             f"lock:guild:{mock_guild.id}:recovery", "1", nx=True, ex=60
         )
         await restore_guild(music_bot_with_redis, mock_guild)
+        assert mock_guild.id not in music_bot_with_redis.mps
+
+    async def test_a_failed_lock_is_not_reported_as_a_restore_in_progress(
+        self,
+        music_bot_with_redis: MusicBot,
+        mock_guild: MagicMock,
+        fake_redis_bot: Redis,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A Redis error skips the restore with a WARNING naming the failure, and
+        no channel or player work."""
+        await GuildRedisStore(fake_redis_bot, mock_guild.id).set_connection(100, 200)
+
+        with patch.object(
+            GuildRedisStore,
+            "acquire_recovery_lock",
+            new=AsyncMock(return_value=None),
+        ):
+            with caplog.at_level("INFO", logger="src.recovery"):
+                await restore_guild(music_bot_with_redis, mock_guild)
+
+        assert "recovery lock failed" in caplog.text
+        assert "already in progress" not in caplog.text
+        assert [r.levelname for r in caplog.records] == ["WARNING"]
+        mock_guild.get_channel.assert_not_called()
         assert mock_guild.id not in music_bot_with_redis.mps
 
     async def test_restore_creates_player_when_queue_exists(
