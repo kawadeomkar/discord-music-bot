@@ -9,9 +9,13 @@ use the matching feature file as the recipe. Launch, doctor, evidence and cleanu
 - `$V up` printed READY and `$V doctor` prints HEALTHY.
 - A NEW Chrome tab is open at `https://discord.com/channels/<VERIFY_GUILD_ID>/<VERIFY_TEXT_CHANNEL_ID>`, logged in as the user.
 - The user's account is listed under the voice channel row
-  `[data-list-item-id="channels___<VERIFY_VOICE_CHANNEL_ID>"]` (voice features only).
+  `[data-list-item-id="channels___<VERIFY_VOICE_CHANNEL_ID>"]`. Every command checks this
+  except `-ping`, `-help`, `-settings`, `-debug`, `-leaderboard` and `-analytics`.
 - The bot is idle: `$V state <VERIFY_GUILD_ID>` shows no `now_playing` hash and an empty queue.
   If not, type `-clear` then `-stop`.
+- `guild:<VERIFY_GUILD_ID>:config` is noted before a recipe that changes a setting
+  (`settings.md`, `debug.md`, `now-volume.md`) and back to it after, give or take the
+  `writer_app_id` stamp no command removes.
 
 ## Driving conventions
 
@@ -21,9 +25,12 @@ use the matching feature file as the recipe. Launch, doctor, evidence and cleanu
   assert on a fixed sleep.
 - Acknowledgements come two ways: an embed reply, or an emoji reaction the bot adds to
   the user's own message (`⏸️` pause, `⏭` skip and resume, `👋` stop/join, `👍` queued,
-  `⏯️` `--now` and `-replay`, `🔁` restart, `🔀` shuffle, `🗑️` clear).
+  `⏯️` `--now` and `-replay` over a live song, `🔁` restart, `🔀` shuffle, `🗑️` clear
+  and remove). `-jump`, `-now`, `-volume`, `-history`, `-help`, `-settings`, `-debug`,
+  `-leaderboard` and `-analytics` answer with embeds only.
   Read reactions from the message's `li` (elements whose `aria-label` mentions the
-  reaction).
+  reaction). Discord renders reactions only on messages in view, so a command scrolled
+  off reads as having none: scroll it into view, or confirm on a screenshot.
 - `$V snap <feature>-before` before the first action and `$V snap <feature>-after` after
   the last.
 
@@ -52,6 +59,16 @@ exactly four H2s in order: `Sub-features`, `How to get to it (user POV)`,
 - [Replay](./replay.md): `-replay`, the last finished song again, interrupting a live one.
 - [Restart](./restart.md): `-restart`, the live song again from `0:00`.
 - [Remove](./remove.md): `-remove` by link, by another spelling, by collection and by `--pos`.
+- [Jump](./jump.md): `-jump N`, skipping to a queue position, and its refusals.
+- [Shuffle and clear](./shuffle-clear.md): `-shuffle` reordering the queue, `-clear` emptying it.
+- [Now playing and volume](./now-volume.md): `-now` re-pinning the live card, `-volume` with its refusals and restore.
+- [Join voice](./join.md): `-join`, already here, the alone countdown, and the refusal out of voice.
+- [History](./history.md): `-history` and `--limit`, what counts as played.
+- [Help](./help.md): `-help`, `-help <command>`, `<command> --help`, unknown names.
+- [Settings](./settings.md): `-settings` server and `bot` scopes: view, set, reset, refusals.
+- [Debug](./debug.md): `-debug`, `--enable`, `--disable`, the debug footer, archive Postgres rows.
+- [Archive](./archive.md): `-leaderboard` and `-analytics`, archive off and under `vmb up --archive`.
+- [Crash resume](./crash-resume.md): `vmb restart --crash`, the cut song resuming where it was.
 
 ## Driven live
 
@@ -65,3 +82,4 @@ step here once a run drives it; correct the recipe first if Discord showed other
 | 2026-12-29 | 88ed0e92 | `play.md`, `pause-resume.md`, `queue.md`, `replay.md`, `restart.md`, `remove.md`: all |
 | 2026-12-28 | e71166df | `play.md`: cold start, queue behind. `skip-stop.md`: stop. Read live: `-remove` by a SoundCloud short link (typed, and resolved inside `-remove`), by an `m.soundcloud.com` link, `--pos #3, #5`, the playlist link its reply offers, and during a 132-track playlist load; `-queue`, `-clear` |
 | 2026-12-30 | 3bc35cbc | `play.md`: cold start (`--timestamp 2:00`), queue behind. `queue.md`: list, ETA, playing and paused. `skip-stop.md`: skip paused, stop |
+| 2026-12-31 | 07b223ad | Every step of all 18 recipes, over four runs (archive off, then `--archive`), except: `join.md` move (the guild has one voice channel) and "already being used"; `archive.md` analytics card (a same-day run cannot reach it); the Manage Server and non-operator refusals in `settings.md` and `debug.md`; `crash-resume.md` too-early and channel-gone; the `restart.md` replies its gotchas mark unverified. The `now-volume.md` listening check was the user's ear |

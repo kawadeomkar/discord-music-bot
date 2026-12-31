@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vmb: launch, inspect and tear down ONE verification instance of discord-music-bot.
-# Usage: vmb up | doctor | state <guild_id> | snap <label> [guild_id] | redis <args...>
-#        | logs [n] | restart [--crash] | down | where
+# Usage: vmb up [--archive] | doctor | state <guild_id> | snap <label> [guild_id]
+#        | redis <args...> | pg <sql> | logs [n] | restart [--crash] | down | where
 # Config: ~/.config/verify-discord-music-bot/env (see SKILL.md "Launch").
 set -euo pipefail
 
@@ -53,6 +53,10 @@ descendants() {
     done
 }
 
+free_port() {
+    "$REPO/.venv/bin/python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
 redis_cli() {
     local run port
     run="$(run_dir)"; port="$(cat "$run/instance/redis.port")"
@@ -94,7 +98,49 @@ pot_down() {
     docker stop "$POT" >/dev/null && note "PO-token sidecar $POT stopped"
 }
 
+# The archive's Postgres for one run: its own container on a loopback port, the image
+# compose's postgres service names, and a random password, so the bot's default-password
+# ERROR never fires. Never the compose container, which is discord-postgres.
+pg_up() {
+    local run="$1" inst run_id image name port pw url
+    inst="$run/instance"; run_id="$(basename "$run")"
+    docker_ok || { PG_FAILED="--archive needs Docker running"; return 1; }
+    image="$(awk '/^  postgres:$/{f=1;next} f&&/^  [^ ]/{exit} f&&$1=="image:"{print $2;exit}' "$REPO/docker-compose.yml")"
+    [ -n "$image" ] || { PG_FAILED="no image for the postgres service in docker-compose.yml"; return 1; }
+    name="vmb-pg-$run_id"; port="$(free_port)"
+    pw="$("$REPO/.venv/bin/python" -c 'import secrets; print(secrets.token_hex(16))')"
+    echo "$name" > "$inst/pg.container"
+    # -e NAME with no value reads it from docker's own environment, keeping it out of argv.
+    POSTGRES_PASSWORD="$pw" docker run -d --name "$name" --label "vmb.run=$run_id" \
+        -e POSTGRES_USER=musicbot -e POSTGRES_DB=musicbot -e POSTGRES_PASSWORD \
+        -p "127.0.0.1:$port:5432" "$image" >/dev/null \
+        || { PG_FAILED="could not start $name from $image"; return 1; }
+    # Over TCP: the image's init server listens on its socket only, then restarts.
+    for _ in $(seq 1 120); do
+        docker exec "$name" pg_isready -q -h 127.0.0.1 -U musicbot -d musicbot 2>/dev/null && break
+        sleep 0.5
+    done
+    docker exec "$name" pg_isready -q -h 127.0.0.1 -U musicbot -d musicbot \
+        || { PG_FAILED="$name did not answer pg_isready in 60s"; return 1; }
+    url="postgresql://musicbot:$pw@127.0.0.1:$port/musicbot"
+    (umask 077; printf '%s' "$url" > "$inst/pg.url")
+    (cd "$REPO" && unset PYTHONPATH POSTGRES_MIGRATE_URL && POSTGRES_URL="$url" \
+        "$REPO/.venv/bin/python" -m src.db_migrate) > "$run/evidence/migrate.log" 2>&1 \
+        || { PG_FAILED="migrations failed; see $run/evidence/migrate.log"; return 1; }
+    note "archive Postgres $name up on 127.0.0.1:$port ($image), migrated"
+}
+
+# psql inside the run's container, over its socket (trusted there), unaligned output.
+pg_sql() {
+    local run; run="$(run_dir)"
+    [ -f "$run/instance/pg.container" ] || die "this run has no archive (start one with: vmb up --archive)"
+    docker exec "$(cat "$run/instance/pg.container")" psql -X -q -t -A -U musicbot -d musicbot -c "$1"
+}
+
 cmd_up() {
+    local archive=0
+    case "${1:-}" in "") ;; --archive) archive=1 ;; *) die "usage: vmb up [--archive]" ;; esac
+    if [ "$archive" -eq 1 ]; then docker_ok || die "--archive needs Docker running"; fi
     if [ -L "$CURRENT" ]; then
         local old; old="$(readlink "$CURRENT")"
         if pid_is "$(cat "$old/instance/bot.pid" 2>/dev/null || true)" '-m src.main'; then
@@ -133,7 +179,7 @@ cmd_up() {
     run_id="$(date +%Y%m%d-%H%M%S)-$$"
     run="$STATE_ROOT/runs/$run_id"; inst="$run/instance"
     mkdir -p "$inst/redis" "$run/evidence"
-    port="$("$REPO/.venv/bin/python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+    port="$(free_port)"
     echo "$port" > "$inst/redis.port"
     git -C "$REPO" rev-parse HEAD > "$inst/head"
     tree_fingerprint > "$inst/tree"
@@ -148,6 +194,7 @@ cmd_up() {
     done
     grep -q PONG <<<"$(redis-cli -h 127.0.0.1 -p "$port" PING)" || die "private redis did not answer on $port"
     pot_up
+    if [ "$archive" -eq 1 ]; then pg_up "$run" || { cmd_down; die "$PG_FAILED"; }; fi
     start_bot "$run" "$token" "$bot_id" || { cmd_down; die "$START_FAILED"; }
 }
 
@@ -165,7 +212,14 @@ start_bot() {
         unset PYTHONPATH
         export DISCORD_TOKEN="$token"
         export REDIS_URL="redis://127.0.0.1:$port"
-        export OTEL_SDK_DISABLED=true HISTORY_ARCHIVE_ENABLED=false ENVIRONMENT=verify
+        export OTEL_SDK_DISABLED=true ENVIRONMENT=verify
+        # The archive is on only for a run started with --archive, against its own Postgres.
+        if [ -f "$inst/pg.url" ]; then
+            POSTGRES_URL="$(cat "$inst/pg.url")"
+            export HISTORY_ARCHIVE_ENABLED=true POSTGRES_URL
+        else
+            export HISTORY_ARCHIVE_ENABLED=false
+        fi
         export LIVENESS_FILE="$inst/alive" LIVENESS_INTERVAL_SECS=2 PYTHONUNBUFFERED=1
         exec nohup perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV or die "exec: $!"' \
             just run >"$inst/bot.log" 2>&1 </dev/null
@@ -244,6 +298,19 @@ cmd_doctor() {
         "lsof -nP -iTCP:'$port' -sTCP:LISTEN -t 2>/dev/null | grep -qx \"\$(cat '$inst/redis.pid')\""
     check "code unchanged since launch (HEAD + src diff fingerprint)" \
         "[ \"\$(tree_fingerprint)\" = \"\$(cat '$inst/tree')\" ]"
+    if [ -f "$inst/pg.container" ]; then
+        local pg want
+        pg="$(cat "$inst/pg.container")"
+        want="$(ls "$REPO/migrations" | sed -nE 's/^0*([0-9]+)_.*\.sql$/\1/p' | sort -n | tail -n 1)"
+        check "archive Postgres $pg answers pg_isready" \
+            "docker exec '$pg' pg_isready -q -h 127.0.0.1 -U musicbot -d musicbot"
+        check "archive migrations applied (schema version $want)" \
+            "[ \"\$(pg_sql 'select max(version) from schema_migrations' 2>/dev/null)\" = '$want' ]"
+        check "matplotlib imports (the charts extra -analytics draws with)" \
+            "'$REPO/.venv/bin/python' -c 'import matplotlib' 2>/dev/null"
+    else
+        echo "info  archive off (vmb up --archive turns it on)"
+    fi
     echo "info  PO-token sidecar $POT: $(pot_state)"
     echo "info  launched at $(cut -c1-8 "$inst/head"), log lines: $(wc -l < "$inst/bot.log" | tr -d ' '), ERROR lines: $(grep -c '"level": *"error"' "$inst/bot.log" || true)"
     [ "$ok" -eq 1 ] && echo "HEALTHY" || { echo "UNHEALTHY — fix or 'vmb down && vmb up' before driving"; return 1; }
@@ -301,6 +368,15 @@ cmd_down() {
         kill "$p" 2>/dev/null || true
         for _ in $(seq 1 50); do pid_alive "$p" || break; sleep 0.1; done
     fi
+    # Removes only this run's archive container: named vmb-pg-*, labelled with this run.
+    if [ -f "$inst/pg.container" ] && docker_ok; then
+        p="$(cat "$inst/pg.container")"
+        if [[ "$p" == vmb-pg-* ]] \
+            && [ "$(docker container inspect -f '{{index .Config.Labels "vmb.run"}}' "$p" 2>/dev/null)" = "$(basename "$run")" ]; then
+            docker logs "$p" > "$run/evidence/postgres.log" 2>&1 || true
+            docker rm -f "$p" >/dev/null && note "archive Postgres $p removed"
+        fi
+    fi
     [ -f "$inst/bot.log" ] && cp "$inst/bot.log" "$run/evidence/bot.log"
     for p in "$inst"/bot.log.*; do [ -f "$p" ] && cp "$p" "$run/evidence/"; done
     rm -rf "$inst"
@@ -311,11 +387,12 @@ cmd_down() {
 }
 
 case "${1:-}" in
-    up) cmd_up ;;
+    up) shift; cmd_up "$@" ;;
     doctor) cmd_doctor ;;
     state) shift; cmd_state "$@" ;;
     snap) shift; cmd_snap "$@" ;;
     redis) shift; redis_cli "$@" ;;
+    pg) shift; pg_sql "${1:?usage: vmb pg <sql>}" ;;
     logs) tail -n "${2:-50}" "$(run_dir)/instance/bot.log" ;;
     where) run_dir ;;
     restart) shift; cmd_restart "$@" ;;

@@ -1,6 +1,6 @@
 ---
 name: verify-discord-music-bot
-description: Drive discord-music-bot the way a Discord user does to prove a change works end to end. Launches an isolated local instance on a DEV bot token with a private Redis, sends real prefix commands (-play, -queue, -pause, -skip, -stop, -ping) from the user's Discord account through Claude in Chrome on discord.com, and captures the channel, Redis state and the ffmpeg process as evidence. Use after changing playback, queueing, commands or embeds, or when a branch "owes a smoke test".
+description: Drive discord-music-bot the way a Discord user does to prove a change works end to end. Launches an isolated local instance on a DEV bot token with a private Redis, sends real prefix commands (every one, -play to -settings) from the user's Discord account through Claude in Chrome on discord.com, and captures the channel, Redis state and the ffmpeg process as evidence. `vmb up --archive` adds a private Postgres for -leaderboard and -analytics. Use after changing playback, queueing, commands or embeds, or when a branch "owes a smoke test".
 ---
 
 # Verify discord-music-bot
@@ -17,12 +17,12 @@ V=.claude/skills/verify-discord-music-bot/scripts/vmb   # run from the repo root
 
 ## Last proven live
 
-2026-12-30 at 3bc35cbc, from a worktree (`just install`, copy `.env`, and run its own
-`vmb`: `REPO` is the checkout holding the script): `skip-stop.md` "Skip paused", the last
-step no run had driven, and `queue.md`'s ETA. 2026-12-29 at 88ed0e92 drove every other
-step of every recipe in `features/`. 2026-12-28 at aa8162ee drove two journeys no
-recipe covers: `vmb restart --crash` resuming the parked song, and `-shuffle` right after
-`-skip`. `features/README.md` lists which steps have been driven live.
+2026-12-31 at 07b223ad, from a worktree (`just install`, copy `.env`, and run its own
+`vmb`: `REPO` is the checkout holding the script): every step of all 18 recipes in
+`features/`, over four runs, the last one under `vmb up --archive`. That includes
+`vmb restart --crash` (`crash-resume.md`, and `history.md` surviving it). The few steps one
+account in a one-voice-channel guild cannot reach are listed in `features/README.md`,
+which records which steps each run drove.
 
 ## Isolation: one instance, never the live token
 
@@ -33,7 +33,9 @@ recipe covers: `vmb restart --crash` resuming the parked song, and `-shuffle` ri
   refuses while a run is active. Never drive an instance this run did not start.
 - Redis is a private `redis-server` on a random localhost port with no persistence,
   so verification never touches the live bot's state or the compose volume.
-- Docker is not required. The archive (Postgres) is forced OFF and OTel is disabled.
+- Docker is not required for a plain `vmb up`: the archive (Postgres) is off and OTel is
+  disabled. `vmb up --archive` needs Docker and adds a Postgres container private to the
+  run (`vmb-pg-<run id>`), never the compose stack's `discord-postgres`.
 
 ## Launch
 
@@ -51,20 +53,31 @@ VERIFY_VOICE_CHANNEL_ID=<voice channel id the user sits in>
 Ids are snowflakes (Discord: Settings → Advanced → Developer Mode, then right-click →
 Copy ID). The dev bot needs the two privileged intents `_build_intents` requests
 (Developer Portal → Bot: Message Content and Server Members), plus View Channel,
-Send Messages, Embed Links, Add Reactions and Read Message History in the text channel,
-and View Channel, Connect and Speak on the voice channel.
+Send Messages, Embed Links, Attach Files (the `-analytics` chart), Add Reactions and Read
+Message History in the text channel, and View Channel, Connect and Speak on the voice
+channel. `-settings bot` and `-debug`'s host blocks answer only the bot's operator:
+the dev application's owner, or an Admin/Developer of the team that owns it.
 
 ```
-$V up        # ~5-15s; prints run dir, redis port, bot pid, "Bot: <name> # <id>", READY
+$V up            # ~5-15s; prints run dir, redis port, bot pid, "Bot: <name> # <id>", READY
+$V up --archive  # the same with the history archive on, against a private Postgres
 ```
 
 What it does: preflight (redis-server, ffmpeg, `.venv`), token checks, starts the
 private Redis, then `just run` with `DISCORD_TOKEN`, `REDIS_URL`,
 `OTEL_SDK_DISABLED=true`, `HISTORY_ARCHIVE_ENABLED=false`, `ENVIRONMENT=verify` and a
-`LIVENESS_FILE` exported (exports beat `.env`). READY means `on_ready` logged the
+`LIVENESS_FILE` exported (exports beat `.env`; every other `.env` variable still reaches
+the bot, `DEBUG_MODE` and the bot-setting knobs included). READY means `on_ready` logged the
 expected bot id and the `MusicBot` cog loaded. The first `-play` after launch is slower
 (yt-dlp pool warm-up). The instance runs the code that was on disk at launch; restart
 it (`down`, `up`) after editing `src/`.
+
+`--archive` first starts `vmb-pg-<run id>` from the image `docker-compose.yml`'s
+`postgres` service names, bound to a free 127.0.0.1 port with a random password (so the
+bot's default-password ERROR never fires), waits for `pg_isready`, applies `migrations/`
+with `src.db_migrate` (log in `evidence/migrate.log`), then exports
+`HISTORY_ARCHIVE_ENABLED=true` and `POSTGRES_URL` for the bot. The first use pulls the
+image. `vmb restart` keeps the same container, so the archive survives it.
 
 YouTube's PO-token sidecar (`discord-pot-provider`, 127.0.0.1:4416), which yt-dlp needs
 for made-for-kids and age-gated videos, runs only while a run is up: the user's standing
@@ -84,7 +97,9 @@ $V doctor    # ok/FAIL per line, then HEALTHY or UNHEALTHY (exit 1)
 Checks: the bot pid is alive and is `src.main`; the liveness file was touched in the
 last 10s (event loop turning); the log shows `VERIFY_BOT_ID` (not the live bot); the
 private Redis answers and its port belongs to our redis pid; HEAD and the `src/` diff
-match launch. Also prints the ERROR-line count. A FAIL on "code unchanged" means the
+match launch. With `--archive`: the container answers `pg_isready`, `schema_migrations`
+holds the highest version in `migrations/`, and `matplotlib` imports (the `charts`
+extra `-analytics` draws with). Also prints the ERROR-line count. A FAIL on "code unchanged" means the
 proof would test old code: `down`, `up`.
 
 ## Drive
@@ -113,7 +128,8 @@ Open a NEW tab (never reuse one the user is in) at
   (`s.replace(/\?\S*/g, '?…')`). A reaction reads as `wave, 1 reaction, press to react`.
   Emoji in embed titles render as images, so `innerText` omits them: assert on the words.
   Wait for the bot's reply by polling this (1s, up to 30s; 120s for playlists), not
-  with a fixed sleep. Reading the DOM is observation only; every action is typed.
+  with a fixed sleep. Raise the slice for a reply spread over several messages
+  (`-history --limit 50` sends seven). Reading the DOM is observation only; every action is typed.
 - **Voice.** `-play` needs the user's account in `VERIFY_VOICE_CHANNEL_ID`. The
   sidebar row is `[data-list-item-id="channels___<VERIFY_VOICE_CHANNEL_ID>"]`; people
   connected to it are listed under that row. If the user is not there, ask them to
@@ -135,7 +151,9 @@ All proof goes in the run's evidence directory (`$V where` + `/evidence`, under
 - **Before and after each action:** `$V snap <label>` writes Redis guild state
   (`guild:<id>:state|now_playing|queue|history|config`), the bot's child processes, an
   `## ffmpeg children: N` line (N > 0 means audio is being encoded; the four
-  `multiprocessing` children are the yt-dlp pool) and the last 40 log lines.
+  `multiprocessing` children are the yt-dlp pool) and the last 40 log lines. It reads
+  only `guild:<id>:*`: read `bot:<app_id>:config` and `history:outbox` with
+  `$V redis`, and archive rows with `$V pg`.
 - **The channel:** a screenshot with `save_to_disk: true` showing the typed command
   and the bot's reply; copy the saved file into the evidence dir with a feature-named
   filename. For multi-step journeys record a GIF (`gif_creator`, downloads to
@@ -155,7 +173,9 @@ $V down      # SIGINT the bot (graceful close), kill leftovers WE started, stop 
 ```
 
 It stops only processes this run started, including ones a crashed bot orphaned, and never
-matches by name alone. It removes the instance dir and keeps `evidence/`. Close the Chrome
+matches by name alone. An `--archive` run's container goes too, after its log is copied
+to `evidence/postgres.log`: only a `vmb-pg-*` container labelled with this run's id. It
+removes the instance dir and keeps `evidence/`. Close the Chrome
 tab you opened and leave the user's voice state alone. A bot that fails to start is torn
 down by `up` itself, and a run whose bot died is cleaned up by the next `up`.
 
@@ -166,14 +186,16 @@ down by `up` itself, and a run whose bot died is cleaned up by the next `up`.
 | Command | Does |
 |---|---|
 | `vmb up` | launch and wait for READY |
+| `vmb up --archive` | the same with the archive on, against this run's own Postgres |
 | `vmb doctor` | read-only health of the active instance |
 | `vmb snap <label> [guild_id]` | write a state + process + log snapshot into evidence |
 | `vmb state <guild_id>` | print the guild's Redis keys |
 | `vmb redis <args…>` | `redis-cli` against the private instance |
+| `vmb pg <sql>` | `psql` in an `--archive` run's container, unaligned output: `$V pg 'select count(*) from play_history'` |
 | `vmb logs [n]` | tail the bot's JSON log |
 | `vmb where` | path of the active run |
-| `vmb restart --crash` | SIGKILL the bot and start it again on the same Redis: what a deploy does (`docker stop`'s SIGTERM reaches no handler, so `close()` never runs). Proves a parked song resumes |
+| `vmb restart --crash` | SIGKILL the bot and start it again on the same Redis: what a deploy does (`docker stop`'s SIGTERM reaches no handler, so `close()` never runs). Proves a parked song resumes: `features/crash-resume.md` |
 | `vmb restart` | the same through SIGINT, which runs `close()`: its voice teardown ends the song and the loop clears the parked one, so it proves nothing about resume |
-| `vmb down` | teardown, keeping evidence; stops the PO-token sidecar |
+| `vmb down` | teardown, keeping evidence; stops the PO-token sidecar and removes this run's Postgres |
 
 Env overrides for the script itself: `VMB_CONF` (config path), `VMB_STATE_ROOT`.
