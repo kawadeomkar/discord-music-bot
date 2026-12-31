@@ -77,9 +77,13 @@ from src.redis_client import (
 
 
 class TestCreateRedisPool:
-    def test_returns_connection_pool(self) -> None:
+    def test_a_call_past_the_cap_waits_for_a_connection(self) -> None:
+        """on_ready starts a restore per guild in one tick, so a bot in more
+        guilds than the cap goes past it. tests/test_redis_integration.py drives
+        that against a real server."""
         pool = create_redis_pool()
-        assert isinstance(pool, aioredis.ConnectionPool)
+        assert isinstance(pool, aioredis.BlockingConnectionPool)
+        assert pool.timeout == redis_client._POOL_WAIT_SECS == 10.0
 
     def test_pool_has_expected_max_connections(self) -> None:
         pool = create_redis_pool()
@@ -2023,9 +2027,8 @@ class TestReadGuildConfigs:
     async def test_reads_every_guild_across_batch_boundaries(
         self, fake_redis: aioredis.Redis, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A plain per-guild fan-out silently failed every guild past the pool's
-        connection cap, so this batches. The batch loop's boundaries are the part
-        that can drop a guild."""
+        """Batched, so the pass holds one pooled connection at a time. The batch
+        loop's boundaries are the part that can drop a guild."""
         monkeypatch.setattr(redis_client, "CONFIG_READ_BATCH", 2)
         ids = list(range(1, 8))  # 7 guilds over batches of 2 — last batch partial
         for guild_id in ids:
@@ -2041,9 +2044,8 @@ class TestReadGuildConfigs:
     ) -> None:
         """fakeredis has no connection cap, so the reason for batching is invisible
         here — this pins the shape instead. One pipeline per batch, never one
-        awaited command per guild: the real pool RAISES rather than queueing once
-        its connections are in use, so a per-guild fan-out fails every guild past
-        the cap. tests/test_redis_integration.py proves that against a real server.
+        awaited command per guild: a per-guild fan-out takes every pooled
+        connection at once and queues the rest of the bot behind it.
         """
         monkeypatch.setattr(redis_client, "CONFIG_READ_BATCH", 2)
         real = fake_redis.pipeline
@@ -3076,11 +3078,13 @@ class TestRecoveryLock:
         acquired = await store.acquire_recovery_lock()
         assert acquired is False
 
-    async def test_acquire_returns_false_on_error(
+    async def test_acquire_returns_none_on_error(
         self, broken_store: GuildRedisStore
     ) -> None:
+        """A failure is not another holder: restore_guild logs it as a failure,
+        never as a restore already in progress."""
         result = await broken_store.acquire_recovery_lock()
-        assert result is False
+        assert result is None
 
     async def test_acquire_owns_a_lock_whose_first_reply_was_lost(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis

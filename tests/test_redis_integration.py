@@ -24,8 +24,9 @@ SAFE-LOOKING direction — green unit tests, broken production:
        independently. Fixed upstream in fakeredis 2.40, which is now the floor
 
 A seventh divergence is not about streams at all and is asserted here too:
-fakeredis has no CONNECTION POOL, so a per-guild fan-out looks perfect against
-it and loses every guild past `max_connections` on a real server, silently.
+fakeredis has no CONNECTION POOL, so a per-guild fan-out never reaches a cap
+against it. On a real server it does, and the bot's pool makes every call past
+`max_connections` wait for a connection to come back.
 
 Rows 1, 3 and 4 are undetectable without a real server; rows 2 and 6 are
 asserted here so the unit tier's workarounds stay honest about what they work
@@ -51,6 +52,7 @@ from typing import Any, Optional, cast
 
 import pytest
 import redis.asyncio as aioredis
+from unittest.mock import patch
 
 from redis.exceptions import OutOfMemoryError
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -716,24 +718,22 @@ class TestConfigKeyScanWalksTheCursor:
 
 class TestConfigReadsSurviveTheConnectionCap:
     """The divergence this tier exists for. fakeredis has no connection pool, so a
-    per-guild fan-out looks perfect there and fails on a real server the moment a
-    bot passes `max_connections` guilds — silently, because @_guild_op turns the
-    pool's error into an all-unset config that reads as "this guild never chose"."""
+    per-guild fan-out never meets a cap there. On a real server it passes
+    `max_connections` the moment a bot is in more guilds than that, and a call the
+    pool refused would read through @_guild_op as an all-unset config, "this guild
+    never chose". The bot's pool (create_redis_pool) makes those calls wait."""
 
     @staticmethod
     async def _client(redis_url: str) -> tuple[aioredis.Redis, Any]:
-        pool = aioredis.ConnectionPool.from_url(
-            redis_url, max_connections=20, decode_responses=False
-        )
+        with patch.dict(os.environ, {"REDIS_URL": redis_url}):
+            pool = create_redis_pool()
         return aioredis.Redis(connection_pool=pool), pool
 
-    async def test_the_naive_per_guild_fanout_really_does_lose_guilds(
+    async def test_a_per_guild_fanout_past_the_cap_reads_every_guild(
         self, redis_url: str
     ) -> None:
-        """The bug, pinned. Not hypothetical and not a timing artefact: the pool
-        RAISES `MaxConnectionsError` rather than queueing (that is
-        BlockingConnectionPool), and the raise happens before `call_with_retry`, so
-        the configured retry never applies. Exactly `max_connections` survive."""
+        """Three times the cap at once. The wait is in get_connection, before
+        `call_with_retry`, so every guild is read by its first attempt."""
         client, pool = await self._client(redis_url)
         try:
             await client.flushdb()
@@ -741,11 +741,30 @@ class TestConfigReadsSurviveTheConnectionCap:
             for guild_id in ids:
                 await GuildRedisStore(client, guild_id).set_debug_mode(True)
 
-            naive = await asyncio.gather(
+            fanned = await asyncio.gather(
                 *(GuildRedisStore(client, g).read_config() for g in ids)
             )
 
-            assert sum(c is not None and c.debug_mode is True for c in naive) == 20
+            assert sum(c is not None and c.debug_mode is True for c in fanned) == 60
+        finally:
+            await client.flushdb()
+            await client.aclose()
+            await pool.disconnect()
+
+    async def test_every_guild_takes_its_recovery_lock(self, redis_url: str) -> None:
+        """on_ready's fan-out: one restore per guild in one tick, each opening with
+        the lock's SET NX. A refused call there read as "recovery already in
+        progress" and the guild never resumed."""
+        client, pool = await self._client(redis_url)
+        try:
+            await client.flushdb()
+            stores = [GuildRedisStore(client, g) for g in range(1, 61)]
+
+            taken = await asyncio.gather(*(s.acquire_recovery_lock() for s in stores))
+
+            assert taken == [True] * 60
+            await asyncio.gather(*(s.release_recovery_lock() for s in stores))
+            assert await client.keys("lock:guild:*") == []
         finally:
             await client.flushdb()
             await client.aclose()

@@ -1443,8 +1443,8 @@ class MusicBot(commands.Cog):
 
     async def _recover_after_ready(self, *, sweep: bool = False) -> None:
         """The hydrate pass before the restores: its batches hold one pool
-        connection at a time, and the per-guild fan-out after it is what reaches
-        the pool's cap, which raises rather than queueing. Then, when `sweep`, the
+        connection at a time, and the per-guild fan-out after it takes every
+        connection the pool has, queueing the rest. Then, when `sweep`, the
         orphan config sweep, once every restore has returned. It runs only in a
         process that owns every shard (shard_ids None): a subset sees a subset of
         guilds, and every other guild would look departed."""
