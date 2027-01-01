@@ -317,6 +317,9 @@ class TestPlayAnalytics:
         assert spy.await_args is not None
         ask = spy.await_args.kwargs
         assert ask["queued_at"] == mock_ctx.message.created_at.timestamp()
+        # It plays the moment it lands, so it resolves with its stream: a flat resolve
+        # leaves the first note waiting on a second extraction.
+        assert ask["mode"] is ResolveMode.FULL
         mp.enqueue_depth.assert_not_called()
 
     async def test_warm_path_reads_the_depth_after_the_restore_lands(

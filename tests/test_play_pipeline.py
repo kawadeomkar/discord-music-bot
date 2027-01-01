@@ -1855,7 +1855,7 @@ class TestQuerySourceClassification:
                 queued_at=1752530000.5,
                 queue_position=i,
             )
-            for i in range(6)
+            for i in range(7)
         ]
         with patch("src.play_pipeline.YTDL.yt_playlist", new=stub_yt_playlist(tracks)):
             result = await play_pipeline.queue_source(
@@ -1867,9 +1867,8 @@ class TestQuerySourceClassification:
                 cog=music_bot,
             )
         assert isinstance(result, ResolvedPlaylist)
-        assert [t.queue_position for t in result.tracks] == [0, 1, 2]
         # The interjection keeps the whole tail now; -play enqueues it too.
-        assert len(result.tracks) == 3
+        assert [t.queue_position for t in result.tracks] == [0, 1, 2, 3]
         # The ask time is untouched by the slice — one instant for the command.
         assert all(t.queued_at == 1752530000.5 for t in result.tracks)
 
@@ -3542,6 +3541,23 @@ class TestSpotifyAlbum:
 
         notice = mock_ctx.send.await_args.kwargs["embed"].description
         assert "stopped sending this album early" in notice
+
+    async def test_a_whole_album_sends_no_short_notice(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        source = SpotifySource(type=SourceType.ALBUM, id="aid123")
+        assert music_bot.spotify is not None  # fixture provides a mock client
+        music_bot.spotify.album = AsyncMock(return_value=_album_walk(titles=["Head"]))
+        with patch(
+            "src.play_pipeline._searches_for",
+            new=AsyncMock(side_effect=asyncio.CancelledError),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await play_pipeline._resolve_interjection_source(
+                    mock_ctx, source, origin=_ORIGIN, cog=music_bot
+                )
+
+        mock_ctx.send.assert_not_awaited()
 
     async def test_a_compilations_artist_line_is_clamped_to_a_row(
         self, music_bot: MusicBot, mock_ctx: MagicMock
