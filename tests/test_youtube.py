@@ -169,7 +169,12 @@ def _fake_ytdl_data(**overrides: Any) -> YTDLVideoInfo:
     return cast(YTDLVideoInfo, base)
 
 
-class TestYTDLDuration:
+class TestYTDLMetadata:
+    def test_the_uploader_comes_off_the_extraction(
+        self, ytdl_instance: Callable[..., Any]
+    ) -> None:
+        assert ytdl_instance().uploader == "Test Channel"
+
     def test_duration_uses_clock_format(
         self, ytdl_instance: Callable[..., Any]
     ) -> None:
@@ -4783,7 +4788,7 @@ class TestPrefetchStream:
 
 async def _stream_spawn(
     *,
-    volume: float = 1.0,
+    volume: Optional[float] = None,
     loudness: LoudnessMode = LoudnessMode.OFF,
     stderr: bytes = b"",
     spawn: Optional[Callable[..., Awaitable[Any]]] = None,
@@ -4800,6 +4805,8 @@ async def _stream_spawn(
     the whole suite.
     """
     captured: dict[str, Any] = {}
+    # Left to yt_stream's own default unless the test names one.
+    named: dict[str, Any] = {} if volume is None else {"volume": volume}
 
     def capture_init(self: Any, url: str, **kwargs: Any) -> None:
         noop_ffmpeg_init(self)
@@ -4824,7 +4831,7 @@ async def _stream_spawn(
                 ts=ts,
             ),
             AsyncMock(spec=discord.TextChannel),
-            volume=volume,
+            **named,
             loudness=loudness,
             channel_bitrate=channel_bitrate,
         )
