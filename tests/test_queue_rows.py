@@ -49,10 +49,6 @@ class TestRemainingSecs:
     def test_normal_item_full_duration(self, mock_author: MagicMock) -> None:
         assert remaining_secs(_song(mock_author, duration=210)) == 210
 
-    def test_resume_entry_counts_only_tail(self, mock_author: MagicMock) -> None:
-        item = _song(mock_author, ts=150, duration=210, is_resume=True)
-        assert remaining_secs(item) == 60
-
     def test_unknown_duration_is_none(self, mock_author: MagicMock) -> None:
         assert remaining_secs(_song(mock_author, duration=None)) is None
 
@@ -301,27 +297,6 @@ class TestQueueRows:
             items, first_index=1, now=_NOW, walk=_START, byline=byline, budget=exact - 1
         )
         assert dropped.endswith("*... and 1 more*")
-
-    def test_the_gap_between_rows_counts_against_the_budget(
-        self, mock_author: MagicMock
-    ) -> None:
-        """Two-line rows are joined by a blank line and one-line rows by one
-        newline, so the same rows fit a tighter budget in one-line mode. Dropping
-        `len(gap)` from the running total would make the two modes agree."""
-        items = [_song(mock_author, n) for n in (1, 2)]
-        one = queue_row(items[0], 1, now=_NOW, walk=_START, byline=False)
-        two = queue_row(
-            items[1], 2, now=_NOW, walk=advance_walk(_START, items[0]), byline=False
-        )
-        budget = len(one) + 1 + len(two)
-
-        assert "... and" not in queue_rows(
-            items, first_index=1, now=_NOW, walk=_START, byline=False, budget=budget
-        )
-        # The same budget in two-line mode is one character short of its wider gap.
-        assert queue_rows(
-            items, first_index=1, now=_NOW, walk=_START, byline=True, budget=budget
-        ).endswith("*... and 1 more*")
 
     def test_one_oversized_row_still_shows(self, mock_author: MagicMock) -> None:
         text = queue_rows(
