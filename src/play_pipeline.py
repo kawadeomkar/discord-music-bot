@@ -613,19 +613,18 @@ async def queue_source(
     source: Union[SpotifySource, YTSource, SoundcloudSource],
     *,
     queued_at: float,
-    queue_position: int,
     origin: str,
     mode: ResolveMode,
     on_progress: Optional[ProgressFn] = None,
     pool_slot: Optional[contextlib.AbstractAsyncContextManager[Any]] = None,
     start_offset: Optional[int] = None,
+    on_short: Optional[Callable[[], Awaitable[object]]] = None,
     cog: MusicBot,
 ) -> Union[QueueObject, ResolvedPlaylist]:
-    """Resolve a parsed source into something enqueueable. `queued_at` and
-    `queue_position` are the command's ask-time head values; playlist tracks
-    derive per-track positions from the depth. `origin` is the raw command
-    argument, carried onto every item — for a collection the link, not the
-    per-track search its expansion made.
+    """Resolve a parsed source into something enqueueable. `queued_at` is the
+    command's ask time; depths count from 0 here and are rebased at the insert.
+    `origin` is the raw command argument, carried onto every item — for a
+    collection the link, not the per-track search its expansion made.
 
     `mode` is required and has no default: interjection resolves through this
     same helper, so "a search may go flat" cannot be decided from the input
@@ -643,9 +642,14 @@ async def queue_source(
     docs/ARCHITECTURE.md#where-the-resolve-bound-is-taken.
 
     `start_offset` is `--timestamp`, applied here so a link's `t=` and the flag
-    reach the song by one route."""
+    reach the song by one route.
+
+    `on_short` is awaited when a Spotify walk came back cut short, before the
+    searches are built, so a cancel during the build cannot lose the notice."""
     if _is_spotify_collection(source):
         playlist = await _spotify_collection(source, on_progress=on_progress, cog=cog)
+        if playlist.short and on_short is not None:
+            await on_short()
         # Items that are still searches: a collection nobody plays to the end
         # never resolves its tail, and the ask depth they are minted against is
         # rebased onto the head's at the insert.
@@ -653,7 +657,7 @@ async def queue_source(
             playlist.titles,
             requester=ctx.author,
             queued_at=queued_at,
-            queue_position=queue_position,
+            queue_position=0,
             origin=origin,
             rows=playlist.tracks,
             collection_id=source.collection_id,
@@ -667,7 +671,7 @@ async def queue_source(
             ctx.author,
             query_source=query_source_of(source),
             queued_at=queued_at,
-            queue_position=queue_position,
+            queue_position=0,
             user_input=origin,
             collection_id=source.collection_id,
             redis=cog.redis,
@@ -716,7 +720,7 @@ async def queue_source(
         collection_id=source.collection_id,
         query_source=query_source_of(source),
         queued_at=queued_at,
-        queue_position=queue_position,
+        queue_position=0,
         user_input=origin,
         flat=flat,
         pool_slot=pool_slot,
@@ -733,18 +737,14 @@ async def enqueue_playlist(
     mp: MusicPlayer,
     req: PlayRequest,
     *,
-    queued_at: float,
-    queue_position: int,
-    origin: str,
     placement: Placement = Placement.TAIL,
     release_hold: Callable[[], Awaitable[None]] = _nothing_to_release,
     cog: MusicBot,
 ) -> None:
     """Queue a resolved playlist under the place lock and notify the channel.
     Every collection arrives as queue items, whether or not they are resolved
-    yet. Positions are minted at the resolve and rebased here, from
-    `queue_position`, the depth the resolve minted from, to the one the head
-    takes."""
+    yet. Positions are minted from 0 at the resolve and rebased here to the one
+    the head takes."""
     # A collection front-inserts in full, in order, under either flag. NEXT goes
     # through queue_put_next, for the claim the loop's prefetch holds.
     enqueue = {
@@ -784,7 +784,7 @@ async def enqueue_playlist(
     # this head's, and off the lock no sibling -play spends its place bound on the
     # pass. The one under the lock moves only when a sibling placed in between.
     provisional = _head_depth(mp, placement)
-    tracks = await _rebase_positions(tracks, queue_position, provisional)
+    tracks = await _rebase_positions(tracks, 0, provisional)
     async with cog._plays.place(req) as verdict:
         if verdict.placed:
             ahead = _songs_ahead(mp, placement)
@@ -976,82 +976,90 @@ async def _resolve_interjection_source(
     one `-remove <the link>` takes it all back out (ORIGIN, on this `origin`).
     `origin` is the raw command argument — for a playlist the link, not the
     generated titles."""
-    # Ask-time analytics: the snowflake time, depth 0 for the head. Tracks behind
-    # it derive 1, 2, … from that base; the caller re-mints the head's own depth.
-    queued_at = ctx.message.created_at.timestamp()
-    if _is_spotify_collection(source):
-        playlist = await _spotify_collection(source, on_progress=on_progress, cog=cog)
-        if playlist.short:
-            await ctx.send(embed=short_walk_notice(collection_noun(source)))
-        tracks = await _searches_for(
-            playlist.titles,
-            requester=ctx.author,
-            queued_at=queued_at,
-            queue_position=0,
-            origin=origin,
-            rows=playlist.tracks,
-            collection_id=source.collection_id,
+
+    async def say_short() -> None:
+        await ctx.send(embed=short_walk_notice(collection_noun(source)))
+
+    # FULL, not the placement default: interject() stops the current song, so this
+    # head has to be playable before anything is stopped.
+    resolved = await queue_source(
+        ctx,
+        source,
+        queued_at=ctx.message.created_at.timestamp(),
+        origin=origin,
+        mode=ResolveMode.FULL,
+        on_progress=on_progress,
+        pool_slot=pool_slot,
+        start_offset=start_offset,
+        on_short=say_short,
+        cog=cog,
+    )
+    if isinstance(resolved, QueueObject):
+        return resolved, []
+    if resolved.skipped:
+        await ctx.send(
+            embed=notice_embed(
+                f"Starting at **#{resolved.skipped + 1}** — skipped {resolved.skipped} "
+                f"earlier {pluralize(resolved.skipped, 'song')}.",
+                discord.Color.orange(),
+            )
         )
-        # The head takes the full path — it has to be playable to interrupt
+    head, *rest = resolved.tracks
+    if head.unresolved:
+        # A search takes the full path — it has to be playable to interrupt
         # with. The rest stay searches, resolved at dequeue.
         head = await YTDL.yt_source(
             ctx.author,
-            tracks[0].search,
+            head.search,
             redis=cog.redis,
-            query_source=tracks[0].query_source,
-            queued_at=queued_at,
+            query_source=head.query_source,
+            queued_at=head.queued_at,
             queue_position=0,
             user_input=origin,
-            source_id=tracks[0].source_id,
-            collection_id=tracks[0].collection_id,
+            source_id=head.source_id,
+            collection_id=head.collection_id,
             pool_slot=pool_slot,
-            isrc=tracks[0].isrc,
-            expected_duration=tracks[0].duration,
+            isrc=head.isrc,
+            expected_duration=head.duration,
         )
-        return head, list(tracks[1:])
-    if isinstance(source, YTSource) and source.type is SourceType.PLAYLIST:
-        playlist = await YTDL.yt_playlist(
-            source.playlist_url,
-            ctx.author,
-            query_source=query_source_of(source),
-            queued_at=queued_at,
-            queue_position=0,
-            user_input=origin,
-            collection_id=source.collection_id,
-            redis=cog.redis,
-            on_progress=on_progress,
-            pool_slot=pool_slot,
-        )
-        # Indexed here too: `--now` on a link copied mid-playlist starts at the
-        # track the user was looking at, not the playlist's first.
-        tracks, skipped = _apply_playlist_index(playlist.tracks, source.index)
-        _apply_playlist_timestamp(
-            tracks, source, effective_start_offset(source, start_offset)
-        )
-        if skipped:
-            await ctx.send(
-                embed=notice_embed(
-                    f"Starting at **#{skipped + 1}** — skipped {skipped} "
-                    f"earlier {pluralize(skipped, 'song')}.",
-                    discord.Color.orange(),
-                )
+    return head, rest
+
+
+async def show_resolving(
+    stack: contextlib.AsyncExitStack[Any],
+    ctx: commands.Context,
+    source: Union[SpotifySource, YTSource, SoundcloudSource],
+    req: PlayRequest,
+    *,
+    note: str,
+    cog: MusicBot,
+) -> Optional[ProgressFn]:
+    """Arm what the channel sees while `source` resolves, on the caller's stack: a
+    live card for a collection, whose reporter is returned, a notice otherwise."""
+    if not is_collection(source):
+        delay = cog.guild_settings.slow_notice_secs(req.guild_id)
+        await stack.enter_async_context(
+            slow_resolve_notice(
+                ctx,
+                query=req.query,
+                delay=delay,
+                debug_suffix=cog.debug_suffix(ctx),
+                request_settled=req.settled,
             )
-        return tracks[0], list(tracks[1:])
-    # FULL, not the placement default: interject() stops the current song, so this
-    # head has to be playable before anything is stopped.
-    qobj = await queue_source(
-        ctx,
-        source,
-        queued_at=queued_at,
-        queue_position=0,
-        origin=origin,
-        mode=ResolveMode.FULL,
-        pool_slot=pool_slot,
-        start_offset=start_offset,
-        cog=cog,
+        )
+        return None
+    delay = cog.guild_settings.queue_progress_delay_secs(req.guild_id)
+    progress = await stack.enter_async_context(
+        enqueue_progress(
+            ctx,
+            source,
+            delay=delay,
+            placement_note=note,
+            debug_suffix=cog.debug_suffix(ctx),
+            request_settled=req.settled,
+        )
     )
-    assert isinstance(qobj, QueueObject)
-    return qobj, []
+    return progress.update
 
 
 @_tracer.start_as_current_span("bot.interject_flow")
@@ -1094,35 +1102,19 @@ async def interject_flow(
     # flow, so the retraction lands after vc.stop() — the delete is a Discord
     # round trip and this command stops what is playing.
     async with contextlib.AsyncExitStack() as stack:
-        progress = None
-        if is_collection(source):
-            delay = cog.guild_settings.queue_progress_delay_secs(req.guild_id)
-            progress = await stack.enter_async_context(
-                enqueue_progress(
-                    ctx,
-                    source,
-                    delay=delay,
-                    placement_note="Interrupts the current song once it's queued.",
-                    debug_suffix=cog.debug_suffix(ctx),
-                    request_settled=req.settled,
-                )
-            )
-        else:
-            delay = cog.guild_settings.slow_notice_secs(req.guild_id)
-            await stack.enter_async_context(
-                slow_resolve_notice(
-                    ctx,
-                    query=req.query,
-                    delay=delay,
-                    debug_suffix=cog.debug_suffix(ctx),
-                    request_settled=req.settled,
-                )
-            )
+        report = await show_resolving(
+            stack,
+            ctx,
+            source,
+            req,
+            note="Interrupts the current song once it's queued.",
+            cog=cog,
+        )
         qobj, follow_on = await _resolve_interjection_source(
             ctx,
             source,
             origin=url,
-            on_progress=progress.update if progress else None,
+            on_progress=report,
             pool_slot=cog._plays.resolve_slot(req),
             start_offset=start_offset,
             cog=cog,

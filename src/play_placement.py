@@ -561,7 +561,6 @@ class PlayRequest:
     query: str
     mp: MusicPlayer
     generation: int
-    mode: PlayMode
     # Read at dispatch and carried, not re-derived: place() re-runs the voice check
     # after the resolve, where a -pause landing in between would change the answer.
     queue_control: bool = False
@@ -642,7 +641,6 @@ class PlayRegistry:
             query=query,
             mp=mp,
             generation=mp.queue.generation,
-            mode=mode,
             queue_control=mode is not PlayMode.NORMAL
             or (
                 isinstance(ctx.voice_client, discord.VoiceClient)
@@ -746,12 +744,9 @@ class PlayRegistry:
         """The guild's resolving -play requests, each stamped with the command that
         failed its placement; the stamp is itself a verdict in place(). Synchronous,
         so no request can place between the caller's act and this."""
-        plays = self._guilds.get(guild_id)
-        if plays is None:
-            return []
         # Not the ones that already placed: retire() runs in play()'s finally, so a
-        # request whose song is in the queue is still listed here.
-        dropped = [r for r in plays.inflight if not r.placed and matches(r)]
+        # request whose song is in the queue is still listed.
+        dropped = self.scan(guild_id, matches)
         for req in dropped:
             req.dropped_by = by
             req.settled.set()

@@ -21,7 +21,6 @@ from src.play_placement import (
     live_voice_client,
     place_stalled_notice,
     resolve_mode_for,
-    slow_resolve_notice,
     Placement,
     PlayArgs,
     PlayMode,
@@ -48,7 +47,6 @@ from src.util import (
     get_logger,
     notice_embed,
 )
-from src.queue_progress import EnqueueProgress, enqueue_progress, is_collection
 
 # Stage functions resolve through the module per call: the test seam is the name
 # on play_pipeline, which a from-import would bind here at import time.
@@ -251,30 +249,9 @@ async def _resolve_and_place(
         # Entered before the gate hold so it unwinds AFTER it: taking either of
         # these back awaits a Discord call, and an await between the teardown
         # decision and the hold release is exactly what this path may not have.
-        progress: Optional[EnqueueProgress] = None
-        if is_collection(source):
-            delay = cog.guild_settings.queue_progress_delay_secs(req.guild_id)
-            progress = await stack.enter_async_context(
-                enqueue_progress(
-                    ctx,
-                    source,
-                    delay=delay,
-                    placement_note=_placement_note(args.mode),
-                    debug_suffix=cog.debug_suffix(ctx),
-                    request_settled=req.settled,
-                )
-            )
-        else:
-            delay = cog.guild_settings.slow_notice_secs(req.guild_id)
-            await stack.enter_async_context(
-                slow_resolve_notice(
-                    ctx,
-                    delay=delay,
-                    query=req.query,
-                    debug_suffix=cog.debug_suffix(ctx),
-                    request_settled=req.settled,
-                )
-            )
+        report = await play_pipeline.show_resolving(
+            stack, ctx, source, req, note=_placement_note(args.mode), cog=cog
+        )
         # The cold-start gate hold lives on its own stack, so the path that PLACES
         # can release it the moment the put lands rather than holding the first note
         # behind a confirmation embed. aclose() is idempotent — an already-unwound
@@ -297,7 +274,27 @@ async def _resolve_and_place(
         # The message's snowflake time, so the wait covers gateway delivery.
         # The depth is minted at the insert, under the place lock.
         queued_at = ctx.message.created_at.timestamp()
-        resolve_started = time.monotonic()
+
+        async def resolve() -> Union[QueueObject, ResolvedPlaylist]:
+            started = time.monotonic()
+            resolved = await play_pipeline.queue_source(
+                ctx,
+                source,
+                queued_at=queued_at,
+                origin=url,
+                mode=resolve_mode_for(placement),
+                on_progress=report,
+                pool_slot=cog._plays.resolve_slot(req),
+                start_offset=args.start_offset,
+                cog=cog,
+            )
+            # Stamped here, before the cold path's join wait, so it times the
+            # extraction alone and not the voice handshake beside it.
+            trace.get_current_span().set_attribute(
+                "play.resolve_secs", round(time.monotonic() - started, 3)
+            )
+            return resolved
+
         if cold_start:
             # Held across the join, which opens the gate the moment the
             # handshake lands. Released at the insert on the placed path, and
@@ -311,24 +308,7 @@ async def _resolve_and_place(
                 tracked=cog._restore_tasks,
             )
             try:
-                qobj = await play_pipeline.queue_source(
-                    ctx,
-                    source,
-                    queued_at=queued_at,
-                    queue_position=0,
-                    origin=url,
-                    mode=resolve_mode_for(placement),
-                    on_progress=progress.update if progress else None,
-                    pool_slot=cog._plays.resolve_slot(req),
-                    start_offset=args.start_offset,
-                    cog=cog,
-                )
-                # Stamped before the join wait below, so play.resolve_secs times
-                # the extraction alone and not the voice handshake beside it.
-                trace.get_current_span().set_attribute(
-                    "play.resolve_secs",
-                    round(time.monotonic() - resolve_started, 3),
-                )
+                qobj = await resolve()
             except BaseException:
                 # Alone on this cold start (the hold count is this command's), so
                 # the join is cancelled first, before the teardown removes the
@@ -383,23 +363,7 @@ async def _resolve_and_place(
                 # await may land between the teardown decision and the release.
                 return None if owns_join else join_failed_notice(url)
         else:
-            qobj = await play_pipeline.queue_source(
-                ctx,
-                source,
-                queued_at=queued_at,
-                queue_position=0,
-                origin=url,
-                mode=resolve_mode_for(placement),
-                on_progress=progress.update if progress else None,
-                pool_slot=cog._plays.resolve_slot(req),
-                start_offset=args.start_offset,
-                cog=cog,
-            )
-            # The cold branch stamps its own above, before the join wait.
-            trace.get_current_span().set_attribute(
-                "play.resolve_secs",
-                round(time.monotonic() - resolve_started, 3),
-            )
+            qobj = await resolve()
 
         log.info(f"Voice client: {ctx.voice_client}")
 
@@ -452,9 +416,6 @@ async def _resolve_and_place(
                     mp,
                     req,
                     placement=placement,
-                    queued_at=queued_at,
-                    queue_position=0,
-                    origin=url,
                     release_hold=hold.aclose,
                     cog=cog,
                 )
