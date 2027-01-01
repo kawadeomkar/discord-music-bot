@@ -17,12 +17,15 @@ V=.claude/skills/verify-discord-music-bot/scripts/vmb   # run from the repo root
 
 ## Last proven live
 
-2026-12-31 at 07b223ad, from a worktree (`just install`, copy `.env`, and run its own
-`vmb`: `REPO` is the checkout holding the script): every step of all 18 recipes in
-`features/`, over four runs, the last one under `vmb up --archive`. That includes
-`vmb restart --crash` (`crash-resume.md`, and `history.md` surviving it). The few steps one
-account in a one-voice-channel guild cannot reach are listed in `features/README.md`,
-which records which steps each run drove.
+- **Every command:** 2026-12-31 on the `src/` of 4ebb2516, in one run under
+  `vmb up --archive`, with two `vmb restart --crash` resumes.
+- **Every step of all 18 recipes in `features/`:** 2026-12-31 at 07b223ad, over four runs,
+  the last one under `vmb up --archive`. That includes `vmb restart --crash`
+  (`crash-resume.md`, and `history.md` surviving it).
+
+Both were driven from a worktree (`just install`, copy `.env`, and run its own `vmb`: `REPO`
+is the checkout holding the script). The few steps one account in a one-voice-channel guild
+cannot reach are listed in `features/README.md`, which records which steps each run drove.
 
 ## Isolation: one instance, never the live token
 
