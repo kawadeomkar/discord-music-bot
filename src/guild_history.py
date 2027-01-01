@@ -8,7 +8,7 @@ guild_state.py; this class never sees wire bytes."""
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Optional
 
 import discord
@@ -65,48 +65,27 @@ class GuildHistory:
         only add depth, and a fallback would let one Redis row suppress the
         cache. Never Postgres: push_history LTRIMs the list to exactly the
         command's ceiling. See docs/ARCHITECTURE.md#history-read-path."""
-        # Early-out only; merged[:limit] already handles 0 and negatives.
+        # A negative limit would slice from the wrong end below.
         if limit <= 0:
             return []
-        merged: list[HistoryEntry] = []
-        seen: set[HistoryEntry] = set()
-
-        def take(entries: Sequence[HistoryEntry]) -> None:
-            """Append what this leg adds. First leg to carry an entry wins."""
-            for entry in entries:
-                # The whole entry is the identity: a (played_at, url) key
-                # collapses distinct plays whose played_at defaulted to 0.0.
-                if entry not in seen:
-                    seen.add(entry)
-                    merged.append(entry)
-
-        # A local: the `is not None` narrowing does not follow self._store into
-        # the closure. A lambda, not the bound method: the attribute lookup must
-        # happen inside _read_tier's guard.
-        store = self._store
-        if store is not None:
-            take(await self._read_tier("redis", lambda: store.get_history()))
-        take(list(reversed(self._entries)))
+        listed: list[HistoryEntry] = []
+        if self._store is not None:
+            try:
+                async with asyncio.timeout(_READ_TIMEOUT_SECS):
+                    listed = await self._store.get_history()
+            except Exception as e:
+                log.warning(
+                    "-history redis read failed, falling through to the tiers "
+                    f"below it: {type(e).__name__}: {e}"
+                )
+        # The whole entry is the identity: a (played_at, url) key collapses
+        # distinct plays whose played_at defaulted to 0.0.
+        merged = list(dict.fromkeys((*listed, *reversed(self._entries))))
         # Both legs are in RECORDED order (song end); played_at is song start, and
         # an interjection-parked song is recorded after everything that cut in
         # front. Stable sort, so ties keep leg order.
         merged.sort(key=lambda e: e.played_at, reverse=True)
         return merged[:limit]
-
-    async def _read_tier(
-        self, name: str, read: Callable[[], Awaitable[list[HistoryEntry]]]
-    ) -> list[HistoryEntry]:
-        """One bounded, non-raising read of a persisted leg. Takes a thunk so the
-        call itself is inside the guard."""
-        try:
-            async with asyncio.timeout(_READ_TIMEOUT_SECS):
-                return await read()
-        except Exception as e:
-            log.warning(
-                f"-history {name} read failed, falling through to the tiers "
-                f"below it: {type(e).__name__}: {e}"
-            )
-            return []
 
     @property
     def latest(self) -> Optional[HistoryEntry]:
