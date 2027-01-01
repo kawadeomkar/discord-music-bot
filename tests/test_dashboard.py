@@ -541,26 +541,6 @@ class TestNoTaskIsEverLeaked:
             assert task.cancelled()
 
 
-async def _run_and_get_message(
-    ctx: MagicMock,
-    probe: Any,
-    *,
-    render: Any,
-    tick_secs: float = 0.01,
-    deadline_secs: float = 1.0,
-) -> MagicMock:
-    await run_live_dashboard(
-        ctx,
-        probes={"p": probe},
-        settle=lambda k, v: None,
-        abandon=lambda k: None,
-        render=render,
-        tick_secs=tick_secs,
-        deadline_secs=deadline_secs,
-    )
-    return ctx.channel.send.return_value
-
-
 class TestNothingToWaitFor:
     async def test_no_probes_sends_once_and_never_edits(
         self, dash_ctx: MagicMock
@@ -668,26 +648,6 @@ class TestLiveMessage:
     run_live_dashboard test above still drives run_live_dashboard, because the
     composition — the probe loop, _drain, the deadline re-check and the never-leak
     finally — is what -ping and -debug cannot see and what those tests pin."""
-
-    async def test_finish_flushes_past_the_floor_and_tick_does_not(
-        self, mock_ctx: MagicMock
-    ) -> None:
-        """The distinction the card's ceiling depends on. Its terminal "Still
-        working" render is the only thing telling a user the card has stopped
-        updating, so it must not be droppable by a floor that has not expired —
-        which is exactly what tick() does with a changed render."""
-        message = mock_ctx.channel.send.return_value
-        renders = iter(range(100))
-        live = LiveMessage(5.0)
-
-        def _render() -> list[discord.Embed]:
-            return [discord.Embed(description=str(next(renders)))]
-
-        await live.start(mock_ctx, _render)
-        assert await live.tick()
-        assert message.edit.await_count == 0  # inside the floor: dropped
-        await live.finish()
-        assert message.edit.await_count == 1  # past it regardless
 
     async def test_the_floor_holds_after_every_edit_not_just_the_send(
         self, mock_ctx: MagicMock

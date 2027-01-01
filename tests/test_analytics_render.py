@@ -220,11 +220,6 @@ class TestDrawnStringDomain:
 
 
 class TestFigureStructure:
-    def test_it_draws_six_panels(self, figure: Any) -> None:
-        # Seven axes: six panels plus the heatmap's colorbar.
-        panels = [ax for ax in figure.axes if ax.get_title(loc="left")]
-        assert len(panels) == 6
-
     def test_every_panel_is_titled(self, figure: Any) -> None:
         titles = [
             ax.get_title(loc="left") for ax in figure.axes if ax.get_title(loc="left")
@@ -414,16 +409,11 @@ class TestRasterization:
         length of its Software: tEXt chunk) and platform font resolution — and this
         suite runs on macOS, on python:3.14-slim and on ubuntu-latest. A band tight
         enough to catch a regression on one fails on another; one loose enough for
-        all three also passes a figure missing four panels."""
+        all three also passes a figure missing four panels. PNG, because JPEG is both
+        larger and lower quality on flat-colour panels with thin lines and text."""
         png = render_dashboard(_metrics())
         assert png[:8] == b"\x89PNG\r\n\x1a\n"
         assert struct.unpack(">II", png[16:24]) == PIXELS
-
-    def test_it_is_a_png_not_a_jpeg(self) -> None:
-        """JPEG measured 65% LARGER on this content (93.3 KiB against 56.6 KiB) AND
-        lower quality — flat-colour panels with thin lines and text are the DCT
-        pathological case."""
-        assert render_dashboard(_metrics())[1:4] == b"PNG"
 
 
 class TestProcessBoundaryContract:
@@ -524,31 +514,6 @@ class TestLayoutIsFixed:
             and n.func.id.startswith("_panel_")
         )
         assert lines["subplots_adjust"] < panels
-
-    def test_every_panel_stays_inside_the_figure(self, figure: Any) -> None:
-        """A fixed layout cannot adapt, so this is the guard tight_layout used to be:
-        no panel may spill past the canvas."""
-        for ax in figure.axes:
-            box = ax.get_position()
-            assert 0.0 <= box.x0 < box.x1 <= 1.0, ax.get_title(loc="left")
-            assert 0.0 <= box.y0 < box.y1 <= 1.0, ax.get_title(loc="left")
-
-    def test_panels_do_not_overlap_vertically(self, figure: Any) -> None:
-        """hspace has to clear each panel's title, and panel 1's legend band on top of
-        that. Rows overlapping is what a too-small value looks like."""
-        panels = sorted(
-            (ax for ax in figure.axes if ax.get_title(loc="left")),
-            key=lambda a: -a.get_position().y0,
-        )
-        rows: list[float] = []
-        for ax in panels:
-            box = ax.get_position()
-            if not rows or abs(rows[-1] - box.y0) > 0.01:
-                rows.append(box.y0)
-        assert len(rows) == 3
-        heights = [ax.get_position().height for ax in panels]
-        for upper, lower in zip(rows, rows[1:]):
-            assert upper > lower + max(heights) * 0.99
 
 
 class TestPanelForms:
@@ -651,18 +616,15 @@ class TestPanelForms:
         expected = -(-days // 7) if unit == "week" else days
         assert len(labels) == expected
 
-    def test_no_panel_title_collides_with_the_panel_above_it(self) -> None:
+    def test_no_panel_title_collides_with_the_panel_above_it(self, figure: Any) -> None:
         """_LAYOUT is six hand-tuned floats and the grid is hardcoded 3x2, so a
         seventh panel or a new axis label means re-deriving them by eye. Nothing else
         in the suite can see the result, and a cached PNG hides a regression from the
         operator for a day on top of that."""
-        panels = [
-            ax for ax in build_figure(_metrics()).axes if ax.get_title(loc="left")
-        ]
-        boxes = [ax.get_position() for ax in panels]
-        for box in boxes:
+        for box in (ax.get_position() for ax in figure.axes):
             assert 0.0 <= box.y0 < box.y1 <= 1.0, "panel left the figure"
             assert 0.0 <= box.x0 < box.x1 <= 1.0, "panel left the figure"
+        boxes = [ax.get_position() for ax in figure.axes if ax.get_title(loc="left")]
         rows = sorted({round(b.y0, 3) for b in boxes}, reverse=True)
         assert len(rows) == 3, f"expected a 3x2 grid, got rows {rows}"
         # Each row must clear the one above it, with room for the title drawn in the

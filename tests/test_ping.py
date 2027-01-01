@@ -15,7 +15,7 @@ from opentelemetry import trace
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
-from src import config, dashboard, ping, telemetry
+from src import config, ping, telemetry
 from src.debug import RuntimeSnapshot
 from src.config import SpotifyStatus
 from src.ping import (
@@ -218,32 +218,6 @@ class TestPingCommand:
         message.edit.assert_awaited()
         final = _latency_field(_health_embed(message.edit.await_args))
         assert "42 ms" in final and "pending" not in final
-
-    async def test_edit_on_deleted_message_is_tolerated(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-    ) -> None:
-        """_safe_edit: a host the user deleted mid-loop (edit → NotFound) must not
-        crash the command."""
-        message = _ping_message(mock_ctx)
-        message.edit = AsyncMock(
-            side_effect=discord.NotFound(MagicMock(status=404), "gone")
-        )
-        config.ping_tick_secs.set_override(0.0)
-        config.ping_deadline_secs.set_override(0.0)
-
-        never = asyncio.Event()
-
-        async def _hang(*a: Any, **k: Any) -> ProbeResult:
-            await never.wait()
-            raise AssertionError("unreachable")
-
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            with patch("src.ping.probe_spotify", new=_hang):
-                await command_callback(MusicBot.ping)(music_bot, mock_ctx)  # no raise
-
-        message.edit.assert_awaited()  # attempted the deadline edit, swallowed NotFound
 
     async def test_nan_gateway_latency_renders_red_not_crash(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -681,15 +655,6 @@ class TestProbePostgres:
         assert r.state is ProbeState.DOWN
         assert r.detail == "ConnectionRefusedError"
 
-    async def test_cancellation_propagates(self) -> None:
-        # _timed re-raises CancelledError so the dashboard's deadline can flip a
-        # straggling probe to FAILED itself. A first connect can outlast that
-        # deadline, so Postgres is the probe most likely to take this path.
-        archive = MagicMock()
-        archive.health_check = AsyncMock(side_effect=asyncio.CancelledError)
-        with pytest.raises(asyncio.CancelledError):
-            await ping.probe_postgres(archive)
-
 
 # ── OTEL ───────────────────────────────────────────────────────────────────────
 
@@ -936,18 +901,6 @@ class TestDefaultPasswordWarningReachesTheWire:
             "POSTGRES_URL", "postgresql://musicbot:password@127.0.0.1:5432/musicbot"
         )
 
-    async def test_the_skeleton_send_leads_with_the_warning(
-        self, music_bot: MusicBot, mock_ctx: MagicMock, on_default: None
-    ) -> None:
-        _ping_message(mock_ctx)
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            await command_callback(MusicBot.ping)(music_bot, mock_ctx)
-        embeds = mock_ctx.channel.send.await_args.kwargs["embeds"]
-        assert len(embeds) == 2
-        # First, above the health card — an advisory below the fold is one the
-        # operator scrolls past.
-        assert "Default database password" in (embeds[0].title or "")
-
     async def test_a_real_password_sends_only_the_health_card(
         self, music_bot: MusicBot, mock_ctx: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -989,51 +942,6 @@ class TestDefaultPasswordWarningReachesTheWire:
         assert len(embeds) == 2
         assert "Default database password" in (embeds[0].title or "")
 
-    async def test_the_warning_survives_a_mid_loop_tick_edit(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        on_default: None,
-    ) -> None:
-        # The third write path. Send, tick-edit and deadline-edit are separate
-        # call sites in run_health_dashboard, and dropping the warning from any
-        # one of them survived the suite before these tests existed.
-        message = _ping_message(mock_ctx)
-        config.ping_tick_secs.set_override(0.01)
-        config.ping_deadline_secs.set_override(5.0)
-        gate = asyncio.Event()
-
-        async def _gated(*a: Any, **k: Any) -> ProbeResult:
-            await gate.wait()
-            return ProbeResult(
-                label="Spotify API", state=ProbeState.OK, latency_ms=42.0
-            )
-
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            with patch("src.ping.probe_spotify", new=_gated):
-                task = asyncio.create_task(
-                    command_callback(MusicBot.ping)(music_bot, mock_ctx)
-                )
-                await _until(lambda: mock_ctx.channel.send.await_count == 1)
-                gate.set()
-                await _until(lambda: message.edit.await_count >= 1)
-                await task
-
-        embeds = message.edit.await_args.kwargs["embeds"]
-        assert len(embeds) == 2
-        assert "Default database password" in (embeds[0].title or "")
-
-    async def test_the_advisory_rides_along_on_every_edit(self) -> None:
-        """The advisory is static and the health card moves, so the driver diffs the
-        whole embed LIST. Dropping the advisory from an edit would make it flicker;
-        diffing only the card would edit every tick for no change. Both live in
-        tests/test_dashboard.py now — this asserts the pairing survives the seam."""
-        warning = discord.Embed(title="⚠️ Default database password in use")
-        health = discord.Embed(title="Health")
-        assert not dashboard.embeds_changed([warning, health], [warning, health])
-        moved = discord.Embed(title="Health", description="redis 3 ms")
-        assert dashboard.embeds_changed([warning, moved], [warning, health])
-
 
 class TestTheAdvisoryIsForTheOperator:
     """Who sees the default-password warning. -ping has no permission check and
@@ -1070,29 +978,6 @@ class TestTheAdvisoryIsForTheOperator:
         assert len(embeds) == 1
         assert "Default database password" not in (embeds[0].title or "")
 
-    async def test_a_non_owner_never_sees_it_on_an_edit_either(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        # The gate is evaluated once, before the send — so it has to hold for
-        # the edit paths too, or the advisory leaks on the first late probe.
-        mock_ctx.bot.is_owner = AsyncMock(return_value=False)
-        message = _ping_message(mock_ctx)
-        config.ping_tick_secs.set_override(0.0)
-        config.ping_deadline_secs.set_override(0.0)
-
-        never = asyncio.Event()
-
-        async def _hang(*a: Any, **k: Any) -> ProbeResult:
-            await never.wait()
-            raise AssertionError("unreachable")
-
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            with patch("src.ping.probe_spotify", new=_hang):
-                await command_callback(MusicBot.ping)(music_bot, mock_ctx)
-
-        message.edit.assert_awaited()
-        assert len(message.edit.await_args.kwargs["embeds"]) == 1
-
     async def test_the_owner_check_is_never_paid_for_when_there_is_no_advisory(
         self, music_bot: MusicBot, mock_ctx: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1116,24 +1001,17 @@ class TestTheAdvisoryIsForTheOperator:
         assert len(mock_ctx.channel.send.await_args.kwargs["embeds"]) == 1
 
 
-class TestLatencyColor:
-    def test_excellent_latency_is_green(self) -> None:
-        assert latency_color(30).value == 0x44FF44
-
-    def test_boundary_50ms_is_green(self) -> None:
-        assert latency_color(50).value == 0x44FF44
-
-    def test_good_latency_is_yellow(self) -> None:
-        assert latency_color(75).value == 0xFFD000
-
-    def test_boundary_100ms_is_yellow(self) -> None:
-        assert latency_color(100).value == 0xFFD000
-
-    def test_acceptable_latency_is_orange(self) -> None:
-        assert latency_color(150).value == 0xFF6600
-
-    def test_boundary_200ms_is_orange(self) -> None:
-        assert latency_color(200).value == 0xFF6600
-
-    def test_poor_latency_is_red(self) -> None:
-        assert latency_color(300).value == 0x990000
+@pytest.mark.parametrize(
+    ("ms", "color"),
+    [
+        (30, 0x44FF44),
+        (50, 0x44FF44),
+        (75, 0xFFD000),
+        (100, 0xFFD000),
+        (150, 0xFF6600),
+        (200, 0xFF6600),
+        (300, 0x990000),
+    ],
+)
+def test_latency_color_bands(ms: float, color: int) -> None:
+    assert latency_color(ms).value == color

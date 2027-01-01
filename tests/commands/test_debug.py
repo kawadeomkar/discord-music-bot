@@ -8,7 +8,7 @@ import discord
 import pytest
 from discord.ext import commands
 
-from src import settings_card
+from src import debug, settings_card
 from src.commands import debug as debug_cmd
 from src.guild_state import GuildConfig
 from src.settings import BotSettings
@@ -18,6 +18,12 @@ from src.musicbot import (
 from tests.helpers import (
     command_callback,
 )
+
+
+@pytest.fixture(autouse=True)
+def _short_cpu_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every operator snapshot sleeps this long."""
+    monkeypatch.setattr(debug, "_CPU_WINDOW_SECS", 0.02)
 
 
 class TestDebugCommand:
@@ -57,6 +63,8 @@ class TestDebugCommand:
     async def test_env_default_applies_where_no_override_exists(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
+        """The stored value is tri-state: a plain bool cannot tell "never chose"
+        from "chose off", so the host default would drag this guild back on."""
         music_bot.debug_settings._default = True
         assert music_bot.debug_settings.enabled(mock_ctx.guild.id) is True
         assert music_bot.debug_settings.enabled(None) is True
@@ -121,14 +129,7 @@ class TestDebugTogglePermission:
         await command_callback(MusicBot.debug)(music_bot, mock_ctx, arg="--enable")
         assert music_bot.debug_settings._overrides == {}
         assert music_bot.debug_settings.enabled(mock_ctx.guild.id) is False
-
-    async def test_the_refusal_names_the_permission(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        self._plain_member(mock_ctx)
-        await command_callback(MusicBot.debug)(music_bot, mock_ctx, arg="--enable")
-        embed = mock_ctx.send.call_args[1]["embed"]
-        assert "Manage Server" in embed.description
+        assert "Manage Server" in mock_ctx.send.call_args[1]["embed"].description
 
     async def test_a_plain_member_cannot_turn_it_OFF_either(
         self, music_bot: MusicBot, mock_ctx: MagicMock
