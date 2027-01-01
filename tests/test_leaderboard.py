@@ -252,6 +252,16 @@ class TestLeaderboardCommand:
         assert songs.count("\n") == 0
         assert not any(c in songs for c in "\n\r\x07")
 
+    def test_a_link_or_backtick_in_a_title_shows_as_text(self) -> None:
+        """A link's own text is escaped like the rest, or markdown inside it styles
+        the row; a backtick would open a code span that runs into the host's."""
+        line = leaderboard._line_song(
+            1, _song(1, title="https://evil.example/_a_*b* `x`")
+        )
+        assert line.startswith(
+            r"**1.** [https://evil.example/\_a\_\*b\* 'x'](https://yt.com/v=1) `yt.com`"
+        )
+
     async def test_title_is_capped_before_it_is_escaped(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
