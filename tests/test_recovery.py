@@ -88,10 +88,14 @@ class TestEagerRestore:
         store = GuildRedisStore(fake_redis, mock_guild.id)
         # Connection cleared (stopped) but a leftover queue survives by design.
         for i in range(3):
-            await store.push_queue(
-                SongQueueEntry(
-                    webpage_url=f"https://yt.com/v={i}", title=f"S{i}", requester_id=i
-                )
+            await store.push_queue_batch(
+                [
+                    SongQueueEntry(
+                        webpage_url=f"https://yt.com/v={i}",
+                        title=f"S{i}",
+                        requester_id=i,
+                    )
+                ]
             )
 
         snapshot_spy = AsyncMock(wraps=store.get_playback_snapshot)

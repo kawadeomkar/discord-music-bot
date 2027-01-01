@@ -106,7 +106,7 @@ class TestIsPersisted:
         # The default for "no item to ask", which is what the ordinary dequeue
         # paths want. NOT because a caller passing None always holds a persisted
         # claim — the playback loop's prefetched branch passes None and can hold
-        # an unpersisted one, which is why redis_pop_for takes an explicit
+        # an unpersisted one, which is why finish_failed_dequeue takes an explicit
         # override rather than trusting this.
         assert is_persisted(None) is True
 
@@ -122,7 +122,7 @@ class TestPut:
         fake_redis: aioredis.Redis,
         mock_author: MagicMock,
     ) -> None:
-        """persisted=False means "no entry of mine is on that list" and redis_pop_for
+        """persisted=False means "no entry of mine is on that list" and finish_failed_dequeue
         honours it at the dequeue, so writing one here would leave an entry nothing
         ever LPOPs — the mirror one ahead of memory forever."""
         await gq.put([_qobj(1, mock_author, persisted=False)])
@@ -189,7 +189,6 @@ class TestPut:
     ) -> None:
         recorded: list[str] = []
         original_batch = store.push_queue_batch
-        original_single = store.push_queue
 
         # Return the wrapped result, never None: the push methods now answer
         # whether the write LANDED, and the queue reads that to decide whether the
@@ -198,13 +197,8 @@ class TestPut:
             recorded.append(f"batch:{len(entries)}")
             return await original_batch(entries)
 
-        async def spy_single(entry: Any) -> bool:
-            recorded.append("single")
-            return await original_single(entry)
-
         store.push_queue_batch = spy_batch
-        store.push_queue = spy_single
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)], batch=True)
+        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
         assert recorded == ["batch:2"]
 
     async def test_a_large_batch_is_pushed_in_chunks_that_yield(
@@ -242,7 +236,7 @@ class TestPut:
         ticker = asyncio.create_task(_tick())
         await asyncio.sleep(0)
         try:
-            await gq.put([_qobj(n, mock_author) for n in range(8)], batch=True)
+            await gq.put([_qobj(n, mock_author) for n in range(8)])
         finally:
             ticker.cancel()
         assert sizes == [3, 3, 2]
@@ -265,7 +259,7 @@ class TestPut:
             return calls != 2
 
         store.push_queue_batch = fail_second
-        await gq.put([_qobj(n, mock_author) for n in range(_PUT_CHUNK * 3)], batch=True)
+        await gq.put([_qobj(n, mock_author) for n in range(_PUT_CHUNK * 3)])
         assert calls == 2
         assert gq.mirror_dirty
 
@@ -287,7 +281,7 @@ class TestPut:
         """One shape for every item: a track still waiting to resolve is written
         as a "qobj" entry carrying its term under `ytsearch`."""
         src = unresolved("some song")
-        await gq.put([src], batch=True)
+        await gq.put([src])
         expected = SongQueueEntry.from_queue_object(src).to_redis()
         assert expected.startswith(b'{"type":"qobj"')
         assert b'"ytsearch":"ytsearch:some song"' in expected
@@ -301,15 +295,15 @@ class TestPut:
         Redis push (matching the original queue_put ordering)."""
         gq = GuildQueue(mock_guild, store)
         sizes_at_push: list[int] = []
-        original = store.push_queue
+        original = store.push_queue_batch
 
-        async def spy(entry: Any) -> bool:
+        async def spy(entries: Any) -> bool:
             sizes_at_push.append(gq.qsize())
-            return await original(entry)
+            return await original(entries)
 
-        store.push_queue = spy
+        store.push_queue_batch = spy
         await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
-        assert sizes_at_push == [2, 2]
+        assert sizes_at_push == [2]
 
     async def test_works_without_redis(
         self, gq_no_redis: GuildQueue, mock_author: MagicMock
@@ -341,7 +335,6 @@ class TestRemoveByOriginSurvivesARestart:
                 for n in range(1, 4)
             ]
             + [_qobj(99, mock_author)],  # queued separately, must survive
-            batch=True,
         )
 
         # The restart: nothing in memory, everything from the mirror, read the
@@ -384,7 +377,6 @@ class TestRemoveByOriginSurvivesARestart:
                 )
                 for n, tid in enumerate((track, "1MyxbTuLbPqIqHzYhGWHNz"), start=1)
             ],
-            batch=True,
         )
 
         restored = GuildQueue(mock_guild, store)
@@ -1549,7 +1541,7 @@ class TestPutFront:
         # restore_crashed() puts the crashed head on the in-memory legs only;
         # rebuild the Redis leg to mirror that state (put() above wrote both).
         await fake_redis.delete(store.queue_key())
-        await store.push_queue(SongQueueEntry.from_queue_object(b))
+        await store.push_queue_batch([SongQueueEntry.from_queue_object(b)])
 
         x = _qobj(10, mock_author)
         await gq.put_front([x])
@@ -2871,7 +2863,7 @@ class TestRestoreEntries:
             self._entry(3, mock_author.id),
         ]
         for entry in entries:
-            await store.push_queue(entry)
+            await store.push_queue_batch([entry])
 
         assert await gq.restore_entries(entries) == 2
         assert gq.mirror_dirty
@@ -2880,14 +2872,14 @@ class TestRestoreEntries:
         # Two song starts settled the way the playback loop settles them: a stale
         # mirror is REPLACED from memory, a clean one LPOPed.
         for _ in range(2):
-            item = await gq.get()
+            await gq.get()
             stale = gq.mirror_dirty
             async with gq.commit_dequeue(gq.generation) as ok:
                 assert ok
                 if stale:
                     landed = await store.rebuild_queue(gq.mirror_entries())
                 else:
-                    await gq.redis_pop_for(item)
+                    await store.pop_queue()
                     landed = True
                 gq.note_mirror_write(landed=landed, retired=not stale)
 
@@ -2908,9 +2900,9 @@ class TestRestoreEntries:
         entry it dropped itself."""
         mock_guild.get_member = MagicMock(return_value=mock_author)
         readable = [self._entry(1, mock_author.id), self._entry(3, mock_author.id)]
-        await store.push_queue(readable[0])
+        await store.push_queue_batch([readable[0]])
         await fake_redis.rpush(store.queue_key(), b"not json")
-        await store.push_queue(readable[1])
+        await store.push_queue_batch([readable[1]])
 
         assert await gq.restore_entries(readable, unreadable=1) == 2
         assert gq.mirror_dirty
@@ -3314,50 +3306,6 @@ class TestDisplayAccess:
 
 
 class TestDequeueBookkeeping:
-    async def test_redis_pop_for_persisted_item(
-        self,
-        gq: GuildQueue,
-        fake_redis: aioredis.Redis,
-        store: GuildRedisStore,
-        mock_author: MagicMock,
-    ) -> None:
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
-        assert await gq.redis_pop_for(_qobj(1, mock_author)) is True
-        redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert len(redis_items) == 1
-
-    async def test_redis_pop_skipped_for_unpersisted_item(
-        self,
-        gq: GuildQueue,
-        fake_redis: aioredis.Redis,
-        store: GuildRedisStore,
-        mock_author: MagicMock,
-    ) -> None:
-        await gq.put([_qobj(1, mock_author)])
-        # Nothing to pop is a landed pop: the list already agrees.
-        assert await gq.redis_pop_for(_qobj(99, mock_author, persisted=False)) is True
-        redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert len(redis_items) == 1  # untouched
-
-    async def test_explicit_persisted_false_beats_the_none_default(
-        self,
-        gq: GuildQueue,
-        fake_redis: aioredis.Redis,
-        store: GuildRedisStore,
-        mock_author: MagicMock,
-    ) -> None:
-        """item=None defaults to popping; the override is the only way a caller
-        whose claim is not a QueueObject can say otherwise. The playback loop's
-        prefetched branch is that caller."""
-        await gq.put([_qobj(1, mock_author)])
-        await gq.redis_pop_for(None, persisted=False)
-        assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 1
-
-        # And the default still pops, so the override is doing the work rather
-        # than the call shape.
-        await gq.redis_pop_for(None)
-        assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 0
-
     async def test_finish_failed_dequeue_forwards_the_override(
         self,
         gq: GuildQueue,
@@ -3647,7 +3595,7 @@ class TestRequeueFrontSwap:
         outcome = await remove_by(gq, second.webpage_url)
         async with gq.commit_dequeue(gq.generation) as committed:
             assert committed
-            await gq.redis_pop_for(None)
+            await store.pop_queue()
 
         assert outcome.removed == [second]
         assert calls == ["rebuild_queue"]
@@ -4144,14 +4092,14 @@ async def _stall_one_put(
         await stall.wait()
         return True
 
-    original = store.push_queue
-    store.push_queue = _hang
+    original = store.push_queue_batch
+    store.push_queue_batch = _hang
     try:
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0.01):
                 await gq.put([item])
     finally:
-        store.push_queue = original
+        store.push_queue_batch = original
 
 
 class TestStaleMirror:
@@ -4479,13 +4427,13 @@ class TestPutClearMutualExclusion:
         lands after clear's DEL and resurrects the entry as a ghost that the
         next dequeue would LPOP instead of its own."""
         release = asyncio.Event()
-        original_push = store.push_queue
+        original_push = store.push_queue_batch
 
-        async def gated_push(entry: Any) -> None:
+        async def gated_push(entries: Any) -> bool:
             await release.wait()
-            await original_push(entry)
+            return await original_push(entries)
 
-        with patch.object(store, "push_queue", new=gated_push):
+        with patch.object(store, "push_queue_batch", new=gated_push):
             put_task = asyncio.create_task(gq.put([_qobj(1, mock_author)]))
             await asyncio.sleep(0)  # put reaches the gated push, holding the mutex
             clear_task = asyncio.create_task(gq.clear())
@@ -4812,37 +4760,31 @@ class TestASwallowedAppendMarksTheMirrorStale:
         async def _refused(*_a: Any, **_k: Any) -> bool:
             return False
 
-        store.push_queue = _refused
+        store.push_queue_batch = _refused
         await gq.put([_qobj(1, mock_author)])
 
         assert gq.mirror_dirty
 
-    async def test_a_swallowed_batch_push_marks_it(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
-    ) -> None:
-        async def _refused(*_a: Any, **_k: Any) -> bool:
-            return False
-
-        store.push_queue_batch = _refused
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)], batch=True)
-
-        assert gq.mirror_dirty
-
     async def test_one_refused_push_of_several_marks_it(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        mock_author: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Per-entry RPUSHes: the mirror is wrong if ANY of them was swallowed."""
-        original = store.push_queue
+        """The mirror is wrong if ANY chunk was swallowed, not just the first."""
+        monkeypatch.setattr("src.guild_queue._PUT_CHUNK", 1)
+        original = store.push_queue_batch
         calls = 0
 
-        async def _second_fails(entry: Any) -> bool:
+        async def _second_fails(entries: Any) -> bool:
             nonlocal calls
             calls += 1
             if calls == 2:
                 return False
-            return await original(entry)
+            return await original(entries)
 
-        store.push_queue = _second_fails
+        store.push_queue_batch = _second_fails
         await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
 
         assert gq.mirror_dirty
@@ -4926,7 +4868,7 @@ class TestTheQueueKeyOutlivesALongSession:
         fake_redis: aioredis.Redis,
         mock_author: MagicMock,
     ) -> None:
-        await gq.put([_qobj(n, mock_author) for n in range(1, 6)], batch=True)
+        await gq.put([_qobj(n, mock_author) for n in range(1, 6)])
         for _ in range(3):
             # Most of a day since the enqueue, with no queue write in between.
             await fake_redis.expire(store.queue_key(), 600)
@@ -4940,7 +4882,7 @@ class TestTheQueueKeyOutlivesALongSession:
                 gq.note_mirror_write(landed=landed, retired=True)
             assert await fake_redis.ttl(store.queue_key()) == GUILD_TTL
 
-        await gq.put([_qobj(9, mock_author)], batch=True)
+        await gq.put([_qobj(9, mock_author)])
 
         stored = await fake_redis.lrange(store.queue_key(), 0, -1)
         assert stored == [entry.to_redis() for entry in gq.mirror_entries()]

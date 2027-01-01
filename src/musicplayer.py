@@ -1023,11 +1023,10 @@ class MusicPlayer:
         prefetch: bool = True,
     ) -> None:
         """Enqueue and, optionally, kick off stream prefetch. prefetch=False for bulk
-        playlist enqueues: one batch round-trip, and no per-item tasks — N
-        concurrent prefetches mint stream URLs that expire before playback reaches
-        them. _prefetch_next_song covers one-ahead prefetch as songs play."""
+        playlist enqueues: N concurrent prefetches mint stream URLs that expire
+        before playback reaches them. _prefetch_next_song covers one-ahead prefetch as songs play."""
         items: list[QueueObject] = [obj] if isinstance(obj, QueueObject) else list(obj)
-        items = await self.queue.put(items, batch=not prefetch)
+        items = await self.queue.put(items)
         if prefetch and self.store is not None:
             for item in items:
                 if not item.unresolved:

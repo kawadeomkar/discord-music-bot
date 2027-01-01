@@ -1355,7 +1355,7 @@ class TestALateReplyIsNotResent:
             pool = create_redis_pool()
             store = GuildRedisStore(aioredis.Redis(connection_pool=pool), guild_id=1)
             try:
-                assert await store.push_queue(self._entry()) is False
+                assert await store.push_queue_batch([self._entry()]) is False
                 assert await redis.llen(store.queue_key()) == 1
                 await redis.rpush(store.queue_key(), self._entry().to_redis())
                 assert await store.remove_queue_entries([self._entry()]) == 0

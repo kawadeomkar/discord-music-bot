@@ -223,7 +223,6 @@ class TestSendOnce:
     @pytest.mark.parametrize(
         ("method", "args", "command", "not_landed"),
         [
-            ("push_queue", (_queued(),), b"RPUSH", False),
             ("push_queue_batch", ([_queued()],), b"RPUSH", False),
             ("push_queue_front", ([_queued()],), b"LPUSH", False),
             ("pop_queue", (), b"LPOP", False),
@@ -430,18 +429,11 @@ async def _assert_still_parked(
     assert await fake_redis.exists(store.now_playing_key()) == 1
 
 
-class TestPushQueue:
-    async def test_rpush_adds_entry_bytes(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await store.push_queue(_entry(1))
-        items = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert items == [_entry(1).to_redis()]
-
+class TestPushQueueBatch:
     async def test_sets_ttl_on_queue_key(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
-        await store.push_queue(_entry(1))
+        await store.push_queue_batch([_entry(1)])
         ttl = await fake_redis.ttl(store.queue_key())
         assert ttl > 0
 
@@ -452,7 +444,7 @@ class TestPushQueue:
         now_playing."""
         await fake_redis.hset(store.now_playing_key(), b"title", b"Song")
         await fake_redis.expire(store.now_playing_key(), 5)
-        await store.push_queue(_entry(1))
+        await store.push_queue_batch([_entry(1)])
         ttl = await fake_redis.ttl(store.now_playing_key())
         assert ttl > 5
 
@@ -461,14 +453,9 @@ class TestPushQueue:
     ) -> None:
         """The history key is persistent — _pipe_expire_all must leave it alone."""
         await fake_redis.lpush(store.history_key(), b'"entry"')
-        await store.push_queue(_entry(1))
+        await store.push_queue_batch([_entry(1)])
         assert await fake_redis.ttl(store.history_key()) == -1
 
-    async def test_swallows_redis_error(self, broken_store: GuildRedisStore) -> None:
-        await broken_store.push_queue(_entry(1))  # must not raise
-
-
-class TestPushQueueBatch:
     async def test_rpush_all_entries_in_order(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:

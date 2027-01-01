@@ -248,7 +248,7 @@ Rules encoded in the class (violating any of these corrupts the queue or Redis):
 - Every multi-leg mutation (`put`, `put_front`, `clear`, `shuffle`, `remove`,
   `finish_failed_dequeue`) runs under one bulk-mutation mutex.
 - A dequeue is **two-phase**: `get()` advances `_cursor`; the item and the Redis LPOP
-  settle later via `commit_dequeue()` / `redis_pop_for()` (or are undone via
+  settle later via `commit_dequeue()` (or are undone via
   `requeue_front()` / retired via `finish_failed_dequeue()`). `put_front` inserts at
   `_cursor`, which IS inserting behind the in-flight head.
 - **`_sync_wake()` is the only writer of `_wake`.** A stale set
@@ -286,11 +286,11 @@ Rules encoded in the class (violating any of these corrupts the queue or Redis):
 - Redis rebuilds (`rebuild_queue`) are MULTI DELETE+RPUSH so a concurrent LPOP never
   observes an empty-window queue.
 - Every mirror write **from a bulk mutation** — `clear`, `shuffle`, `remove` — goes
-  through `_write_mirror(items, *, removed=())`, which owns the rebuild / DELETE / LREM
-  choice. `finish_failed_dequeue` LPOPs its one entry through `redis_pop_for` and marks
+  through `_write_mirror(*, removed=())`, which owns the rebuild / DELETE / LREM
+  choice. `finish_failed_dequeue` LPOPs its one entry itself and marks
   `mirror_dirty` when that LPOP is refused or cut short. The APPEND paths do not use
   `_write_mirror` either, deliberately:
-  `put`/`put_front` call `push_queue`/`push_queue_batch`/`push_queue_front` directly,
+  `put`/`put_front` call `push_queue_batch`/`push_queue_front` directly,
   because routing an append through `_write_mirror` turns an O(1) RPUSH into a full
   rebuild under the mutex on every `-play`. They join it only while `mirror_dirty`
   says the list is the wrong shape, where the rebuild IS the repair. Empty means

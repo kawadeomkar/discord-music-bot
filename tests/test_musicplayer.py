@@ -2148,7 +2148,6 @@ class TestQueueRemoveWithAPrefetch:
                     for n in range(7)
                 ),
             ],
-            batch=True,
         )
         snapshot = await store.get_playback_snapshot()
         assert snapshot is not None
@@ -9788,7 +9787,9 @@ class TestLoop:
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
-        await music_player.store.push_queue(SongQueueEntry.from_queue_object(queue_obj))
+        await music_player.store.push_queue_batch(
+            [SongQueueEntry.from_queue_object(queue_obj)]
+        )
         seed_queue(music_player.queue, queue_obj)
 
         with patch.object(
@@ -9824,14 +9825,16 @@ class TestLoop:
             requester=mock_author,
             persisted=False,
         )
-        await music_player.store.push_queue(
-            SongQueueEntry.from_queue_object(
-                QueueObject(
-                    webpage_url="https://yt.com/v=real",
-                    title="Real Song",
-                    requester=mock_author,
+        await music_player.store.push_queue_batch(
+            [
+                SongQueueEntry.from_queue_object(
+                    QueueObject(
+                        webpage_url="https://yt.com/v=real",
+                        title="Real Song",
+                        requester=mock_author,
+                    )
                 )
-            )
+            ]
         )
         seed_queue(music_player.queue, crashed)
 
