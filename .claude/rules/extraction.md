@@ -90,7 +90,9 @@ winning fallback is promoted onto the info-dict wholesale (URL plus format shape
 playing) and the entry is **rewritten**, or a cached ladder re-probes its own dead head
 every play until the TTL lapses. A freshly extracted dict is copied before the walk,
 since `_extract_once` shares it with every joiner. Only when every rung is dead is the
-entry dropped and re-extracted once. Prefetch and the stream warm probe only the head.
+song re-extracted, up to `_MAX_STREAM_EXTRACTIONS` (**3**) fresh extractions: YouTube
+refuses about one lookup in four by its visitor id, and each extraction draws a new id.
+The background prefetch spends one. Prefetch and the stream warm probe only the head.
 A URL revoked in the seconds between probe and first read is caught post-hoc by
 `produced_audio`, and the loop then retries the song (see playback.md). The probe is **tri-state** (`StreamProbe`), and the third
 value is load-bearing: a probe that never completed is `UNCONFIRMED`, not `DEAD` and not
@@ -104,7 +106,7 @@ candidate shares one host and one `expire`, so a probe that could not complete f
 rung will not complete for the next. An
 unconfirmed **cached** URL is dropped and re-extracted for a freshly signed one, which
 lands on the same edge and format and so cures an early revocation; that drop is FREE
-(never charged against `_MAX_STREAM_EXTRACTIONS`, which is **1**), is suppressed once
+(never charged against `_MAX_STREAM_EXTRACTIONS`), is suppressed once
 `probe_path_looks_broken()` says the probe rather than the URL is at fault, and is
 declined by the background prefetch (`allow_reextract=False`), whose cancellation every
 bulk mutation waits on. HTTP 429/5xx are UNCONFIRMED, not DEAD.

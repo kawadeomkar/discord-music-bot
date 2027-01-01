@@ -17,6 +17,18 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.17 — 2027-01-01
+
+**A song YouTube refuses is looked up again before the bot gives up on it.** On some
+nights YouTube hands out links it then refuses, for about one lookup in four, and the
+song ended in "Failed to load the next song". The bot now looks the song up again, up to
+three times, which usually plays it. When YouTube refuses all three, the same message
+arrives about 3 seconds later than before. A private or removed video still fails at
+once. Preparing the next song while another plays still tries only once.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.66.4 — 2026-12-31
 
 **Every server resumes after a restart, not only the first twenty.** On startup the bot
