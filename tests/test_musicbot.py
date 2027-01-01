@@ -295,6 +295,12 @@ class TestMusicBotInit:
         mock_bot.redis = mock_redis
         assert MusicBot(mock_bot).redis is mock_redis
 
+    def test_builds_its_registry_and_watchdog(self, mock_bot: MagicMock) -> None:
+        # Every cog fixture assigns its own, so only this reads the real ones.
+        cog = MusicBot(mock_bot)
+        assert cog.mps == {}
+        assert cog.voice_watchdog._countdowns == {}
+
     def test_reads_history_archive_from_bot(self, mock_bot: MagicMock) -> None:
         # -ping's Postgres row reads this. MusicBotApp.setup_hook builds the
         # archive before load_extension constructs the cog, so it is always set

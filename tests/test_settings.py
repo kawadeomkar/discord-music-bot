@@ -1455,6 +1455,9 @@ class TestDebugDefaultIsSessionOnly:
             assert cog.debug_settings.enabled(42) is True
             bot_settings.set_debug_default(None)
             assert cog.debug_settings.default is False
+            # No cog loaded: the value is held and nothing raises.
+            unloaded = BotSettings(_bot(cog=None), redis=None, ignore_stored=False)
+            unloaded.set_debug_default(True)
         finally:
             await cog.debug_settings.aclose()
 
