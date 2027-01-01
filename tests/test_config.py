@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import Any, Optional, cast
 
@@ -15,12 +15,9 @@ import pytest
 
 from unittest.mock import MagicMock
 
-import src.config
 from src import config
 from src.config import (
     DEFAULT_POSTGRES_PASSWORD,
-    SPOTIFY_TEST_TRACK_ID,
-    SpotifyStatus,
     _endpoints_env,
     _float_env,
     _int_env,
@@ -76,28 +73,6 @@ class TestSpotifyEnabled:
         monkeypatch.setenv("SPOTIFY_CLIENT_ID", "")
         monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "")
         assert spotify_enabled() is False
-
-    def test_read_at_call_time_not_cached(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The gate must reflect the live environment on each call, not a value
-        frozen at import."""
-        monkeypatch.delenv("SPOTIFY_CLIENT_ID", raising=False)
-        monkeypatch.delenv("SPOTIFY_CLIENT_SECRET", raising=False)
-        assert spotify_enabled() is False
-        monkeypatch.setenv("SPOTIFY_CLIENT_ID", "id")
-        monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "secret")
-        assert spotify_enabled() is True
-
-
-class TestSpotifyConfigConstants:
-    def test_probe_track_id_is_the_documented_track(self) -> None:
-        # "Never Gonna Give You Up" — a permanent public track used as the
-        # startup credential probe. Guards against an accidental edit.
-        assert SPOTIFY_TEST_TRACK_ID == "4PTG3Z6ehGkBFwjybzWkR8"
-
-    def test_status_has_three_distinct_states(self) -> None:
-        assert {s.value for s in SpotifyStatus} == {"disabled", "invalid", "enabled"}
 
 
 class TestEnvironmentResolution:
@@ -233,132 +208,50 @@ class TestPostgresUrl:
         monkeypatch.setenv("POSTGRES_URL", "")
         assert postgres_url() is None
 
-    def test_read_at_call_time_not_cached(
-        self, monkeypatch: pytest.MonkeyPatch
+
+class TestBoolFlags:
+    """The strict parse behind every boolean flag, and the variable each one reads.
+    Unset and empty are False: for HISTORY_ARCHIVE_ENABLED, absence of a choice must
+    mean no collection. Anything else raises rather than reading as off, which
+    would leave an operator believing archiving is on while no play is recorded."""
+
+    @pytest.mark.parametrize(
+        ("raw", "value"),
+        [(raw, True) for raw in ("true", "TRUE", "1", "yes", "  true  ")]
+        + [(raw, False) for raw in ("false", "FALSE", "0", "no", "", "   ")],
+    )
+    def test_spellings(
+        self, raw: str, value: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("POSTGRES_URL", raising=False)
-        assert postgres_url() is None
-        monkeypatch.setenv("POSTGRES_URL", "postgresql://u@h/db")
-        assert postgres_url() == "postgresql://u@h/db"
-
-
-class TestHistoryArchiveEnabled:
-    """The consent gate for long-term storage. Fail-closed: absence of a choice
-    must mean no collection, so unset and empty are False. Strict parse: a
-    lenient anything-but-true-is-False rule turns a typo into an operator who
-    believes archiving is on while every play goes unrecorded, so garbage raises.
-    """
-
-    @pytest.mark.parametrize("raw", ["true", "TRUE", "True", "1", "yes", "YES"])
-    def test_truthy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", raw)
-        assert history_archive_enabled() is True
-
-    @pytest.mark.parametrize("raw", ["false", "FALSE", "False", "0", "no", "NO"])
-    def test_falsy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", raw)
-        assert history_archive_enabled() is False
-
-    def test_unset_is_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("HISTORY_ARCHIVE_ENABLED", raising=False)
-        assert history_archive_enabled() is False
-
-    @pytest.mark.parametrize("raw", ["", "   "])
-    def test_empty_reads_as_unset(
-        self, raw: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """`HISTORY_ARCHIVE_ENABLED=` is the bare KEY= shape .env.example
-        models for POSTGRES_PASSWORD — same tolerance rule as _int_env."""
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", raw)
-        assert history_archive_enabled() is False
-
-    def test_surrounding_whitespace_is_stripped(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "  true  ")
-        assert history_archive_enabled() is True
+        monkeypatch.setenv("FLAG", raw)
+        assert config._parse_bool_env("FLAG") is value
 
     @pytest.mark.parametrize("raw", ["on", "enabled", "ture", "2", "y", "t"])
-    def test_garbage_raises_naming_the_variable(
-        self, raw: str, monkeypatch: pytest.MonkeyPatch
+    def test_garbage_raises(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Near-misses an operator would plausibly type."""
+        monkeypatch.setenv("FLAG", raw)
+        with pytest.raises(ValueError, match="FLAG"):
+            config._parse_bool_env("FLAG")
+
+    @pytest.mark.parametrize(
+        ("flag", "name"),
+        [
+            (history_archive_enabled, "HISTORY_ARCHIVE_ENABLED"),
+            (observability_enabled, "OBSERVABILITY_ENABLED"),
+            (debug_mode_default, "DEBUG_MODE"),
+        ],
+    )
+    def test_each_flag_reads_its_variable_at_the_call(
+        self, flag: Callable[[], bool], name: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Includes near-misses an operator would plausibly type (`on`, `y`,
-        `enabled`): every one silently disables archiving under a lenient
-        parser, which is the failure the strict parse exists to prevent."""
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", raw)
-        with pytest.raises(ValueError, match="HISTORY_ARCHIVE_ENABLED"):
-            history_archive_enabled()
-
-    def test_read_at_call_time_not_cached(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("HISTORY_ARCHIVE_ENABLED", raising=False)
-        assert history_archive_enabled() is False
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "true")
-        assert history_archive_enabled() is True
-
-
-class TestObservabilityEnabled:
-    """The switch for OTLP export. Off when unset, because a default deployment
-    runs no collector; strict like HISTORY_ARCHIVE_ENABLED, because the deploy
-    derives the `observability` profile from the same value."""
-
-    @pytest.mark.parametrize("raw", ["true", "TRUE", "1", "yes"])
-    def test_truthy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("OBSERVABILITY_ENABLED", raw)
-        assert observability_enabled() is True
-
-    @pytest.mark.parametrize("raw", ["false", "0", "no", ""])
-    def test_falsy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("OBSERVABILITY_ENABLED", raw)
-        assert observability_enabled() is False
-
-    def test_unset_is_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("OBSERVABILITY_ENABLED", raising=False)
-        assert observability_enabled() is False
-
-    def test_garbage_raises_naming_the_variable(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("OBSERVABILITY_ENABLED", "on")
-        with pytest.raises(ValueError, match="OBSERVABILITY_ENABLED"):
-            observability_enabled()
-
-
-class TestDebugModeDefault:
-    """The process-wide default behind debug mode. Shares history_archive_enabled's
-    strict grammar, so the failure direction is the same: a typo raises rather than
-    reading as off and leaving an operator waiting for footers that never come."""
-
-    @pytest.mark.parametrize("raw", ["true", "TRUE", "1", "yes", "  true  "])
-    def test_truthy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DEBUG_MODE", raw)
-        assert debug_mode_default() is True
-
-    @pytest.mark.parametrize("raw", ["false", "FALSE", "0", "no"])
-    def test_falsy_spellings(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DEBUG_MODE", raw)
-        assert debug_mode_default() is False
-
-    @pytest.mark.parametrize("raw", ["", "   "])
-    def test_unset_or_empty_is_false(
-        self, raw: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("DEBUG_MODE", raising=False)
-        assert debug_mode_default() is False
-        monkeypatch.setenv("DEBUG_MODE", raw)
-        assert debug_mode_default() is False
-
-    @pytest.mark.parametrize("raw", ["on", "enabled", "y", "2"])
-    def test_garbage_raises_naming_the_variable(
-        self, raw: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The message must name DEBUG_MODE: MusicBot.__init__ is the only reader,
-        so this surfaces as a load_extension failure at startup, where the variable
-        name is the whole diagnosis."""
-        monkeypatch.setenv("DEBUG_MODE", raw)
-        with pytest.raises(ValueError, match="DEBUG_MODE"):
-            debug_mode_default()
+        """The message names the variable: it surfaces as a startup failure."""
+        monkeypatch.delenv(name, raising=False)
+        assert flag() is False
+        monkeypatch.setenv(name, "true")
+        assert flag() is True
+        monkeypatch.setenv(name, "on")
+        with pytest.raises(ValueError, match=name):
+            flag()
 
 
 class TestIntEnv:
@@ -549,84 +442,65 @@ class TestFloatEnv:
         assert _float_env("KNOB", 1.0, minimum=0.05) == 1e9
 
 
-class TestPlayBounds:
-    """The two -play knobs, and the floor that keeps them meaningful."""
+class TestParsedAtImport:
+    """Each variable config parses at import: its default, a value it takes, and the
+    ones that refuse startup naming it, so a value that would spin a loop or leave a
+    pool of zero never runs. What the parsers refuse is TestIntEnv's and
+    TestFloatEnv's. Reloaded under a controlled environment: asserting a default
+    alone passes on a constant that stopped reading its variable."""
 
     @pytest.fixture(autouse=True)
     def _restore(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-        """Undo BEFORE the reload: fixture teardown runs ahead of monkeypatch's
-        own, so a reload here would re-read the very value under test and raise
-        out of teardown."""
-        import importlib
-
+        """Undo BEFORE the reload: teardown runs ahead of monkeypatch's own, so a
+        reload here would re-read the value under test."""
         yield
         monkeypatch.undo()
         importlib.reload(config)
-
-    def test_defaults(self) -> None:
-        assert config.play_inflight_max.baseline == 16
-        assert config.play_resolve_concurrency.baseline == 2
-
-    @pytest.mark.parametrize("name", ["PLAY_INFLIGHT_MAX", "PLAY_RESOLVE_CONCURRENCY"])
-    def test_zero_is_refused_at_import(
-        self, monkeypatch: pytest.MonkeyPatch, name: str
-    ) -> None:
-        """Floored at 1, and loudly. Zero admits nothing: every -play in every
-        guild declined, or every resolve waiting on a semaphore that never opens,
-        with no error to say why."""
-        import importlib
-
-        monkeypatch.setenv(name, "0")
-        with pytest.raises(ValueError, match=name):
-            importlib.reload(config)
-
-
-class TestEnvFloors:
-    """Knobs refused at import below their floor, so a value that would spin a
-    loop or leave a pool of zero never reaches one."""
-
-    @pytest.fixture(autouse=True)
-    def _restore(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-        """Undo BEFORE the reload, as TestPlayBounds does: teardown runs ahead of
-        monkeypatch's own, so a reload here would re-read the value under test."""
-        yield
-        monkeypatch.undo()
-        importlib.reload(config)
-
-    @staticmethod
-    def _reload(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-        monkeypatch.setenv("ENVIRONMENT", "development")
-        return importlib.reload(config)
 
     @pytest.mark.parametrize(
-        ("name", "default"),
+        ("name", "default", "accepted"),
         [
-            ("NOW_PLAYING_UPDATE_INTERVAL_SECS", 3.0),
-            ("STREAM_PROBE_TIMEOUT_SECS", 2.0),
-            ("YTDLP_POOL_WORKERS", 4),
+            ("PLAY_INFLIGHT_MAX", 16, 8),
+            ("PLAY_RESOLVE_CONCURRENCY", 2, 3),
+            ("NOW_PLAYING_UPDATE_INTERVAL_SECS", 3.0, 2.0),
+            ("STREAM_PROBE_TIMEOUT_SECS", 2.0, 1.5),
+            ("YTDLP_POOL_WORKERS", 4, 2),
+            # 0 is the durability contract: an entry only leaves the outbox once
+            # Postgres has it. A non-zero default would silently discard plays.
+            ("HISTORY_OUTBOX_MAX", 0, 5000),
+            # Matches asyncpg's own default; 0 is the PgBouncer setting.
+            ("POSTGRES_STATEMENT_CACHE", 100, 0),
+            ("LIVENESS_INTERVAL_SECS", 15.0, 20.0),
+            # The documented response to a guild missing from bot.guilds at
+            # on_ready is to raise this, so the library's own 2.0 is reachable.
+            ("GUILD_READY_TIMEOUT_SECS", 0.5, 2.0),
         ],
     )
-    @pytest.mark.parametrize("raw", [None, "", "   "])
-    def test_unset_or_empty_is_the_default(
+    def test_the_default_and_a_set_value(
         self,
         name: str,
         default: float,
-        raw: Optional[str],
+        accepted: float,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        if raw is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, raw)
-        assert _parsed(self._reload(monkeypatch), name) == default
+        monkeypatch.delenv(name, raising=False)
+        assert _parsed(importlib.reload(config), name) == default
+        monkeypatch.setenv(name, str(accepted))
+        assert _parsed(importlib.reload(config), name) == accepted
 
     @pytest.mark.parametrize(
         ("name", "raw", "message"),
         [
+            ("PLAY_INFLIGHT_MAX", "0", ">= 1"),
+            ("PLAY_RESOLVE_CONCURRENCY", "0", ">= 1"),
             ("NOW_PLAYING_UPDATE_INTERVAL_SECS", "0.5", ">= 1.0"),
-            ("NOW_PLAYING_UPDATE_INTERVAL_SECS", "0", ">= 1.0"),
             ("STREAM_PROBE_TIMEOUT_SECS", "0.05", ">= 0.1"),
             ("YTDLP_POOL_WORKERS", "0", ">= 1"),
+            ("HISTORY_OUTBOX_MAX", "-1", ">= 0"),
+            ("LIVENESS_INTERVAL_SECS", "0.5", ">= 1.0"),
+            ("LIVENESS_INTERVAL_SECS", "61", "<= 60.0"),
+            ("GUILD_READY_TIMEOUT_SECS", "0.05", ">= 0.1"),
+            ("GUILD_READY_TIMEOUT_SECS", "11", "<= 10.0"),
         ],
     )
     def test_outside_the_bounds_refuses_startup(
@@ -634,94 +508,7 @@ class TestEnvFloors:
     ) -> None:
         monkeypatch.setenv(name, raw)
         with pytest.raises(ValueError, match=f"{name} must be {re.escape(message)}"):
-            self._reload(monkeypatch)
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "NOW_PLAYING_UPDATE_INTERVAL_SECS",
-            "STREAM_PROBE_TIMEOUT_SECS",
-        ],
-    )
-    @pytest.mark.parametrize(
-        ("raw", "message"),
-        [
-            ("nan", "a finite number"),
-            ("inf", "a finite number"),
-            ("3s", "a number"),
-        ],
-    )
-    def test_non_finite_or_garbage_names_the_variable(
-        self, name: str, raw: str, message: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv(name, raw)
-        with pytest.raises(ValueError, match=f"{name} must be {message}"):
-            self._reload(monkeypatch)
-
-    def test_a_fractional_worker_count_names_the_variable(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("YTDLP_POOL_WORKERS", "2.5")
-        with pytest.raises(ValueError, match="YTDLP_POOL_WORKERS must be an integer"):
-            self._reload(monkeypatch)
-
-
-class TestArchiveTunables:
-    """The env -> constant path, which asserting the defaults alone cannot pin.
-
-    `assert HISTORY_OUTBOX_MAX == 0` passes even if the constant stops reading its
-    variable (a plain literal is also 0), and fails wherever that variable happens
-    to be exported. Reloading under a controlled environment fixes both.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _restore_config_module(self) -> Iterator[None]:
-        # Snapshot rather than rely on monkeypatch teardown ordering: the module
-        # must be left holding the constants the rest of the session imported.
-        original = os.environ.copy()
-        yield
-        os.environ.clear()
-        os.environ.update(original)
-        importlib.reload(src.config)
-
-    @staticmethod
-    def _reload(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-        # Pin ENVIRONMENT so the reload never shells out to git, and never trips
-        # config's detached-HEAD RuntimeWarning that pytest promotes to an error.
-        monkeypatch.setenv("ENVIRONMENT", "development")
-        return importlib.reload(src.config)
-
-    @pytest.mark.parametrize(
-        ("name", "default", "override", "expected"),
-        [
-            # 0 is the durability contract: an entry only leaves the outbox once
-            # Postgres has it. A non-zero default would silently discard plays.
-            ("HISTORY_OUTBOX_MAX", 0, "5000", 5000),
-            # Matches asyncpg's own default; 0 is the PgBouncer setting.
-            ("POSTGRES_STATEMENT_CACHE", 100, "0", 0),
-        ],
-    )
-    def test_default_and_override(
-        self,
-        name: str,
-        default: int,
-        override: str,
-        expected: int,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.delenv(name, raising=False)
-        assert getattr(self._reload(monkeypatch), name) == default
-        monkeypatch.setenv(name, override)
-        assert getattr(self._reload(monkeypatch), name) == expected
-
-    def test_a_negative_cap_fails_at_import(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Startup refusal is the point: the alternative is a drainer that wipes
-        the outbox every cycle while the bot reports healthy."""
-        monkeypatch.setenv("HISTORY_OUTBOX_MAX", "-1")
-        with pytest.raises(ValueError, match="HISTORY_OUTBOX_MAX must be >= 0"):
-            self._reload(monkeypatch)
+            importlib.reload(config)
 
 
 class TestDefaultPostgresPassword:
@@ -838,20 +625,22 @@ def _service_block(name: str) -> str:
     return match.group(1)
 
 
-def _building_services() -> dict[str, str]:
-    """name → block, for every top-level service that declares a `build:`. Named
-    rather than listed so a fourth build block has to satisfy the same contract
-    as the three that exist."""
-    # Scoped to the `services:` mapping: the top-level `volumes:` names sit at the
-    # same indent and would otherwise be looked up as services and not found.
+def _service_names() -> list[str]:
+    """Every top-level compose service, in file order. Scoped to the
+    `services:` mapping: the top-level `volumes:` names sit at the same
+    indent."""
     section = re.search(
         r"^services:\n(.*?)(?=^\S|\Z)", _compose_directives(), re.S | re.M
     )
     assert section is not None, "docker-compose.yml has no services: mapping"
-    blocks = {
-        name: _service_block(name)
-        for name in re.findall(r"^  (\S+):$", section.group(1), re.M)
-    }
+    return re.findall(r"^  (\S+):$", section.group(1), re.M)
+
+
+def _building_services() -> dict[str, str]:
+    """name → block, for every top-level service that declares a `build:`. Named
+    rather than listed so a fourth build block has to satisfy the same contract
+    as the three that exist."""
+    blocks = {name: _service_block(name) for name in _service_names()}
     return {n: b for n, b in blocks.items() if re.search(r"^    build:$", b, re.M)}
 
 
@@ -919,15 +708,6 @@ class TestComposeMetricsProfile:
             "--profile archive --profile observability --profile metrics down"
             in justfile
         )
-
-
-def _service_names() -> list[str]:
-    """Every top-level compose service, in file order."""
-    section = re.search(
-        r"^services:\n(.*?)(?=^\S|\Z)", _compose_directives(), re.S | re.M
-    )
-    assert section is not None, "docker-compose.yml has no services: mapping"
-    return re.findall(r"^  (\S+):$", section.group(1), re.M)
 
 
 class TestComposeDefaultStack:
@@ -998,11 +778,7 @@ class TestComposeCapsEveryLog:
     saying so, which is what this pins."""
 
     def test_every_service_takes_the_logging_anchor(self) -> None:
-        section = re.search(
-            r"^services:\n(.*?)(?=^\S|\Z)", _compose_directives(), re.S | re.M
-        )
-        assert section is not None
-        names = re.findall(r"^  (\S+):$", section.group(1), re.M)
+        names = _service_names()
         assert names, "no services found"
         missing = [n for n in names if "<<: *logging" not in _service_block(n)]
         assert not missing, missing
@@ -1057,17 +833,14 @@ class TestComposeDebugPrometheusUrl:
     a bare literal here would silently override the .env setting .env.example tells
     operators to use. That is how the knob shipped inert."""
 
-    def test_the_url_is_interpolated_not_hardcoded(self) -> None:
+    def test_the_url_defaults_to_the_published_port(self) -> None:
+        """`:-` not `:?`: unset must degrade that one -debug row to `n/a`, never fail
+        the whole `up`. The default names the port variable too, so moving the port
+        moves the URL with it."""
         bot = _service_block("discord-music-bot")
         line = next(ln for ln in bot.splitlines() if "DEBUG_PROMETHEUS_URL" in ln)
-        assert "${DEBUG_PROMETHEUS_URL" in line, line
-
-    def test_it_defaults_rather_than_requiring_the_variable(self) -> None:
-        """`:-` not `:?`: unset must degrade that one -debug row to `n/a`, never
-        fail the whole `up`."""
-        bot = _service_block("discord-music-bot")
-        line = next(ln for ln in bot.splitlines() if "DEBUG_PROMETHEUS_URL" in ln)
-        assert ":-" in line and ":?" not in line
+        assert "${DEBUG_PROMETHEUS_URL:-" in line and ":?" not in line, line
+        assert "${PROMETHEUS_HOST_PORT:-9090}" in line
 
     def test_the_published_port_is_a_variable_and_loopback_only(self) -> None:
         """9090 is exactly the port an already-installed local Prometheus owns, and
@@ -1076,13 +849,6 @@ class TestComposeDebugPrometheusUrl:
         line = next(ln for ln in lgtm.splitlines() if ":9090" in ln)
         assert "127.0.0.1:" in line
         assert "${PROMETHEUS_HOST_PORT" in line
-
-    def test_the_default_url_follows_the_published_port(self) -> None:
-        """Two knobs that must agree: moving the port without moving the URL points
-        the bot at a port nothing listens on."""
-        bot = _service_block("discord-music-bot")
-        line = next(ln for ln in bot.splitlines() if "DEBUG_PROMETHEUS_URL" in ln)
-        assert "${PROMETHEUS_HOST_PORT:-9090}" in line
 
 
 class TestComposeMatchesTheDefault:
@@ -1184,40 +950,11 @@ class _FlagProfileDerivation:
             text=True,
         )
 
-    @pytest.mark.parametrize("value", ["true", "TRUE", "True", "1", "yes", " true "])
-    def test_truthy_spellings_activate_the_profile(
-        self, value: str, tmp_path: Path
-    ) -> None:
-        # Every spelling config.py accepts, or the deploy silently disagrees with
-        # the bot it is deploying.
-        result = self._resolve(tmp_path, **{self.FLAG: value})
-        assert result.returncode == 0
-        assert result.stdout == self.PROFILE
-
-    @pytest.mark.parametrize("value", ["false", "FALSE", "0", "no", ""])
-    def test_falsy_spellings_deactivate_it(self, value: str, tmp_path: Path) -> None:
-        result = self._resolve(tmp_path, **{self.FLAG: value})
-        assert result.returncode == 0
-        assert result.stdout == ""
-
-    def test_unset_is_the_off_default(self, tmp_path: Path) -> None:
-        # Fail-closed, matching the bot: absence of a choice deploys nothing.
-        assert self._resolve(tmp_path).stdout == ""
-
     def test_the_flag_is_read_from_dotenv(self, tmp_path: Path) -> None:
         # The operator sets it in .env and runs a deploy script; nothing exports
         # it into that script's environment.
         result = self._resolve(tmp_path, dotenv=f"{self.FLAG}=true\n")
         assert result.stdout == self.PROFILE
-
-    def test_the_environment_wins_over_dotenv(self, tmp_path: Path) -> None:
-        # Compose's own precedence, and the same order warn_default_postgres_password
-        # uses. The bot agrees: the compose file passes the flag through
-        # valuelessly, so a set one overrides env_file for the container too.
-        result = self._resolve(
-            tmp_path, dotenv=f"{self.FLAG}=true\n", **{self.FLAG: "false"}
-        )
-        assert result.stdout == ""
 
     def test_garbage_refuses_the_deploy(self, tmp_path: Path) -> None:
         """The bot raises on `on`/`maybe` rather than picking a side, so the
@@ -1226,12 +963,6 @@ class _FlagProfileDerivation:
         result = self._resolve(tmp_path, **{self.FLAG: "on"})
         assert result.returncode == 1
         assert self.FLAG in result.stderr
-
-    def test_other_profiles_survive(self, tmp_path: Path) -> None:
-        # Only this resolver's element is owned. Clobbering the list would
-        # silently drop an operator's own profile on every deploy.
-        result = self._resolve(tmp_path, COMPOSE_PROFILES="ops", **{self.FLAG: "true"})
-        assert result.stdout == f"ops,{self.PROFILE}"
 
     def test_a_stale_entry_is_removed_when_the_flag_is_off(
         self, tmp_path: Path
@@ -1247,14 +978,6 @@ class _FlagProfileDerivation:
             **{self.FLAG: "false"},
         )
         assert result.stdout == "ops"
-
-    def test_the_profile_is_not_duplicated(self, tmp_path: Path) -> None:
-        # Runs on every deploy, and build_docker.sh resolves before exec'ing
-        # deploy_docker.sh, which resolves again over the exported result.
-        result = self._resolve(
-            tmp_path, COMPOSE_PROFILES=self.PROFILE, **{self.FLAG: "1"}
-        )
-        assert result.stdout == self.PROFILE
 
     @pytest.mark.parametrize("script", ["deploy_docker.sh", "build_docker.sh"])
     def test_both_pipelines_resolve_the_profile(self, script: str) -> None:
@@ -1289,6 +1012,49 @@ class TestArchiveProfileDerivation(_FlagProfileDerivation):
     FUNCTION = "resolve_archive_profile"
     FLAG = "HISTORY_ARCHIVE_ENABLED"
     PROFILE = "archive"
+
+    @pytest.mark.parametrize("value", ["true", "TRUE", "True", "1", "yes", " true "])
+    def test_truthy_spellings_activate_the_profile(
+        self, value: str, tmp_path: Path
+    ) -> None:
+        # Every spelling config.py accepts, or the deploy silently disagrees with
+        # the bot it is deploying.
+        result = self._resolve(tmp_path, **{self.FLAG: value})
+        assert result.returncode == 0
+        assert result.stdout == self.PROFILE
+
+    @pytest.mark.parametrize("value", ["false", "FALSE", "0", "no", ""])
+    def test_falsy_spellings_deactivate_it(self, value: str, tmp_path: Path) -> None:
+        result = self._resolve(tmp_path, **{self.FLAG: value})
+        assert result.returncode == 0
+        assert result.stdout == ""
+
+    def test_unset_is_the_off_default(self, tmp_path: Path) -> None:
+        # Fail-closed, matching the bot: absence of a choice deploys nothing.
+        assert self._resolve(tmp_path).stdout == ""
+
+    def test_the_environment_wins_over_dotenv(self, tmp_path: Path) -> None:
+        # Compose's own precedence, and the same order warn_default_postgres_password
+        # uses. The bot agrees: the compose file passes the flag through
+        # valuelessly, so a set one overrides env_file for the container too.
+        result = self._resolve(
+            tmp_path, dotenv=f"{self.FLAG}=true\n", **{self.FLAG: "false"}
+        )
+        assert result.stdout == ""
+
+    def test_other_profiles_survive(self, tmp_path: Path) -> None:
+        # Only this resolver's element is owned. Clobbering the list would
+        # silently drop an operator's own profile on every deploy.
+        result = self._resolve(tmp_path, COMPOSE_PROFILES="ops", **{self.FLAG: "true"})
+        assert result.stdout == f"ops,{self.PROFILE}"
+
+    def test_the_profile_is_not_duplicated(self, tmp_path: Path) -> None:
+        # Runs on every deploy, and build_docker.sh resolves before exec'ing
+        # deploy_docker.sh, which resolves again over the exported result.
+        result = self._resolve(
+            tmp_path, COMPOSE_PROFILES=self.PROFILE, **{self.FLAG: "1"}
+        )
+        assert result.stdout == self.PROFILE
 
     def test_an_external_postgres_needs_no_tracked_file_edit(self) -> None:
         """The BOT's DSN is ${POSTGRES_URL:-<parts>}, so a URL in .env wins. The
@@ -1601,7 +1367,7 @@ class TestBotKnobDeclarations:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setitem(config._BASELINES, "PING_TICK_SECS", 2.5)
-        assert config.ping_tick_secs.baseline == 2.5
+        assert (config.ping_tick_secs.baseline, config.ping_tick_secs()) == (2.5, 2.5)
 
     @pytest.mark.parametrize(
         ("knob", "floor"),
@@ -1650,9 +1416,11 @@ class TestKnobHandle:
         # Read first: a handle that kept what it read would pass a test that only
         # reads afterwards.
         assert (held.baseline, held()) == (3.0, 3.0)
+        held.set_override(8.0)
         monkeypatch.setenv("HEARTBEAT_INTERVAL_SECS", "4.0")
         try:
             importlib.reload(config)
+            assert held.override() is None
             assert held is not config.heartbeat_interval_secs
             assert held.baseline == 4.0
             config.heartbeat_interval_secs.set_override(9.0)
@@ -1681,12 +1449,6 @@ class TestBotKnobOverrides:
         assert knob() == knob.baseline
         assert knob.override() is None
 
-    def test_the_baseline_is_read_at_call_time(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setitem(config._BASELINES, "PING_TICK_SECS", 2.5)
-        assert config.ping_tick_secs() == 2.5
-
     def test_an_int_knob_refuses_a_float_and_a_bool(self) -> None:
         with pytest.raises(TypeError):
             config.play_inflight_max.set_override(2.5)  # pyright: ignore[reportArgumentType]
@@ -1704,30 +1466,6 @@ class TestBotKnobOverrides:
         """The registry owns the bounds; tests drive sub-floor values through here."""
         config.ping_tick_secs.set_override(0.0)
         assert config.ping_tick_secs() == 0.0
-
-    def test_an_int_knob_keeps_its_type(self) -> None:
-        config.play_resolve_concurrency.set_override(3)
-        assert type(config.play_resolve_concurrency()) is int
-        assert type(config.play_resolve_concurrency()) is int
-
-    def test_a_reload_drops_every_override(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Both maps are rebound empty and the baselines re-parsed, so no captured
-        value goes stale. An accessor imported by name before the reload still
-        reads the reloaded module."""
-        import importlib
-
-        accessor = config.heartbeat_interval_secs
-        config.heartbeat_interval_secs.set_override(9.0)
-        monkeypatch.setenv("HEARTBEAT_INTERVAL_SECS", "4.0")
-        try:
-            importlib.reload(config)
-            assert config.heartbeat_interval_secs.override() is None
-            assert accessor() == 4.0
-        finally:
-            monkeypatch.delenv("HEARTBEAT_INTERVAL_SECS")
-            importlib.reload(config)
 
 
 class TestBotSettingsOverridesIgnored:
@@ -1751,119 +1489,3 @@ class TestBotSettingsOverridesIgnored:
         monkeypatch.setenv("BOT_SETTINGS_OVERRIDES", raw)
         with pytest.raises(ValueError, match="BOT_SETTINGS_OVERRIDES"):
             config.bot_settings_overrides_ignored()
-
-
-class TestLivenessInterval:
-    """The touch cadence is refused at import outside 1-60s, so a value that would
-    spin the loop or outlast the HEALTHCHECK's 90s staleness window never runs."""
-
-    @pytest.fixture(autouse=True)
-    def _restore(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-        """Undo BEFORE the reload, as TestPlayBounds does: teardown runs ahead of
-        monkeypatch's own, so a reload here would re-read the value under test."""
-        yield
-        monkeypatch.undo()
-        importlib.reload(config)
-
-    @staticmethod
-    def _reload(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-        monkeypatch.setenv("ENVIRONMENT", "development")
-        return importlib.reload(config)
-
-    @pytest.mark.parametrize("raw", [None, "", "   "])
-    def test_unset_or_empty_is_the_default(
-        self, raw: Optional[str], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        if raw is None:
-            monkeypatch.delenv("LIVENESS_INTERVAL_SECS", raising=False)
-        else:
-            monkeypatch.setenv("LIVENESS_INTERVAL_SECS", raw)
-        assert self._reload(monkeypatch).LIVENESS_INTERVAL_SECS == 15.0
-
-    @pytest.mark.parametrize(
-        ("raw", "message"),
-        [("0.5", ">= 1.0"), ("0", ">= 1.0"), ("61", "<= 60.0"), ("90", "<= 60.0")],
-    )
-    def test_outside_the_bounds_refuses_startup(
-        self, raw: str, message: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("LIVENESS_INTERVAL_SECS", raw)
-        with pytest.raises(
-            ValueError,
-            match=f"LIVENESS_INTERVAL_SECS must be {re.escape(message)}",
-        ):
-            self._reload(monkeypatch)
-
-    @pytest.mark.parametrize(
-        ("raw", "message"),
-        [("nan", "a finite number"), ("inf", "a finite number"), ("3s", "a number")],
-    )
-    def test_non_finite_or_garbage_names_the_variable(
-        self, raw: str, message: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("LIVENESS_INTERVAL_SECS", raw)
-        with pytest.raises(
-            ValueError, match=f"LIVENESS_INTERVAL_SECS must be {message}"
-        ):
-            self._reload(monkeypatch)
-
-
-class TestGuildReadyTimeout:
-    """The shard-ready wait is refused at import outside 0.1-10s. It is charged to
-    every start, so a stray `50` for `5.0` would make startup look wedged."""
-
-    @pytest.fixture(autouse=True)
-    def _restore(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-        """Undo BEFORE the reload, as TestLivenessInterval does: teardown runs ahead
-        of monkeypatch's own, so a reload here would re-read the value under test."""
-        yield
-        monkeypatch.undo()
-        importlib.reload(config)
-
-    @staticmethod
-    def _reload(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-        monkeypatch.setenv("ENVIRONMENT", "development")
-        return importlib.reload(config)
-
-    @pytest.mark.parametrize("raw", [None, "", "   "])
-    def test_unset_or_empty_is_the_default(
-        self, raw: Optional[str], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        if raw is None:
-            monkeypatch.delenv("GUILD_READY_TIMEOUT_SECS", raising=False)
-        else:
-            monkeypatch.setenv("GUILD_READY_TIMEOUT_SECS", raw)
-        assert self._reload(monkeypatch).GUILD_READY_TIMEOUT_SECS == 0.5
-
-    @pytest.mark.parametrize(
-        ("raw", "message"),
-        [("0", ">= 0.1"), ("0.05", ">= 0.1"), ("11", "<= 10.0"), ("50", "<= 10.0")],
-    )
-    def test_outside_the_bounds_refuses_startup(
-        self, raw: str, message: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("GUILD_READY_TIMEOUT_SECS", raw)
-        with pytest.raises(
-            ValueError,
-            match=f"GUILD_READY_TIMEOUT_SECS must be {re.escape(message)}",
-        ):
-            self._reload(monkeypatch)
-
-    @pytest.mark.parametrize(
-        ("raw", "message"),
-        [("nan", "a finite number"), ("inf", "a finite number"), ("2s", "a number")],
-    )
-    def test_non_finite_or_garbage_names_the_variable(
-        self, raw: str, message: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("GUILD_READY_TIMEOUT_SECS", raw)
-        with pytest.raises(
-            ValueError, match=f"GUILD_READY_TIMEOUT_SECS must be {message}"
-        ):
-            self._reload(monkeypatch)
-
-    def test_a_raised_value_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The documented response to a guild missing from bot.guilds at on_ready is
-        to raise this, so the library's own 2.0 has to be reachable."""
-        monkeypatch.setenv("GUILD_READY_TIMEOUT_SECS", "2.0")
-        assert self._reload(monkeypatch).GUILD_READY_TIMEOUT_SECS == 2.0

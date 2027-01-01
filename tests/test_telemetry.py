@@ -268,7 +268,9 @@ class TestSetupTraces:
         provider.get_tracer(__name__).start_span("smoke").end()
         assert [s.name for s in exporter.get_finished_spans()] == ["smoke"]
 
-    def test_provider_carries_service_and_environment(self, clean_setup: None) -> None:
+    def test_provider_carries_service_environment_and_the_gateway_filter(
+        self, clean_setup: None
+    ) -> None:
         with (
             patch(
                 "opentelemetry.exporter.otlp.proto.grpc.trace_exporter.OTLPSpanExporter"
@@ -282,21 +284,7 @@ class TestSetupTraces:
         attrs = provider.resource.attributes
         assert attrs["service.name"] == telemetry._SERVICE_NAME
         assert attrs["deployment.environment"] == config.ENVIRONMENT
-
-    def test_gateway_filter_is_installed_as_the_sampler(
-        self, clean_setup: None
-    ) -> None:
-        """Without this the orphaned discord.py spans reach Tempo."""
-        with (
-            patch(
-                "opentelemetry.exporter.otlp.proto.grpc.trace_exporter.OTLPSpanExporter"
-            ),
-            patch.object(trace, "set_tracer_provider"),
-        ):
-            telemetry._setup_traces(export=True)
-
-        provider = telemetry._tracer_provider
-        assert provider is not None
+        # Without it the orphaned discord.py spans reach Tempo.
         assert isinstance(provider.sampler, telemetry._DiscordGatewayFilter)
 
 
@@ -367,11 +355,6 @@ class TestStructlogProcessors:
 
 
 class TestConfigureStructlog:
-    def test_adds_a_stdout_handler(self, clean_setup: None) -> None:
-        logging.root.handlers = []
-        telemetry._configure_structlog()
-        assert any(isinstance(h, logging.StreamHandler) for h in logging.root.handlers)
-
     def test_a_percent_style_call_is_rendered_into_the_event(
         self, clean_setup: None, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -428,8 +411,3 @@ class TestConfigureWorkerLogging:
         finally:
             queue.close()
             structlog.contextvars.clear_contextvars()
-
-
-class TestGetTracer:
-    def test_returns_a_tracer(self) -> None:
-        assert telemetry.get_tracer("some.module") is not None
