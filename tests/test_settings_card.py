@@ -18,7 +18,7 @@ from src.settings import (
     SettingsAction,
     SettingSpec,
     SettingsRequest,
-    find,
+    named,
     format_value,
     parse_settings_args,
     parse_value,
@@ -33,7 +33,7 @@ CARD_BUDGET = 6000 - 1500
 
 
 def _spec(key: str, scope: SettingScope = SettingScope.SERVER) -> SettingSpec:
-    found = find(key, scope)
+    found = named(key, scope)
     assert isinstance(found, SettingSpec)
     return found
 

@@ -28,6 +28,7 @@ from src.musicplayer import fmt_total_duration
 from src.settings import (
     SETTINGS,
     BotSettings,
+    BotWriteResult,
     GuildSettings,
     Parsed,
     Refusal,
@@ -38,9 +39,9 @@ from src.settings import (
     SettingSpec,
     SettingsAction,
     SettingsRequest,
-    Suggestion,
     bound,
-    find,
+    named,
+    suggest,
     format_value,
     from_stored,
     in_bounds,
@@ -745,19 +746,15 @@ def _set(
 
 class TestFind:
     def test_keys_and_aliases_fold_case_and_underscores(self) -> None:
-        assert find("VOL", SettingScope.SERVER) == _spec("volume")
-        assert find("Debug_Footer", SettingScope.SERVER) == _spec("debug")
+        assert named("VOL", SettingScope.SERVER) == _spec("volume")
+        assert named("Debug_Footer", SettingScope.SERVER) == _spec("debug")
 
     def test_a_suggestion_comes_from_the_requested_scope_only(self) -> None:
-        assert find("volum", SettingScope.SERVER) == Suggestion(name="volume")
-        suggestion = find("heartbeet", SettingScope.SERVER)
-        assert isinstance(suggestion, Suggestion)
-        assert suggestion.name != "heartbeat"
+        assert suggest("volum", SettingScope.SERVER) == "volume"
+        assert suggest("heartbeet", SettingScope.SERVER) != "heartbeat"
 
     def test_a_server_suggestion_is_the_name_the_card_prints(self) -> None:
-        assert find("leave-idle", SettingScope.SERVER) == Suggestion(
-            name="leave-when-idle"
-        )
+        assert suggest("leave-idle", SettingScope.SERVER) == "leave-when-idle"
 
     @pytest.mark.parametrize(
         "env", ["NOW_PLAYING_UPDATE_INTERVAL_SECS", "ping_tick_secs"]
@@ -768,8 +765,8 @@ class TestFind:
         spec = next(
             s for s in SETTINGS if s.scope is SettingScope.BOT and s.env == env.upper()
         )
-        assert find(env, SettingScope.BOT) == Suggestion(name=spec.key)
-        assert find(env, SettingScope.SERVER) != Suggestion(name=spec.key)
+        assert suggest(env, SettingScope.BOT) == spec.key
+        assert suggest(env, SettingScope.SERVER) != spec.key
 
 
 class TestParseSettingsArgs:
@@ -1230,7 +1227,7 @@ class TestBotSettingsHydrate:
         stored = {"heartbeat_interval_secs": 5.0, "ping_tick_secs": 2.0}
 
         async def read_then_operator_applies(_: object) -> dict[str, float]:
-            bot_settings.apply(_spec("heartbeat"), 7.0)
+            await bot_settings.write(_spec("heartbeat"), 7.0)
             return stored
 
         with patch.object(
@@ -1269,35 +1266,31 @@ class TestBotSettingsWrite:
         assert config.play_inflight_max.override() is None
         assert await BotConfigStore(fake_redis, _APP_ID).read_config() == {}
 
-    async def test_an_unconfirmed_write_applies_marked_until_one_lands(
-        self, fake_redis: aioredis.Redis
+    @pytest.mark.parametrize(
+        ("store_call", "value"),
+        [("update_config", 5.0), ("reset_config_fields", None)],
+        ids=["write", "reset"],
+    )
+    async def test_an_unconfirmed_change_applies_marked_until_one_lands(
+        self, fake_redis: aioredis.Redis, store_call: str, value: float | None
     ) -> None:
         bot_settings = BotSettings(_bot(), redis=fake_redis, ignore_stored=False)
         spec = _spec("heartbeat")
-        with patch.object(
-            BotConfigStore, "update_config", new=AsyncMock(return_value=False)
-        ):
-            result = await bot_settings.write(spec, 5.0)
-        assert (result.applied, result.persisted) == (True, False)
-        assert config.heartbeat_interval_secs() == 5.0
-        assert not bot_settings.is_persisted(spec)
-        await bot_settings.write(spec, 5.0)
-        assert bot_settings.is_persisted(spec)
+        config.heartbeat_interval_secs.set_override(4.0)
 
-    async def test_an_unconfirmed_reset_is_marked_until_one_lands(
-        self, fake_redis: aioredis.Redis
-    ) -> None:
-        bot_settings = BotSettings(_bot(), redis=fake_redis, ignore_stored=False)
-        spec = _spec("heartbeat")
-        await bot_settings.write(spec, 5.0)
+        async def change() -> BotWriteResult:
+            if value is None:
+                return await bot_settings.write_reset(spec)
+            return await bot_settings.write(spec, value)
+
         with patch.object(
-            BotConfigStore, "reset_config_fields", new=AsyncMock(return_value=False)
+            BotConfigStore, store_call, new=AsyncMock(return_value=False)
         ):
-            result = await bot_settings.write_reset(spec)
+            result = await change()
         assert (result.applied, result.persisted) == (True, False)
-        assert config.heartbeat_interval_secs.override() is None
+        assert config.heartbeat_interval_secs.override() == value
         assert not bot_settings.is_persisted(spec)
-        await bot_settings.write_reset(spec)
+        await change()
         assert bot_settings.is_persisted(spec)
 
     async def test_a_later_hydrate_keeps_an_unsaved_write(
@@ -1437,48 +1430,16 @@ class TestBotSettingsWrite:
         with pytest.raises(ValueError):
             await bot_settings.write(spec, True if key == "debug-default" else 50)
 
-    async def test_a_value_the_registry_refuses_raises(self) -> None:
-        bot_settings = BotSettings(_bot(), redis=None, ignore_stored=False)
-        with pytest.raises(ValueError):
-            await bot_settings.write(_spec("heartbeat"), 1.0)
-
-
-class TestBotSettingsApply:
-    def test_apply_and_reset_move_the_accessor(self) -> None:
-        bot_settings = BotSettings(_bot(), redis=None, ignore_stored=False)
-        assert bot_settings.apply(_spec("heartbeat"), 5.0) is True
-        assert config.heartbeat_interval_secs() == 5.0
-        assert bot_settings.reset(_spec("heartbeat")) is True
-        assert (
-            config.heartbeat_interval_secs() == config.heartbeat_interval_secs.baseline
-        )
-
-    def test_a_count_is_applied_as_an_int(self) -> None:
-        bot_settings = BotSettings(_bot(), redis=None, ignore_stored=False)
-        bot_settings.apply(_spec("play-inflight-max"), 4)
-        assert type(config.play_inflight_max()) is int
-
     @pytest.mark.parametrize(
         ("key", "value"),
         [("heartbeat", 1.0), ("heartbeat", float("nan")), ("play-inflight-max", 2.5)],
     )
-    def test_a_value_the_registry_refuses_raises(self, key: str, value: float) -> None:
-        """Input is refused before it gets here; reaching apply with one is a bug."""
+    async def test_a_value_the_registry_refuses_raises(
+        self, key: str, value: float
+    ) -> None:
         bot_settings = BotSettings(_bot(), redis=None, ignore_stored=False)
         with pytest.raises(ValueError):
-            bot_settings.apply(_spec(key), value)
-
-    def test_a_server_setting_raises(self) -> None:
-        bot_settings = BotSettings(_bot(), redis=None, ignore_stored=False)
-        with pytest.raises(ValueError):
-            bot_settings.apply(_spec("volume"), 50)
-
-    def test_while_ignored_a_stored_setting_is_refused_and_unchanged(self) -> None:
-        bot_settings = BotSettings(_bot(), redis=None, ignore_stored=True)
-        config.heartbeat_interval_secs.set_override(9.0)
-        assert bot_settings.apply(_spec("heartbeat"), 5.0) is False
-        assert bot_settings.reset(_spec("heartbeat")) is False
-        assert config.heartbeat_interval_secs() == 9.0
+            await bot_settings.write(_spec(key), value)
 
 
 class TestDebugDefaultIsSessionOnly:
@@ -1489,11 +1450,14 @@ class TestDebugDefaultIsSessionOnly:
         cog = _cog_with_debug_settings()
         bot_settings = BotSettings(_bot(cog=cog), redis=None, ignore_stored=False)
         try:
-            assert bot_settings.apply(_spec("debug-default"), True) is True
+            bot_settings.set_debug_default(True)
             assert cog.debug_settings.default is True
             assert cog.debug_settings.enabled(42) is True
-            assert bot_settings.reset(_spec("debug-default")) is True
+            bot_settings.set_debug_default(None)
             assert cog.debug_settings.default is False
+            # No cog loaded: the value is held and nothing raises.
+            unloaded = BotSettings(_bot(cog=None), redis=None, ignore_stored=False)
+            unloaded.set_debug_default(True)
         finally:
             await cog.debug_settings.aclose()
 
@@ -1501,7 +1465,7 @@ class TestDebugDefaultIsSessionOnly:
         cog = _cog_with_debug_settings()
         bot_settings = BotSettings(_bot(cog=cog), redis=None, ignore_stored=True)
         try:
-            assert bot_settings.apply(_spec("debug-default"), True) is True
+            bot_settings.set_debug_default(True)
             assert cog.debug_settings.default is True
         finally:
             await cog.debug_settings.aclose()
@@ -1515,8 +1479,8 @@ class TestDebugDefaultIsSessionOnly:
                 patch.object(BotConfigStore, "update_config", new=boom),
                 patch.object(BotConfigStore, "reset_config_fields", new=boom),
             ):
-                bot_settings.apply(_spec("debug-default"), True)
-                bot_settings.reset(_spec("debug-default"))
+                bot_settings.set_debug_default(True)
+                bot_settings.set_debug_default(None)
             assert await BotConfigStore(fake_redis, _APP_ID).read_config() == {}
         finally:
             await cog.debug_settings.aclose()
@@ -1531,7 +1495,7 @@ class TestDebugDefaultIsSessionOnly:
         restarted = DebugSettings()
         restarted._default = False
         try:
-            bot_settings.apply(_spec("debug-default"), True)
+            bot_settings.set_debug_default(True)
             bot_settings.reapply_debug_default(reloaded)
             assert reloaded.default is True
 
@@ -1542,17 +1506,6 @@ class TestDebugDefaultIsSessionOnly:
         finally:
             for debug_settings in (cog.debug_settings, reloaded, restarted):
                 await debug_settings.aclose()
-
-    async def test_a_value_set_before_the_cog_loads_is_held(self) -> None:
-        bot_settings = BotSettings(_bot(cog=None), redis=None, ignore_stored=False)
-        assert bot_settings.apply(_spec("debug-default"), True) is True
-        late = DebugSettings()
-        late._default = False
-        try:
-            bot_settings.reapply_debug_default(late)
-            assert late.default is True
-        finally:
-            await late.aclose()
 
 
 # ── GuildSettings ─────────────────────────────────────────────────────────────
@@ -1952,24 +1905,12 @@ class TestGuildSettingsWritePath:
         with pytest.raises(ValueError):
             await GuildSettings(guild_cog).write(_GUILD, change)
 
-    async def test_since_belongs_to_seed_alone(self, guild_cog: Any) -> None:
+    async def test_a_seed_writes_volume_alone(self, guild_cog: Any) -> None:
         guild_settings = GuildSettings(guild_cog)
-        with pytest.raises(ValueError):
+        with guild_settings.reading() as started, pytest.raises(ValueError):
             await guild_settings.write(
-                _GUILD, GuildConfig(volume=0.5), mode=settings.WriteMode.SEED
+                _GUILD, GuildConfig(debug_mode=True), since=started
             )
-        with guild_settings.reading() as started:
-            with pytest.raises(ValueError):
-                await guild_settings.write(
-                    _GUILD, GuildConfig(volume=0.5), since=started
-                )
-            with pytest.raises(ValueError):
-                await guild_settings.write(
-                    _GUILD,
-                    GuildConfig(debug_mode=True),
-                    mode=settings.WriteMode.SEED,
-                    since=started,
-                )
 
     async def test_a_stalled_store_reports_not_saved_within_the_timeout(
         self, guild_cog: Any, monkeypatch: pytest.MonkeyPatch
@@ -2360,7 +2301,6 @@ class TestSeedWrite:
             result = await guild_settings.write(
                 _GUILD,
                 GuildConfig(volume=0.3),
-                mode=settings.WriteMode.SEED,
                 since=started,
             )
         assert result.applied is False
@@ -2377,7 +2317,6 @@ class TestSeedWrite:
             result = await guild_settings.write(
                 _GUILD,
                 GuildConfig(volume=0.3),
-                mode=settings.WriteMode.SEED,
                 since=started,
             )
         assert result.applied and result.persisted
@@ -2398,7 +2337,6 @@ class TestSeedWrite:
             result = await guild_settings.write(
                 _GUILD,
                 GuildConfig(volume=0.3),
-                mode=settings.WriteMode.SEED,
                 since=started,
             )
         assert result.applied is False

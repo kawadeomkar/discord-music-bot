@@ -46,8 +46,6 @@ from src.commands.history import (
     HISTORY_MIN_LIMIT,
     HistoryFlags,
 )
-from src.play_pipeline import PlaylistInputError
-from src.short_links import UnresolvedShortLinkError
 from src.commands.analytics import AnalyticsFlags
 from src.play_placement import (
     PlaceResult,
@@ -62,18 +60,7 @@ from src.history_archive import (
     ArchiveReader,
 )
 from src.musicplayer import MusicPlayer
-from src.sources import UnsupportedSpotifyLinkError
-from src.spotify import (
-    Spotify,
-    SpotifyAuthError,
-    SpotifyBusyError,
-    SpotifyPlaylistForbiddenError,
-    SpotifyPlaylistTooSlowError,
-    SpotifyRateLimitError,
-    SpotifyRequestError,
-    SpotifyRowMismatchError,
-)
-from src.youtube import ExtractionError
+from src.spotify import Spotify, SpotifyAuthError
 from contextvars import Token
 
 from opentelemetry import context as otel_context
@@ -360,20 +347,9 @@ class MusicBot(commands.Cog):
         record_span_error(trace.get_current_span(), e)
         log.error(f"cleanup: {task} task raised {type(e).__name__}: {e}", exc_info=e)
 
-    async def cog_before_invoke(self, ctx: commands.Context) -> None:
-        """discord.py hook run before every command: binds log context, opens
-        the per-command trace span, and persists the invoking text channel."""
-        from structlog.contextvars import bind_contextvars
-
-        bind_contextvars(
-            guild_id=str(ctx.guild.id) if ctx.guild else "none",
-            user_id=str(ctx.author.id),
-            command=ctx.command.name if ctx.command else "unknown",
-        )
-
-        cmd_name = ctx.command.name if ctx.command else "unknown"
+    def _open_span(self, ctx: commands.Context, name: str) -> None:
         span = _tracer.start_span(
-            f"command.{cmd_name}",
+            f"command.{name}",
             attributes={
                 "discord.guild_id": str(ctx.guild.id) if ctx.guild else "",
                 "discord.user_id": str(ctx.author.id),
@@ -383,6 +359,26 @@ class MusicBot(commands.Cog):
         self._active_spans[id(ctx)] = ActiveCommand(
             span=span, token=token, started=time.monotonic()
         )
+
+    def _close_span(self, ctx: commands.Context) -> None:
+        active = self._active_spans.pop(id(ctx), None)
+        if active is not None:
+            active.span.end()
+            otel_context.detach(active.token)
+
+    async def cog_before_invoke(self, ctx: commands.Context) -> None:
+        """discord.py hook run before every command: binds log context, opens
+        the per-command trace span, and persists the invoking text channel."""
+        from structlog.contextvars import bind_contextvars
+
+        cmd_name = ctx.command.name if ctx.command else "unknown"
+        bind_contextvars(
+            guild_id=str(ctx.guild.id) if ctx.guild else "none",
+            user_id=str(ctx.author.id),
+            command=cmd_name,
+        )
+
+        self._open_span(ctx, cmd_name)
 
         try:
             if ctx.guild is None:
@@ -402,18 +398,16 @@ class MusicBot(commands.Cog):
                 isinstance(ctx.channel, discord.TextChannel)
                 and old_channel != ctx.channel
                 and mp.store is not None
-                and ctx.guild is not None
             ):
                 vc = ctx.guild.voice_client
                 if isinstance(vc, discord.VoiceClient) and vc.channel is not None:
                     await mp.store.set_connection(vc.channel.id, ctx.channel.id)
         except Exception as e:
             # cog_after_invoke won't fire if cog_before_invoke raises — end span now.
-            self._active_spans.pop(id(ctx))
+            span = self._active_spans[id(ctx)].span
             span.record_exception(e)
             span.set_status(StatusCode.ERROR, "before_invoke failed")
-            span.end()
-            otel_context.detach(token)
+            self._close_span(ctx)
             raise
 
     async def cog_after_invoke(self, ctx: commands.Context) -> None:
@@ -422,34 +416,18 @@ class MusicBot(commands.Cog):
         from structlog.contextvars import clear_contextvars
 
         clear_contextvars()
-        active = self._active_spans.pop(id(ctx), None)
-        if active:
-            active.span.end()
-            otel_context.detach(active.token)
+        self._close_span(ctx)
 
     @contextlib.asynccontextmanager
     async def traced_help(self, ctx: commands.Context) -> AsyncGenerator[None]:
         """The span cog_before_invoke would have opened, for the two help paths
         that bypass dispatch. Same key and bookkeeping as the cog hooks, so
         MusicContext.send finds it."""
-        span = _tracer.start_span(
-            "command.help",
-            attributes={
-                "discord.guild_id": str(ctx.guild.id) if ctx.guild else "",
-                "discord.user_id": str(ctx.author.id),
-            },
-        )
-        token = otel_context.attach(trace.set_span_in_context(span))
-        self._active_spans[id(ctx)] = ActiveCommand(
-            span=span, token=token, started=time.monotonic()
-        )
+        self._open_span(ctx, "help")
         try:
             yield
         finally:
-            active = self._active_spans.pop(id(ctx), None)
-            if active is not None:
-                active.span.end()
-                otel_context.detach(active.token)
+            self._close_span(ctx)
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
         """Record the error on the active span and notify the user for errors
@@ -527,28 +505,11 @@ class MusicBot(commands.Cog):
         # A caller-supplied detail wins: an infrastructure exception would publish
         # a DSN host or an operator runbook to the channel.
         if detail is None:
-            if isinstance(
-                e,
-                (
-                    ExtractionError,
-                    PlaylistInputError,
-                    SpotifyAuthError,
-                    SpotifyBusyError,
-                    SpotifyDisabledError,
-                    SpotifyPlaylistForbiddenError,
-                    SpotifyPlaylistTooSlowError,
-                    SpotifyRateLimitError,
-                    SpotifyRequestError,
-                    SpotifyRowMismatchError,
-                    UnresolvedShortLinkError,
-                    UnsupportedSpotifyLinkError,
-                ),
-            ):
-                # The user-safe line: yt-dlp's raw message carries bug-report
-                # boilerplate, a rate-limit's names an endpoint.
-                detail = e.user_message
-            else:
-                detail = f"**{type(e).__name__}:** {e}"
+            # user_message is the user-safe line: yt-dlp's raw message carries
+            # bug-report boilerplate, a rate-limit's names an endpoint.
+            detail = getattr(e, "user_message", None)
+        if detail is None:
+            detail = f"**{type(e).__name__}:** {e}"
         await send_embed(
             ctx,
             title,

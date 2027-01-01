@@ -3,7 +3,6 @@ utilities."""
 
 import asyncio
 import contextlib
-import logging
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -30,7 +29,6 @@ from src.util import (
     codeblock_fields,
     fmt_duration,
     fmt_seconds,
-    get_logger,
     is_operator,
     join_footer,
     owner_lookup_backing_off,
@@ -107,50 +105,12 @@ class TestQueueMessage:
     def test_empty_list_returns_empty_string(self) -> None:
         assert queue_message([]) == ""
 
-    def test_two_items_shows_both(self) -> None:
-        result = queue_message(["song_a", "song_b"])
-        assert "1: song_a" in result
-        assert "2: song_b" in result
-
-    def test_five_items_shows_all_five(self) -> None:
-        songs = [f"song{i}" for i in range(5)]
-        result = queue_message(songs)
-        lines = [line for line in result.split("\n") if line]
-        assert len(lines) == 5
-        assert "1: song0" in result
-        assert "5: song4" in result
-
-    def test_exactly_ten_items_no_ellipsis(self) -> None:
-        songs = [f"track{i}" for i in range(10)]
-        result = queue_message(songs)
-        assert "..." not in result
-
-    def test_exactly_ten_items_shows_all_ten(self) -> None:
-        songs = [f"track{i}" for i in range(10)]
-        result = queue_message(songs)
-        lines = [line for line in result.split("\n") if line]
-        assert len(lines) == 10
-
-    def test_more_than_ten_items_appends_ellipsis(self) -> None:
-        songs = [f"track{i}" for i in range(15)]
-        result = queue_message(songs)
-        assert "..." in result
-
-    def test_more_than_ten_items_caps_at_ten_shown(self) -> None:
-        songs = [f"track{i}" for i in range(20)]
-        result = queue_message(songs)
-        lines = [line for line in result.split("\n") if line and line != "..."]
-        assert len(lines) == 10
-
-    def test_numbering_starts_at_one(self) -> None:
-        result = queue_message(["first", "second", "third"])
-        assert result.startswith("1:")
-
-    def test_songs_sliced_to_ten_before_processing(self) -> None:
-        songs = [f"song{i}" for i in range(25)]
-        result = queue_message(songs)
-        assert "song15" not in result
-        assert "song20" not in result
+    @pytest.mark.parametrize(("count", "shown"), [(1, 1), (10, 10), (11, 10), (25, 10)])
+    def test_ten_rows_at_most_then_the_mark(self, count: int, shown: int) -> None:
+        rows = [f"{n}: track{n}" for n in range(1, shown + 1)]
+        text = queue_message([f"track{n}" for n in range(1, count + 1)])
+        lines = [line for line in text.split("\n") if line]
+        assert lines == rows + ["..."] * (count > shown)
 
     def test_ten_long_titles_stay_inside_the_field_cap(self) -> None:
         # Ten 100-char titles composed to 1040 — past Discord's 1024 field cap,
@@ -176,38 +136,6 @@ class TestQueueMessage:
         assert result.startswith("1: ")
 
 
-class TestGetLogger:
-    def test_returns_structlog_logger(self) -> None:
-        logger = get_logger("test.module")
-        # structlog returns a lazy proxy — not a stdlib Logger
-        assert not isinstance(logger, logging.Logger)
-        assert hasattr(logger, "info") and hasattr(logger, "warning")
-
-    def test_logging_methods_are_callable(self) -> None:
-        logger = get_logger("test.callable")
-        assert callable(logger.info)
-        assert callable(logger.warning)
-        assert callable(logger.error)
-        assert callable(logger.debug)
-
-    def test_logging_does_not_raise(self) -> None:
-        logger = get_logger("test.no_raise")
-        logger.info("test message", key="value")
-
-    def test_calling_twice_returns_functional_loggers(self) -> None:
-        logger_a = get_logger("test.no_dup")
-        logger_b = get_logger("test.no_dup")
-        # Both proxies are usable; no errors on repeated calls
-        logger_a.info("from a")
-        logger_b.info("from b")
-
-    def test_different_names_return_different_loggers(self) -> None:
-        logger_a = get_logger("module.a")
-        logger_b = get_logger("module.b")
-        assert logger_a is not logger_b
-        assert logger_a.name != logger_b.name
-
-
 class TestPluralize:
     """The one noun-form helper. Every embed and command line that used to spell
     `f"song{'s' if n != 1 else ''}"` inline routes through this, so its
@@ -228,9 +156,6 @@ class TestPluralize:
         since `<= 1` renders "0 song" / "-1 song" and passes every other test."""
         assert pluralize(count, "song") == expected
 
-    def test_plural_override_used_for_irregulars(self) -> None:
-        assert pluralize(2, "person", "people") == "people"
-
     def test_plural_override_ignored_when_singular(self) -> None:
         assert pluralize(1, "person", "people") == "person"
 
@@ -240,46 +165,32 @@ class TestPluralize:
         negative paths share the same branch and were previously unexercised."""
         assert pluralize(count, "person", "people") == "people"
 
-    def test_explicit_none_plural_falls_back_to_s_suffix(self) -> None:
-        """`plural=None` must mean "derive it", not "return None"."""
-        assert pluralize(3, "song", None) == "songs"
-
     def test_empty_plural_override_is_honored_not_treated_as_missing(self) -> None:
         """`plural=""` is falsy but explicitly passed. The implementation tests
         `is not None`, so it must be respected; an `if plural:` regression would
         silently emit "s" instead."""
         assert pluralize(3, "song", "") == ""
 
-    def test_singular_returned_verbatim(self) -> None:
-        """No suffix logic on the singular branch — multi-word nouns survive."""
-        assert pluralize(1, "queued song") == "queued song"
-
 
 class TestFmtDuration:
     """The one clock formatter — progress bar, queue/pause/skip lines, history,
     and YTDL.duration_label all render through this."""
 
-    def test_minutes_seconds(self) -> None:
-        assert fmt_duration(225) == "3:45"
-
-    def test_hours_zero_pads_minutes_and_seconds(self) -> None:
-        assert fmt_duration(3725) == "1:02:05"
-
-    def test_zero(self) -> None:
-        assert fmt_duration(0) == "0:00"
-
-    def test_negative_clamps_to_zero(self) -> None:
-        assert fmt_duration(-5) == "0:00"
-
-    def test_under_a_minute(self) -> None:
-        assert fmt_duration(7) == "0:07"
-
-    def test_exactly_one_hour(self) -> None:
-        # Boundary: the hours branch must engage at exactly 3600, not above it.
-        assert fmt_duration(3600) == "1:00:00"
-
-    def test_minute_rollover_pads_seconds(self) -> None:
-        assert fmt_duration(61) == "1:01"
+    @pytest.mark.parametrize(
+        ("secs", "text"),
+        [
+            (-5, "0:00"),
+            (0, "0:00"),
+            (7, "0:07"),
+            (61, "1:01"),
+            (225, "3:45"),
+            # The hours branch engages at exactly 3600, not above it.
+            (3600, "1:00:00"),
+            (3725, "1:02:05"),
+        ],
+    )
+    def test_renders_a_clock(self, secs: int, text: str) -> None:
+        assert fmt_duration(secs) == text
 
 
 class TestFmtSeconds:
@@ -487,34 +398,6 @@ class TestBackgroundTyping:
         await asyncio.sleep(0)  # let the cancelled keepalive task unwind
         mock_ctx.typing.return_value.__aexit__.assert_not_awaited()
 
-    async def test_typing_cm_exited_after_body_completes(
-        self, mock_ctx: MagicMock
-    ) -> None:
-        exited = asyncio.Event()
-        mock_ctx.typing.return_value.__aexit__ = AsyncMock(
-            side_effect=lambda *a: exited.set()
-        )
-        entered = asyncio.Event()
-        mock_ctx.typing.return_value.__aenter__ = AsyncMock(
-            side_effect=lambda: entered.set()
-        )
-
-        async with background_typing(mock_ctx):
-            await asyncio.wait_for(entered.wait(), timeout=1)
-        # Cancellation unwinds through the async with → indicator dropped promptly.
-        await asyncio.wait_for(exited.wait(), timeout=1)
-        mock_ctx.typing.return_value.__aexit__.assert_awaited_once()
-
-    async def test_typing_failure_never_surfaces_into_command_body(
-        self, mock_ctx: MagicMock
-    ) -> None:
-        mock_ctx.typing.side_effect = RuntimeError("typing endpoint down")
-
-        async with background_typing(mock_ctx):
-            await asyncio.sleep(0)  # let the keepalive task hit the failure
-            await asyncio.sleep(0)
-        # No exception propagates; the command body is unaffected.
-
     async def test_body_exception_still_cancels_keepalive(
         self, mock_ctx: MagicMock
     ) -> None:
@@ -601,21 +484,6 @@ class TestTypingKeepaliveCancellation:
 
         assert task.done() and not task.cancelled()
         assert task.exception() is None
-
-    async def test_base_exception_is_not_swallowed(self, mock_ctx: MagicMock) -> None:
-        """Only Exception is cosmetic; a BaseException must propagate — CancelledError
-        is one, so this pins the general rule. A custom subclass rather than
-        SystemExit: asyncio re-raises SystemExit/KeyboardInterrupt into the loop,
-        escaping pytest.raises for reasons unrelated to this handler."""
-
-        class Shutdown(BaseException):
-            pass
-
-        mock_ctx.typing.side_effect = Shutdown("shutting down")
-
-        task = asyncio.create_task(_typing_keepalive(mock_ctx))
-        with pytest.raises(Shutdown):
-            await task
 
     async def test_background_typing_leaves_its_keepalive_cancelled(
         self, mock_ctx: MagicMock

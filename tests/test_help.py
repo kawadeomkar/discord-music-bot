@@ -13,7 +13,7 @@ from src.help import (
     _WIDTH as WIDTH,
 )
 from src.musicbot import MusicBot
-from src.settings import Parsed, SettingScope, SettingSpec, find, parse_value
+from src.settings import Parsed, SettingScope, SettingSpec, named, parse_value
 
 # Discord's hard caps: an embed field value is 1024 chars, a description 4096.
 FIELD_LIMIT = 1024
@@ -124,7 +124,7 @@ class TestBotHelp:
             "The bot disconnects on its own **0:10** after the last person leaves "
             "(`-settings leave-when-alone` changes it)."
         ) in body
-        spec = find("leave-when-alone", SettingScope.SERVER)
+        spec = named("leave-when-alone", SettingScope.SERVER)
         assert isinstance(spec, SettingSpec) and spec.default is not None
         assert parse_value(spec, "0:10") == Parsed(value=spec.default)
 

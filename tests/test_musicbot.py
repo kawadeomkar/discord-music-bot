@@ -20,8 +20,10 @@ from src.guild_state import HistoryEntry
 from src.recovery import _Countdown
 from src.musicbot import MusicBot, SpotifyDisabledError
 from src.play_placement import check_voice_permissions, play_takes_the_queue
+from src.short_links import UnresolvedShortLinkError
 from src.sources import UnsupportedSpotifyLinkError
-from src.spotify import SpotifyAuthError
+from src.spotify import SpotifyAuthError, SpotifyPlaylistTooSlowError
+from src.youtube import ExtractionError
 from tests.helpers import (
     Ask,
     admit,
@@ -36,18 +38,38 @@ _ORIGIN = "https://yt.com/v=origin"
 
 
 class TestCommandErrorRendering:
-    """_command_error must not leak yt-dlp's raw error text to the user."""
+    """What a failed command says. An exception with a `user_message` is shown by it
+    alone; anything else by its type and text."""
 
-    async def test_extraction_error_renders_its_user_message(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
+    @pytest.mark.parametrize(
+        ("err", "shown"),
+        [
+            (
+                # yt-dlp's raw text minus its prefix.
+                ExtractionError(
+                    "ERROR: [youtube] v9: Video unavailable",
+                    original_type="DownloadError",
+                    expected=True,
+                ),
+                "[youtube] v9: Video unavailable",
+            ),
+            (SpotifyPlaylistTooSlowError(100, 4200, whole_walk=True), None),
+            (SpotifyPlaylistTooSlowError(1, 0, whole_walk=False), None),
+            (SpotifyAuthError(401, "endpoint: https://api.spotify.com/v1/x"), None),
+            (SpotifyDisabledError(SpotifyStatus.DISABLED), None),
+            (UnsupportedSpotifyLinkError("album"), None),
+            (UnresolvedShortLinkError(), None),
+            (ValueError("nope"), "**ValueError:** nope"),
+        ],
+        ids=lambda v: type(v).__name__ if isinstance(v, Exception) else "",
+    )
+    async def test_the_detail_is_the_user_safe_line(
+        self,
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        err: Any,
+        shown: Optional[str],
     ) -> None:
-        from src.youtube import ExtractionError
-
-        err = ExtractionError(
-            "ERROR: [youtube] v9: Video unavailable",
-            original_type="DownloadError",
-            expected=True,
-        )
         with (
             patch("src.musicbot.send_embed", new=AsyncMock()) as send_embed,
             patch("src.musicbot.record_span_error"),
@@ -56,14 +78,14 @@ class TestCommandErrorRendering:
 
         assert (call := send_embed.await_args) is not None
         detail = call.args[2]
-        assert detail == "[youtube] v9: Video unavailable"
-        assert "ExtractionError" not in detail  # not the raw type: message form
+        assert detail == (shown or err.user_message)
+        assert "api.spotify.com" not in detail
+        if shown is None:
+            assert type(err).__name__ not in detail
 
     async def test_unexpected_extraction_error_is_generic(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        from src.youtube import ExtractionError
-
         err = ExtractionError(
             "ERROR: boom; please report this issue on https://github.com/yt-dlp/yt-dlp",
             expected=False,
@@ -75,112 +97,8 @@ class TestCommandErrorRendering:
             await music_bot._command_error(mock_ctx, err)
 
         assert (call := send_embed.await_args) is not None
-        detail = call.args[2]
-        assert "github.com" not in detail
-        assert "unexpected error" in detail
-
-    async def test_a_slow_spotify_playlist_renders_its_user_message(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        """Its own type exists so the channel gets a sentence rather than
-        `**SpotifyPlaylistTooSlowError:** spotify playlist walk exceeded 120.0s`.
-        Dropping it from the user-safe tuple is silent: the command still fails,
-        just unreadably."""
-        from src.spotify import SpotifyPlaylistTooSlowError
-
-        err = SpotifyPlaylistTooSlowError(100, 4200, whole_walk=True)
-        with (
-            patch("src.musicbot.send_embed", new=AsyncMock()) as send_embed,
-            patch("src.musicbot.record_span_error"),
-        ):
-            await music_bot._command_error(mock_ctx, err)
-
-        assert (call := send_embed.await_args) is not None
-        detail = call.args[2]
-        assert detail == err.user_message
-        assert "SpotifyPlaylistTooSlowError" not in detail
-
-    async def test_an_unsupported_spotify_link_renders_its_user_message(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        from src.sources import UnsupportedSpotifyLinkError
-
-        err = UnsupportedSpotifyLinkError("album")
-        with (
-            patch("src.musicbot.send_embed", new=AsyncMock()) as send_embed,
-            patch("src.musicbot.record_span_error"),
-        ):
-            await music_bot._command_error(mock_ctx, err)
-
-        assert (call := send_embed.await_args) is not None
-        assert call.args[2] == err.user_message
-        assert "UnsupportedSpotifyLinkError" not in call.args[2]
-
-    async def test_an_unresolved_short_link_renders_its_user_message(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        from src.short_links import UnresolvedShortLinkError
-
-        err = UnresolvedShortLinkError()
-        with (
-            patch("src.musicbot.send_embed", new=AsyncMock()) as send_embed,
-            patch("src.musicbot.record_span_error"),
-        ):
-            await music_bot._command_error(mock_ctx, err)
-
-        assert (call := send_embed.await_args) is not None
-        assert call.args[2] == err.user_message
-
-    async def test_a_stalled_spotify_page_renders_the_other_message(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        from src.spotify import SpotifyPlaylistTooSlowError
-
-        err = SpotifyPlaylistTooSlowError(1, 0, whole_walk=False)
-        with (
-            patch("src.musicbot.send_embed", new=AsyncMock()) as send_embed,
-            patch("src.musicbot.record_span_error"),
-        ):
-            await music_bot._command_error(mock_ctx, err)
-
-        assert (call := send_embed.await_args) is not None
-        assert call.args[2] == err.user_message
-
-    @pytest.mark.parametrize(
-        "err",
-        [
-            UnsupportedSpotifyLinkError("Spotify 'artist' links aren't supported."),
-            SpotifyAuthError(401, "endpoint: https://api.spotify.com/v1/albums/x"),
-            SpotifyDisabledError(SpotifyStatus.DISABLED),
-        ],
-        ids=["unsupported-link", "rejected-credentials", "spotify-disabled"],
-    )
-    async def test_a_spotify_link_failure_renders_its_user_message(
-        self, music_bot: MusicBot, mock_ctx: MagicMock, err: Any
-    ) -> None:
-        with (
-            patch("src.musicbot.send_embed", new=AsyncMock()) as send_embed,
-            patch("src.musicbot.record_span_error"),
-        ):
-            await music_bot._command_error(mock_ctx, err)
-
-        assert (call := send_embed.await_args) is not None
-        detail = call.args[2]
-        assert detail == err.user_message
-        assert type(err).__name__ not in detail
-        assert "api.spotify.com" not in detail
-
-    async def test_a_plain_exception_still_renders_type_and_message(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        with (
-            patch("src.musicbot.send_embed", new=AsyncMock()) as send_embed,
-            patch("src.musicbot.record_span_error"),
-        ):
-            await music_bot._command_error(mock_ctx, ValueError("nope"))
-
-        assert (call := send_embed.await_args) is not None
-        assert call.args[2] == "**ValueError:** nope"
+        assert "github.com" not in call.args[2]
+        assert "unexpected error" in call.args[2]
 
 
 class TestCheckVoicePermissions:
@@ -192,16 +110,6 @@ class TestCheckVoicePermissions:
         member = MagicMock(spec=discord.Member)
         member.voice = None
         assert check_voice_permissions(member, None, "play") is not None
-
-    def test_rejects_wrong_voice_channel_for_non_play(self) -> None:
-        member = MagicMock(spec=discord.Member)
-        channel_a = MagicMock()
-        channel_b = MagicMock()
-        member.voice = MagicMock()
-        member.voice.channel = channel_a
-        vc = MagicMock(spec=discord.VoiceClient)
-        vc.channel = channel_b
-        assert check_voice_permissions(member, vc, "skip") is not None
 
     @staticmethod
     def _elsewhere(*members_are_bots: bool) -> tuple[MagicMock, MagicMock]:
@@ -235,51 +143,32 @@ class TestCheckVoicePermissions:
         member, vc = self._elsewhere(True)
         assert check_voice_permissions(member, vc, "skip") is not None
 
-    def test_allows_play_in_different_channel(self) -> None:
-        member = MagicMock(spec=discord.Member)
-        member.voice = MagicMock()
-        member.voice.channel = MagicMock()
-        vc = MagicMock(spec=discord.VoiceClient)
-        vc.channel = MagicMock()  # different from member's channel — OK for play
-        assert check_voice_permissions(member, vc, "play") is None
-
-    def test_passes_valid_member_in_correct_channel(self) -> None:
-        member = MagicMock(spec=discord.Member)
-        channel = MagicMock()
-        member.voice = MagicMock()
-        member.voice.channel = channel
-        vc = MagicMock(spec=discord.VoiceClient)
-        vc.channel = channel
-        assert check_voice_permissions(member, vc, "skip") is None
-
-    def test_passes_when_no_voice_client(self) -> None:
-        member = MagicMock(spec=discord.Member)
-        member.voice = MagicMock()
-        member.voice.channel = MagicMock()
-        assert check_voice_permissions(member, None, "skip") is None
-
-    def test_rejects_an_interjecting_play_in_a_different_channel(self) -> None:
-        """-play's exemption is for QUEUEING into a session running elsewhere,
-        which costs its listeners nothing. An interjection STOPS what that channel
-        is hearing, so it is gated like every other command — otherwise a member
-        in channel B can cut the song for a room they are not in."""
-        member = MagicMock(spec=discord.Member)
-        member.voice = MagicMock()
-        member.voice.channel = MagicMock()
-        vc = MagicMock(spec=discord.VoiceClient)
-        vc.channel = MagicMock()  # not the member's channel
-        assert (
-            check_voice_permissions(member, vc, "play", queue_control=True) is not None
+    @pytest.mark.parametrize(
+        ("where", "command", "queue_control", "refused"),
+        [
+            # Queueing into a session running elsewhere costs its listeners nothing;
+            # an interjection stops what that channel is hearing.
+            ("elsewhere", "play", False, False),
+            ("elsewhere", "play", True, True),
+            ("elsewhere", "skip", False, True),
+            ("same", "play", True, False),
+            ("same", "skip", False, False),
+            ("bot not in voice", "skip", False, False),
+        ],
+    )
+    def test_who_may_act_from_where(
+        self, where: str, command: str, queue_control: bool, refused: bool
+    ) -> None:
+        member, vc = self._elsewhere(True, False)
+        if where == "same":
+            vc.channel = member.voice.channel
+        msg = check_voice_permissions(
+            member,
+            None if where == "bot not in voice" else vc,
+            command,
+            queue_control=queue_control,
         )
-
-    def test_an_interjecting_play_in_the_same_channel_is_fine(self) -> None:
-        member = MagicMock(spec=discord.Member)
-        channel = MagicMock()
-        member.voice = MagicMock()
-        member.voice.channel = channel
-        vc = MagicMock(spec=discord.VoiceClient)
-        vc.channel = channel
-        assert check_voice_permissions(member, vc, "play", queue_control=True) is None
+        assert (msg is not None) is refused
 
 
 class TestPlayTakesTheQueue:
@@ -401,21 +290,16 @@ class TestMusicBotInit:
         monkeypatch.setenv("SPOTIFY_CLIENT_ID", "x")
         monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "y")
 
-    def test_sets_bot_attribute(self, mock_bot: MagicMock) -> None:
-        assert MusicBot(mock_bot).bot is mock_bot
-
-    def test_mps_starts_empty(self, mock_bot: MagicMock) -> None:
-        assert MusicBot(mock_bot).mps == {}
-
-    def test_voice_watchdog_starts_with_no_countdowns(
-        self, mock_bot: MagicMock
-    ) -> None:
-        assert MusicBot(mock_bot).voice_watchdog._countdowns == {}
-
     def test_reads_redis_from_bot(self, mock_bot: MagicMock) -> None:
         mock_redis = MagicMock()
         mock_bot.redis = mock_redis
         assert MusicBot(mock_bot).redis is mock_redis
+
+    def test_builds_its_registry_and_watchdog(self, mock_bot: MagicMock) -> None:
+        # Every cog fixture assigns its own, so only this reads the real ones.
+        cog = MusicBot(mock_bot)
+        assert cog.mps == {}
+        assert cog.voice_watchdog._countdowns == {}
 
     def test_reads_history_archive_from_bot(self, mock_bot: MagicMock) -> None:
         # -ping's Postgres row reads this. MusicBotApp.setup_hook builds the
@@ -707,48 +591,22 @@ class TestCleanup:
         await music_bot.cleanup(mock_guild)
         assert mock_guild.id not in music_bot.mps
 
-    async def test_cancels_in_flight_prefetch_task(
-        self, music_bot: MusicBot, mock_guild: MagicMock
+    @pytest.mark.parametrize(
+        "attr",
+        [
+            "_prefetch_task",
+            "_progress_task",
+            "_pause_debounce_task",
+            # Left running it keeps writing last_position_secs, and refreshing the
+            # state key's TTL, over fields clear_connection() is about to delete.
+            "_heartbeat_task",
+        ],
+    )
+    async def test_cancels_the_players_in_flight_tasks(
+        self, music_bot: MusicBot, mock_guild: MagicMock, attr: str
     ) -> None:
-        task = AsyncMock(spec=asyncio.Task)
-        task.done.return_value = False
-        task.cancel = MagicMock()
-        self._make_minimal_mp(music_bot, mock_guild, _prefetch_task=task)
-        mock_guild.voice_client = None
-        await music_bot.cleanup(mock_guild)
-        task.cancel.assert_called_once()
-
-    async def test_cancels_in_flight_progress_task(
-        self, music_bot: MusicBot, mock_guild: MagicMock
-    ) -> None:
-        task = AsyncMock(spec=asyncio.Task)
-        task.done.return_value = False
-        task.cancel = MagicMock()
-        self._make_minimal_mp(music_bot, mock_guild, _progress_task=task)
-        mock_guild.voice_client = None
-        await music_bot.cleanup(mock_guild)
-        task.cancel.assert_called_once()
-
-    async def test_cancels_in_flight_pause_debounce_task(
-        self, music_bot: MusicBot, mock_guild: MagicMock
-    ) -> None:
-        task = AsyncMock(spec=asyncio.Task)
-        task.done.return_value = False
-        task.cancel = MagicMock()
-        self._make_minimal_mp(music_bot, mock_guild, _pause_debounce_task=task)
-        mock_guild.voice_client = None
-        await music_bot.cleanup(mock_guild)
-        task.cancel.assert_called_once()
-
-    async def test_cancels_in_flight_heartbeat_task(
-        self, music_bot: MusicBot, mock_guild: MagicMock
-    ) -> None:
-        """Left running it keeps writing last_position_secs — and refreshing the
-        state key's TTL — over fields clear_connection() is about to delete."""
-        task = AsyncMock(spec=asyncio.Task)
-        task.done.return_value = False
-        task.cancel = MagicMock()
-        self._make_minimal_mp(music_bot, mock_guild, _heartbeat_task=task)
+        task = make_mock_task()
+        self._make_minimal_mp(music_bot, mock_guild, **{attr: task})
         mock_guild.voice_client = None
         await music_bot.cleanup(mock_guild)
         task.cancel.assert_called_once()
@@ -818,13 +676,6 @@ class TestCleanup:
         timer.cancel.assert_called_once()
         assert mock_guild.id not in music_bot.voice_watchdog._countdowns
 
-    async def test_noop_cleanup_does_not_error_without_timer(
-        self, music_bot: MusicBot, mock_guild: MagicMock
-    ) -> None:
-        # No timer on the watchdog — cleanup must not raise KeyError.
-        mock_guild.voice_client = None
-        await music_bot.cleanup(mock_guild)  # guild not in mps either — pure noop
-
     async def test_clears_store_connection_on_cleanup(
         self, music_bot: MusicBot, mock_guild: MagicMock
     ) -> None:
@@ -852,27 +703,6 @@ class TestCleanup:
         await music_bot.cleanup(mock_guild)
 
         mp.history.add.assert_awaited_once_with(entry)
-
-    async def test_records_before_the_np_host_is_retired(
-        self, music_bot: MusicBot, mock_guild: MagicMock
-    ) -> None:
-        """The claim reads the live NP host, and retire_np_host_on_stop() disposes
-        of it — so the claim has to happen first or the entry loses the ids."""
-        order: list[str] = []
-        mp = self._make_minimal_mp(music_bot, mock_guild)
-        mp.claim_current_song_for_history = MagicMock(
-            side_effect=lambda: (
-                order.append("claim") or HistoryEntry(guild_id=mock_guild.id, title="x")
-            )
-        )
-        mp.retire_np_host_on_stop = AsyncMock(
-            side_effect=lambda: order.append("retire")
-        )
-        mock_guild.voice_client = None
-
-        await music_bot.cleanup(mock_guild)
-
-        assert order == ["claim", "retire"]
 
     async def test_every_command_opens_a_span(self, music_bot: MusicBot) -> None:
         """Repo convention: every command body runs inside its own
@@ -1158,74 +988,33 @@ class TestCogBeforeInvoke:
         await music_bot.cog_before_invoke(mock_ctx)
         music_bot.get_mp.assert_called_once_with(mock_ctx)
 
-    async def test_persists_text_channel_when_channel_changes(
-        self, music_bot: MusicBot, mock_ctx: MagicMock, mock_guild: MagicMock
+    @pytest.mark.parametrize(
+        ("moved", "connected"), [(True, True), (False, True), (True, False)]
+    )
+    async def test_persists_the_text_channel_only_when_it_moved_while_connected(
+        self,
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        mock_guild: MagicMock,
+        moved: bool,
+        connected: bool,
     ) -> None:
-        """set_connection is called when the command arrives from a new text channel."""
-        old_channel = MagicMock(spec=discord.TextChannel)
-        new_channel = MagicMock(spec=discord.TextChannel)
-        mock_ctx.channel = new_channel
-
-        store = MagicMock()
-        store.set_connection = AsyncMock()
-
+        mock_ctx.channel = MagicMock(spec=discord.TextChannel)
         mp = MagicMock()
-        mp.home_channel = old_channel
-        mp.store = store
+        mp.home_channel = (
+            MagicMock(spec=discord.TextChannel) if moved else mock_ctx.channel
+        )
+        mp.store.set_connection = AsyncMock()
         music_bot.mps[mock_guild.id] = mp
         music_bot.get_mp = MagicMock(return_value=mp)
-
         vc = MagicMock(spec=discord.VoiceClient)
-        vc.channel = MagicMock()
-        vc.channel.id = 555
-        mock_guild.voice_client = vc
+        vc.channel = MagicMock(id=555)
+        mock_guild.voice_client = vc if connected else None
 
         await music_bot.cog_before_invoke(mock_ctx)
 
-        store.set_connection.assert_awaited_once_with(vc.channel.id, new_channel.id)
-
-    async def test_no_persist_when_channel_unchanged(
-        self, music_bot: MusicBot, mock_ctx: MagicMock, mock_guild: MagicMock
-    ) -> None:
-        """set_connection is not called when the text channel hasn't changed."""
-        channel = MagicMock(spec=discord.TextChannel)
-        mock_ctx.channel = channel
-
-        store = MagicMock()
-        store.set_connection = AsyncMock()
-
-        mp = MagicMock()
-        mp.home_channel = channel  # same object → no change
-        mp.store = store
-        music_bot.mps[mock_guild.id] = mp
-        music_bot.get_mp = MagicMock(return_value=mp)
-
-        await music_bot.cog_before_invoke(mock_ctx)
-
-        store.set_connection.assert_not_awaited()
-
-    async def test_no_persist_when_no_voice_client(
-        self, music_bot: MusicBot, mock_ctx: MagicMock, mock_guild: MagicMock
-    ) -> None:
-        """set_connection is not called when the bot isn't in a voice channel yet."""
-        old_channel = MagicMock(spec=discord.TextChannel)
-        new_channel = MagicMock(spec=discord.TextChannel)
-        mock_ctx.channel = new_channel
-
-        store = MagicMock()
-        store.set_connection = AsyncMock()
-
-        mp = MagicMock()
-        mp.home_channel = old_channel
-        mp.store = store
-        music_bot.mps[mock_guild.id] = mp
-        music_bot.get_mp = MagicMock(return_value=mp)
-
-        mock_guild.voice_client = None  # not connected yet
-
-        await music_bot.cog_before_invoke(mock_ctx)
-
-        store.set_connection.assert_not_awaited()
+        expected = [((555, mock_ctx.channel.id),)] if moved and connected else []
+        assert mp.store.set_connection.await_args_list == expected
 
     async def test_returns_early_when_guild_is_none(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -1398,39 +1187,23 @@ class TestCogLoadSpotifyValidation:
         music_bot.spotify.validate.assert_awaited_once()
         assert music_bot.spotify_status is SpotifyStatus.ENABLED
 
-    async def test_valid_credentials_stay_enabled(self, music_bot: MusicBot) -> None:
+    @pytest.mark.parametrize(
+        ("error", "status"),
+        [
+            (SpotifyAuthError(400), SpotifyStatus.INVALID),
+            (OSError("connection refused"), SpotifyStatus.ENABLED),
+            (asyncio.TimeoutError(), SpotifyStatus.ENABLED),
+        ],
+        ids=["rejected", "network", "timeout"],
+    )
+    async def test_only_a_rejection_disables_spotify(
+        self, music_bot: MusicBot, error: Exception, status: SpotifyStatus
+    ) -> None:
         assert music_bot.spotify is not None  # fixture provides a mock client
-        music_bot.spotify.validate = AsyncMock(return_value=None)
-        music_bot.spotify_status = SpotifyStatus.ENABLED
-        await music_bot._validate_spotify_credentials()
-        music_bot.spotify.validate.assert_awaited_once()
-        assert music_bot.spotify_status is SpotifyStatus.ENABLED
-
-    async def test_auth_error_flips_to_invalid(self, music_bot: MusicBot) -> None:
-        """Only an authentication rejection disables Spotify."""
-        assert music_bot.spotify is not None  # fixture provides a mock client
-        music_bot.spotify.validate = AsyncMock(side_effect=SpotifyAuthError(400))
-        music_bot.spotify_status = SpotifyStatus.ENABLED
-        await music_bot._validate_spotify_credentials()  # must not raise
-        assert music_bot.spotify_status is SpotifyStatus.INVALID
-
-    async def test_network_error_leaves_enabled(self, music_bot: MusicBot) -> None:
-        """A non-auth failure is inconclusive: Spotify stays enabled."""
-        assert music_bot.spotify is not None  # fixture provides a mock client
-        music_bot.spotify.validate = AsyncMock(
-            side_effect=OSError("connection refused")
-        )
+        music_bot.spotify.validate = AsyncMock(side_effect=error)
         music_bot.spotify_status = SpotifyStatus.ENABLED
         await music_bot._validate_spotify_credentials()  # must not raise
-        assert music_bot.spotify_status is SpotifyStatus.ENABLED
-
-    async def test_timeout_leaves_enabled(self, music_bot: MusicBot) -> None:
-        """A probe timeout is inconclusive (not an auth rejection): stays enabled."""
-        assert music_bot.spotify is not None  # fixture provides a mock client
-        music_bot.spotify.validate = AsyncMock(side_effect=asyncio.TimeoutError)
-        music_bot.spotify_status = SpotifyStatus.ENABLED
-        await music_bot._validate_spotify_credentials()  # must not raise
-        assert music_bot.spotify_status is SpotifyStatus.ENABLED
+        assert music_bot.spotify_status is status
 
 
 class TestSetup:

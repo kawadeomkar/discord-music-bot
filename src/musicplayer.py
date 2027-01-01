@@ -44,7 +44,6 @@ from src.guild_state import (
     SongQueueEntry,
 )
 from src.redis_client import GuildRedisStore, send_once
-from src.settings import WriteMode
 from src.telemetry import get_tracer
 from src.util import (
     cancel_task,
@@ -896,7 +895,6 @@ class MusicPlayer:
                                 await settings.write(
                                     self._guild.id,
                                     GuildConfig(volume=stored_volume),
-                                    mode=WriteMode.SEED,
                                     since=started,
                                 )
                     guild_state = snapshot.state

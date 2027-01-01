@@ -680,8 +680,8 @@ def knob_spec(knob: config.AnyKnob) -> SettingSpec:
 
 
 def named(token: str, scope: SettingScope) -> SettingSpec | None:
-    """The setting a key or alias names in one scope, folded as find() folds it;
-    never a close match."""
+    """The setting a key or alias names in one scope, with case and `_`/`-`
+    folded; never a close match."""
     return _BY_NAME[scope].get(_fold(token))
 
 
@@ -857,38 +857,32 @@ def _no_room_why(spec: SettingSpec, lo: float, hi: float) -> str:
 def check_write(spec: SettingSpec, value: SettingValue) -> Refusal | None:
     """in_bounds, then the write-only bounds that follow another setting. A
     refusal names the range a write may take, write-only bounds included."""
-    lo, hi = bound(spec.minimum), bound(spec.maximum)
-    write_lo, write_hi = write_range(spec)
+    static_lo, static_hi = bound(spec.minimum), bound(spec.maximum)
+    lo, hi = write_range(spec)
     if isinstance(value, (bool, str)) or (
         spec.kind is SettingKind.SECONDS_OR_OFF and value == OFF_SECS
     ):
         if in_bounds(spec, value):
             return None
-        return _out_of_range(spec, "maximum", write_lo, write_hi)
-    if write_lo is not None and write_hi is not None and write_lo > write_hi:
+        return _out_of_range(spec, "maximum", lo, hi)
+    if lo is not None and hi is not None and lo > hi:
         return Refusal(
             reason=RefusalReason.OUT_OF_RANGE,
             text=(
                 f"**{spec.label}** can't be changed right now: "
-                f"{_no_room_why(spec, write_lo, write_hi)}."
+                f"{_no_room_why(spec, lo, hi)}."
             ),
             spec=spec,
-            side="minimum" if lo is None or write_lo > lo else "maximum",
+            side="minimum" if static_lo is None or lo > static_lo else "maximum",
         )
-    if in_bounds(spec, value):
-        # In the static range, so a miss here is the write-only bound's.
-        if write_lo is not None and value < write_lo:
-            return _out_of_range(spec, "minimum", write_lo, write_hi, binding=write_lo)
-        if write_hi is not None and value > write_hi:
-            return _out_of_range(spec, "maximum", write_lo, write_hi, binding=write_hi)
-        return None
+    # A bound that differs from the static one is the write-only bound's.
     if lo is not None and value < lo:
-        dynamic = write_lo if write_lo is not None and write_lo > lo else None
-        return _out_of_range(spec, "minimum", write_lo, write_hi, binding=dynamic)
-    dynamic = (
-        write_hi if write_hi is not None and hi is not None and write_hi < hi else None
-    )
-    return _out_of_range(spec, "maximum", write_lo, write_hi, binding=dynamic)
+        binding = lo if lo != static_lo else None
+        return _out_of_range(spec, "minimum", lo, hi, binding=binding)
+    if in_bounds(spec, value) and (hi is None or value <= hi):
+        return None
+    binding = hi if hi != static_hi else None
+    return _out_of_range(spec, "maximum", lo, hi, binding=binding)
 
 
 # ── The duration grammar ──────────────────────────────────────────────────────
@@ -1100,13 +1094,6 @@ def parse_value(spec: SettingSpec, value: str) -> Parsed | Refusal:
 # ── Keys and requests ───────────────────────────────────────────────────────────
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Suggestion:
-    """No setting has that name; `name` is the closest setting's card name, if any."""
-
-    name: str | None
-
-
 def card_name(spec: SettingSpec) -> str:
     """The name the cards print for a setting: a server setting's label with
     dashes, which invariant 12 makes one of its names, and a bot setting's key."""
@@ -1126,17 +1113,15 @@ _BOT_BY_ENV: Final[Mapping[str, SettingSpec]] = MappingProxyType(
 )
 
 
-def find(token: str, scope: SettingScope) -> SettingSpec | Suggestion:
-    """A key or alias in one scope, with case and `_`/`-` folded. The suggestion
-    comes from that scope only, so a typo never names a bot key to a server."""
-    if (spec := named(token, scope)) is not None:
-        return spec
+def suggest(token: str, scope: SettingScope) -> str | None:
+    """The card name of the setting closest to a name no setting has. It comes
+    from that scope only, so a typo never names a bot key to a server."""
     names = _BY_NAME[scope]
     folded = _fold(token)
     if scope is SettingScope.BOT and (by_env := _BOT_BY_ENV.get(folded)) is not None:
-        return Suggestion(name=card_name(by_env))
+        return card_name(by_env)
     close = difflib.get_close_matches(folded, list(names), n=1)
-    return Suggestion(name=card_name(names[close[0]]) if close else None)
+    return card_name(names[close[0]]) if close else None
 
 
 def wrong_scope_text(spec: SettingSpec, *, operator: bool) -> str:
@@ -1209,9 +1194,9 @@ def _is_reset_word(token: str) -> bool:
     return folded in ("reset", "default") or _undash(token).casefold() == "reset"
 
 
-def _unknown_key(scope: SettingScope, suggestion: Suggestion) -> Refusal:
+def _unknown_key(scope: SettingScope, suggestion: str | None) -> Refusal:
     listing = "`-settings bot`" if scope is SettingScope.BOT else "`-settings`"
-    hint = f" — did you mean `{suggestion.name}`?" if suggestion.name else "."
+    hint = f" — did you mean `{suggestion}`?" if suggestion else "."
     return Refusal(
         reason=RefusalReason.UNKNOWN_KEY,
         text=f"There's no setting by that name{hint} Run {listing} for the list.",
@@ -1219,9 +1204,8 @@ def _unknown_key(scope: SettingScope, suggestion: Suggestion) -> Refusal:
 
 
 def _lookup(key: str, scope: SettingScope) -> SettingSpec | Refusal:
-    found = find(key, scope)
-    if isinstance(found, SettingSpec):
-        return found
+    if (spec := named(key, scope)) is not None:
+        return spec
     other = SettingScope.BOT if scope is SettingScope.SERVER else SettingScope.SERVER
     if (spec := named(key, other)) is not None:
         return Refusal(
@@ -1229,7 +1213,7 @@ def _lookup(key: str, scope: SettingScope) -> SettingSpec | Refusal:
             text=wrong_scope_text(spec, operator=False),
             spec=spec,
         )
-    return _unknown_key(scope, found)
+    return _unknown_key(scope, suggest(key, scope))
 
 
 def _shape_accepted(spec: SettingSpec, value: str) -> bool:
@@ -1396,10 +1380,9 @@ class BotWriteResult:
 class BotSettings:
     """The operator's bot-wide settings for this process. hydrate() applies what
     bot:{application_id}:config holds; write() and write_reset() store one setting
-    there and apply it, and apply() and reset() change one in memory alone.
-    debug-default is never stored: it is held here, so a cog reload can hand it to
-    the new cog's DebugSettings. The one src/ caller of a knob's set_override and
-    clear_override. Built in setup_hook.
+    there and apply it. debug-default is never stored: set_debug_default() holds it
+    here, so a cog reload can hand it to the new cog's DebugSettings. The one src/
+    caller of a knob's set_override and clear_override. Built in setup_hook.
     See docs/ARCHITECTURE.md#settings-resolution."""
 
     def __init__(
@@ -1417,8 +1400,8 @@ class BotSettings:
         # False until a read of the key succeeded, or there is none to make.
         self.hydrated = False
         self._debug_default: Optional[bool] = None
-        # apply() and reset() stamp their knob, so a hydrate whose read straddled
-        # one leaves that knob as the command set it.
+        # write() and write_reset() stamp their knob, so a hydrate whose read
+        # straddled one leaves that knob as the command set it.
         self._seq = 0
         self._changed_at: dict[str, int] = {}
         # One stored write at a time, so Redis and the override end on the same
@@ -1431,46 +1414,13 @@ class BotSettings:
         # Looked up at call time, so a reloaded cog is the one that receives it.
         return getattr(self._bot.get_cog("MusicBot"), "debug_settings", None)
 
-    def _stamp(self, knob: config.AnyKnob) -> None:
-        self._seq += 1
-        self._changed_at[knob.env] = self._seq
-
-    def apply(self, spec: SettingSpec, value: SettingValue) -> bool:
-        """Make `value` this process's setting. False, with nothing changed, for a
-        stored setting while stored ones are ignored. A value the registry refuses
-        raises ValueError: every caller has already refused it as input."""
-        if spec.scope is not SettingScope.BOT or not in_bounds(spec, value):
-            raise ValueError(f"{spec.key}={value!r} is not a bot setting value")
-        if spec.knob is None:
-            if not isinstance(value, bool):
-                raise TypeError(f"{spec.key} takes on or off; got {value!r}")
-            self._debug_default = value
-            if (debug_settings := self._debug_settings()) is not None:
-                debug_settings.set_default_override(value)
-            return True
-        if self.ignore_stored:
-            return False
-        knob = self._stored(spec)
-        _set_knob(knob, value)
-        self._stamp(knob)
-        return True
-
-    def reset(self, spec: SettingSpec) -> bool:
-        """Return the setting to its environment value (debug-default: to
-        DEBUG_MODE). False, with nothing changed, as for apply()."""
-        if spec.scope is not SettingScope.BOT:
-            raise ValueError(f"{spec.key} is not a bot setting")
-        if spec.knob is None:
-            self._debug_default = None
-            if (debug_settings := self._debug_settings()) is not None:
-                debug_settings.set_default_override(None)
-            return True
-        if self.ignore_stored:
-            return False
-        knob = self._stored(spec)
-        knob.clear_override()
-        self._stamp(knob)
-        return True
+    def set_debug_default(self, value: Optional[bool]) -> None:
+        """Hold this session's debug-default and give it to the loaded cog; None
+        returns to DEBUG_MODE. Never stored, so it changes even while stored
+        settings are ignored."""
+        self._debug_default = value
+        if (debug_settings := self._debug_settings()) is not None:
+            debug_settings.set_default_override(value)
 
     def is_persisted(self, spec: SettingSpec) -> bool:
         """False while the setting's last write or reset had not reached Redis."""
@@ -1497,8 +1447,8 @@ class BotSettings:
     async def _stored_change(
         self,
         spec: SettingSpec,
+        value: Optional[float],
         call: Callable[[BotConfigStore], Awaitable[bool]],
-        change: Callable[[], object],
     ) -> BotWriteResult:
         """write()'s and write_reset()'s order: under the write lock, the store
         call, bounded, then the in-memory change, marked unsaved when the call was
@@ -1518,7 +1468,12 @@ class BotSettings:
                     False,
                     timed_out="bot config write timed out; not confirmed",
                 )
-            change()
+            if value is None:
+                knob.clear_override()
+            else:
+                _set_knob(knob, value)
+            self._seq += 1
+            self._changed_at[knob.env] = self._seq
             if persisted:
                 self._unpersisted.discard(knob.env)
             else:
@@ -1534,9 +1489,7 @@ class BotSettings:
         if not in_bounds(spec, value) or isinstance(value, (bool, str)):
             raise ValueError(f"{spec.key}={value!r} is not a bot setting value")
         return await self._stored_change(
-            spec,
-            lambda store: store.update_config({field: value}),
-            lambda: self.apply(spec, value),
+            spec, value, lambda store: store.update_config({field: value})
         )
 
     async def write_reset(self, spec: SettingSpec) -> BotWriteResult:
@@ -1545,9 +1498,7 @@ class BotSettings:
         the stored value can return at the next start."""
         field = self._stored(spec).field
         return await self._stored_change(
-            spec,
-            lambda store: store.reset_config_fields(field),
-            lambda: self.reset(spec),
+            spec, None, lambda store: store.reset_config_fields(field)
         )
 
     def reapply_debug_default(self, debug_settings: DebugSettings) -> None:
@@ -1558,8 +1509,8 @@ class BotSettings:
     async def hydrate_until_read(self) -> None:
         """hydrate(), repeated with the guild retry's backoff while its read fails,
         so Redis down at boot does not leave the stored overrides unapplied for the
-        life of the process. Returns early without an application id, which READY
-        supplies."""
+        life of the process. Returns early without an application id, which only a
+        bot that never logged in lacks."""
         delay = _HYDRATE_RETRY_FIRST_SECS
         while True:
             await self.hydrate()
@@ -1644,14 +1595,9 @@ _HYDRATE_RETRY_MAX_SECS: Final[float] = 60.0
 _ORPHAN_SWEEP_MAX: Final[int] = 500
 
 
-class WriteMode(Enum):
-    SET = "set"  # overwrite the field
-    SEED = "seed"  # volume only, HSETNX: restore's one-release legacy migration
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WriteResult:
-    # False: refused (the guild was forgotten, a SEED was superseded or did not
+    # False: refused (the guild was forgotten, a seed was superseded or did not
     # persist), and nothing changed.
     applied: bool
     # The store call returned True inside CONFIG_IO_TIMEOUT_SECS. False is "not
@@ -2005,7 +1951,6 @@ class GuildSettings:
         guild_id: int,
         change: GuildConfig,
         *,
-        mode: WriteMode = WriteMode.SET,
         since: Optional[int] = None,
         player: Optional[_SettingsPlayer] = None,
     ) -> WriteResult:
@@ -2014,20 +1959,19 @@ class GuildSettings:
         call was not confirmed, projects debug_mode and assigns the live player's
         volume or loudness. `player` defaults to the guild's registered player.
 
-        SEED (volume only) is restore's migration: `since` is restore's open
-        registration, and a volume write or reset stamped after it refuses the
-        seed. A SEED that did not persist changes nothing, so the next restore
-        retries it. `change` setting anything but exactly one field raises."""
+        `since` makes it a seed, restore's one-release legacy volume migration
+        (HSETNX): it is restore's open registration, and a volume write or reset
+        stamped after it refuses the seed. A seed that did not persist changes
+        nothing, so the next restore retries it. `change` setting anything but
+        exactly one field raises."""
         stored = change.to_redis()
         name = next(iter(stored), None)
         if len(stored) != 1 or name is None or not is_config_field(name):
             raise ValueError(f"a write sets exactly one config field; got {stored}")
-        if mode is WriteMode.SEED:
-            if name != ConfigField.VOLUME or since is None:
-                raise ValueError("SEED writes volume, with `since`")
+        if since is not None:
+            if name != ConfigField.VOLUME:
+                raise ValueError("a seed writes volume alone")
             self._require_open(since)
-        elif since is not None:
-            raise ValueError("`since` is for SEED")
         writer = self._cog.bot.application_id
         with self.reading() as started:
             async with self._guild_lock(guild_id):
@@ -2041,9 +1985,11 @@ class GuildSettings:
                     )
                 persisted = await self._store_io(
                     guild_id,
-                    lambda store: self._dispatch(store, change, mode, writer),
+                    lambda store: self._dispatch(
+                        store, change, since is not None, writer
+                    ),
                 )
-                if mode is WriteMode.SEED and not persisted:
+                if since is not None and not persisted:
                     return WriteResult(
                         applied=False, persisted=False, previous=previous
                     )
@@ -2052,7 +1998,7 @@ class GuildSettings:
                     name,
                     getattr(change, name),
                     persisted=persisted,
-                    live=mode is WriteMode.SET,
+                    live=since is None,
                     player=player,
                 )
                 return WriteResult(applied=True, persisted=persisted, previous=previous)
@@ -2103,12 +2049,12 @@ class GuildSettings:
     async def _dispatch(
         store: GuildRedisStore,
         change: GuildConfig,
-        mode: WriteMode,
+        seed: bool,
         writer: Optional[int],
     ) -> bool:
         """The one store method each field writes through."""
         if change.volume is not None:
-            if mode is WriteMode.SEED:
+            if seed:
                 return await store.migrate_volume(change.volume, writer=writer)
             return await store.set_volume(change.volume, writer=writer)
         if change.debug_mode is not None:
