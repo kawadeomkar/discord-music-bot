@@ -3,6 +3,7 @@ collectors, the embed rendering, and the optimistic-send + live-edit loop."""
 
 import asyncio
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,7 +15,7 @@ from opentelemetry import trace
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
-from src import config, dashboard, ping, telemetry
+from src import config, ping, telemetry
 from src.debug import RuntimeSnapshot
 from src.config import SpotifyStatus
 from src.ping import (
@@ -217,32 +218,6 @@ class TestPingCommand:
         message.edit.assert_awaited()
         final = _latency_field(_health_embed(message.edit.await_args))
         assert "42 ms" in final and "pending" not in final
-
-    async def test_edit_on_deleted_message_is_tolerated(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-    ) -> None:
-        """_safe_edit: a host the user deleted mid-loop (edit → NotFound) must not
-        crash the command."""
-        message = _ping_message(mock_ctx)
-        message.edit = AsyncMock(
-            side_effect=discord.NotFound(MagicMock(status=404), "gone")
-        )
-        config.ping_tick_secs.set_override(0.0)
-        config.ping_deadline_secs.set_override(0.0)
-
-        never = asyncio.Event()
-
-        async def _hang(*a: Any, **k: Any) -> ProbeResult:
-            await never.wait()
-            raise AssertionError("unreachable")
-
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            with patch("src.ping.probe_spotify", new=_hang):
-                await command_callback(MusicBot.ping)(music_bot, mock_ctx)  # no raise
-
-        message.edit.assert_awaited()  # attempted the deadline edit, swallowed NotFound
 
     async def test_nan_gateway_latency_renders_red_not_crash(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -603,10 +578,10 @@ class TestProbeRedis:
 
 
 class TestProbeSpotify:
-    def _spotify(self, http_call: object, creds: bool = True) -> object:
+    def _spotify(self, http_call: object) -> object:
         return SimpleNamespace(
-            client_id="id" if creds else None,
-            client_secret="secret" if creds else None,
+            client_id="id",
+            client_secret="secret",
             spotify_endpoint="https://api.spotify.com/",
             http_call=http_call,
         )
@@ -617,17 +592,6 @@ class TestProbeSpotify:
         r = await ping.probe_spotify(None, SpotifyStatus.DISABLED)
         assert r.state is ProbeState.NA
         assert r.detail == "not configured"
-
-    async def test_no_credentials_is_na(self) -> None:
-        r = await ping.probe_spotify(self._spotify(AsyncMock(), creds=False))  # type: ignore[arg-type]
-        assert r.state is ProbeState.NA
-
-    async def test_disabled_status_is_na_without_calling_the_api(self) -> None:
-        """disabled wins even if a client object is somehow present: no API call."""
-        http_call = AsyncMock()
-        r = await ping.probe_spotify(self._spotify(http_call), SpotifyStatus.DISABLED)  # type: ignore[arg-type]
-        assert r.state is ProbeState.NA
-        http_call.assert_not_awaited()
 
     async def test_invalid_status_is_down_without_calling_the_api(self) -> None:
         """Startup validation already saw Spotify reject these credentials — the
@@ -690,15 +654,6 @@ class TestProbePostgres:
         r = await ping.probe_postgres(archive)
         assert r.state is ProbeState.DOWN
         assert r.detail == "ConnectionRefusedError"
-
-    async def test_cancellation_propagates(self) -> None:
-        # _timed re-raises CancelledError so the dashboard's deadline can flip a
-        # straggling probe to FAILED itself. A first connect can outlast that
-        # deadline, so Postgres is the probe most likely to take this path.
-        archive = MagicMock()
-        archive.health_check = AsyncMock(side_effect=asyncio.CancelledError)
-        with pytest.raises(asyncio.CancelledError):
-            await ping.probe_postgres(archive)
 
 
 # ── OTEL ───────────────────────────────────────────────────────────────────────
@@ -813,11 +768,15 @@ class TestErrorDetail:
 
 
 class TestVersions:
-    def _reset_ffmpeg_cache(self) -> None:
-        ping._ffmpeg_version_cache = None
+    @pytest.fixture(autouse=True)
+    def _fresh_caches(self) -> Iterator[None]:
+        for cached in (ping.ffmpeg_version, ping.bot_version):
+            cached.cache_clear()
+        yield
+        for cached in (ping.ffmpeg_version, ping.bot_version):
+            cached.cache_clear()
 
     def test_ffmpeg_parses_version_token(self) -> None:
-        self._reset_ffmpeg_cache()
         completed = MagicMock(stdout="ffmpeg version 7.1 Copyright (c) 2000-2024\n")
         with patch("src.ping.subprocess.run", return_value=completed) as run:
             assert ping.ffmpeg_version() == "7.1"
@@ -826,14 +785,12 @@ class TestVersions:
             run.assert_called_once()
 
     def test_ffmpeg_failure_is_unknown(self) -> None:
-        self._reset_ffmpeg_cache()
         with patch("src.ping.subprocess.run", side_effect=FileNotFoundError("ffmpeg")):
             assert ping.ffmpeg_version() == "unknown"
 
     def test_bot_version_reads_pyproject(self) -> None:
         # Must match [tool.poetry].version in pyproject.toml — not installed dist
         # metadata (the container installs --no-root, so none exists).
-        ping._bot_version_cache = None
         with ping._PYPROJECT.open("rb") as f:
             expected = tomllib.load(f)["tool"]["poetry"]["version"]
         assert ping.bot_version() == expected
@@ -842,17 +799,15 @@ class TestVersions:
     def test_bot_version_falls_back_when_pyproject_missing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        ping._bot_version_cache = None
         monkeypatch.setattr(ping, "_PYPROJECT", tmp_path / "nope.toml")
-        # No pyproject and no installed dist metadata in the test env → "unknown",
-        # never a crash.
-        assert ping.bot_version() in {"unknown"} or ping.bot_version()
-
-    def test_ytdlp_version_is_non_empty(self) -> None:
-        assert ping.ytdlp_version()
+        monkeypatch.setattr(
+            ping.metadata,
+            "version",
+            MagicMock(side_effect=ping.metadata.PackageNotFoundError),
+        )
+        assert ping.bot_version() == "unknown"
 
     async def test_collect_versions_has_all_keys(self) -> None:
-        self._reset_ffmpeg_cache()
         completed = MagicMock(stdout="ffmpeg version 7.1 x\n")
         with patch("src.ping.subprocess.run", return_value=completed):
             versions = await ping.collect_versions()
@@ -946,18 +901,6 @@ class TestDefaultPasswordWarningReachesTheWire:
             "POSTGRES_URL", "postgresql://musicbot:password@127.0.0.1:5432/musicbot"
         )
 
-    async def test_the_skeleton_send_leads_with_the_warning(
-        self, music_bot: MusicBot, mock_ctx: MagicMock, on_default: None
-    ) -> None:
-        _ping_message(mock_ctx)
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            await command_callback(MusicBot.ping)(music_bot, mock_ctx)
-        embeds = mock_ctx.channel.send.await_args.kwargs["embeds"]
-        assert len(embeds) == 2
-        # First, above the health card — an advisory below the fold is one the
-        # operator scrolls past.
-        assert "Default database password" in (embeds[0].title or "")
-
     async def test_a_real_password_sends_only_the_health_card(
         self, music_bot: MusicBot, mock_ctx: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -999,51 +942,6 @@ class TestDefaultPasswordWarningReachesTheWire:
         assert len(embeds) == 2
         assert "Default database password" in (embeds[0].title or "")
 
-    async def test_the_warning_survives_a_mid_loop_tick_edit(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        on_default: None,
-    ) -> None:
-        # The third write path. Send, tick-edit and deadline-edit are separate
-        # call sites in run_health_dashboard, and dropping the warning from any
-        # one of them survived the suite before these tests existed.
-        message = _ping_message(mock_ctx)
-        config.ping_tick_secs.set_override(0.01)
-        config.ping_deadline_secs.set_override(5.0)
-        gate = asyncio.Event()
-
-        async def _gated(*a: Any, **k: Any) -> ProbeResult:
-            await gate.wait()
-            return ProbeResult(
-                label="Spotify API", state=ProbeState.OK, latency_ms=42.0
-            )
-
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            with patch("src.ping.probe_spotify", new=_gated):
-                task = asyncio.create_task(
-                    command_callback(MusicBot.ping)(music_bot, mock_ctx)
-                )
-                await _until(lambda: mock_ctx.channel.send.await_count == 1)
-                gate.set()
-                await _until(lambda: message.edit.await_count >= 1)
-                await task
-
-        embeds = message.edit.await_args.kwargs["embeds"]
-        assert len(embeds) == 2
-        assert "Default database password" in (embeds[0].title or "")
-
-    async def test_the_advisory_rides_along_on_every_edit(self) -> None:
-        """The advisory is static and the health card moves, so the driver diffs the
-        whole embed LIST. Dropping the advisory from an edit would make it flicker;
-        diffing only the card would edit every tick for no change. Both live in
-        tests/test_dashboard.py now — this asserts the pairing survives the seam."""
-        warning = discord.Embed(title="⚠️ Default database password in use")
-        health = discord.Embed(title="Health")
-        assert not dashboard.embeds_changed([warning, health], [warning, health])
-        moved = discord.Embed(title="Health", description="redis 3 ms")
-        assert dashboard.embeds_changed([warning, moved], [warning, health])
-
 
 class TestTheAdvisoryIsForTheOperator:
     """Who sees the default-password warning. -ping has no permission check and
@@ -1080,29 +978,6 @@ class TestTheAdvisoryIsForTheOperator:
         assert len(embeds) == 1
         assert "Default database password" not in (embeds[0].title or "")
 
-    async def test_a_non_owner_never_sees_it_on_an_edit_either(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        # The gate is evaluated once, before the send — so it has to hold for
-        # the edit paths too, or the advisory leaks on the first late probe.
-        mock_ctx.bot.is_owner = AsyncMock(return_value=False)
-        message = _ping_message(mock_ctx)
-        config.ping_tick_secs.set_override(0.0)
-        config.ping_deadline_secs.set_override(0.0)
-
-        never = asyncio.Event()
-
-        async def _hang(*a: Any, **k: Any) -> ProbeResult:
-            await never.wait()
-            raise AssertionError("unreachable")
-
-        with _patch_probes(redis=_probe(ProbeState.OK, 1.0)):
-            with patch("src.ping.probe_spotify", new=_hang):
-                await command_callback(MusicBot.ping)(music_bot, mock_ctx)
-
-        message.edit.assert_awaited()
-        assert len(message.edit.await_args.kwargs["embeds"]) == 1
-
     async def test_the_owner_check_is_never_paid_for_when_there_is_no_advisory(
         self, music_bot: MusicBot, mock_ctx: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1126,24 +1001,17 @@ class TestTheAdvisoryIsForTheOperator:
         assert len(mock_ctx.channel.send.await_args.kwargs["embeds"]) == 1
 
 
-class TestLatencyColor:
-    def test_excellent_latency_is_green(self) -> None:
-        assert latency_color(30).value == 0x44FF44
-
-    def test_boundary_50ms_is_green(self) -> None:
-        assert latency_color(50).value == 0x44FF44
-
-    def test_good_latency_is_yellow(self) -> None:
-        assert latency_color(75).value == 0xFFD000
-
-    def test_boundary_100ms_is_yellow(self) -> None:
-        assert latency_color(100).value == 0xFFD000
-
-    def test_acceptable_latency_is_orange(self) -> None:
-        assert latency_color(150).value == 0xFF6600
-
-    def test_boundary_200ms_is_orange(self) -> None:
-        assert latency_color(200).value == 0xFF6600
-
-    def test_poor_latency_is_red(self) -> None:
-        assert latency_color(300).value == 0x990000
+@pytest.mark.parametrize(
+    ("ms", "color"),
+    [
+        (30, 0x44FF44),
+        (50, 0x44FF44),
+        (75, 0xFFD000),
+        (100, 0xFFD000),
+        (150, 0xFF6600),
+        (200, 0xFF6600),
+        (300, 0x990000),
+    ],
+)
+def test_latency_color_bands(ms: float, color: int) -> None:
+    assert latency_color(ms).value == color

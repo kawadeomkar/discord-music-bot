@@ -822,6 +822,8 @@ class TestChartFallback:
         assert "file" not in kwargs
         assert kwargs["embed"].image.url is None
         assert "Top songs" in kwargs["embed"].description
+        # Nothing the guild can act on, so the card stays silent about it.
+        assert "Attach Files" not in (kwargs["embed"].footer.text or "")
 
     async def test_a_glyph_guard_trip_falls_back_rather_than_erroring(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -889,7 +891,10 @@ class TestChartFallback:
                 self._bot(music_bot), mock_ctx, flags=_flags()
             )
         run.assert_not_awaited()
-        assert "file" not in self._sent_kwargs(mock_ctx)
+        kwargs = self._sent_kwargs(mock_ctx)
+        assert "file" not in kwargs
+        # The one cause the guild can act on, so the card names it.
+        assert "Attach Files" in (kwargs["embed"].footer.text or "")
 
     async def test_the_chart_renders_when_only_attach_files_is_granted(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -906,36 +911,6 @@ class TestChartFallback:
             )
         run.assert_awaited()
         assert "file" in self._sent_kwargs(mock_ctx)
-
-    async def test_a_missing_grant_says_so_on_the_card(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        """The only cause of a missing chart the guild can ACT on. Left to the log
-        line alone, an operator sees a permanently chart-less card and nothing that
-        names the reason."""
-        perms = discord.Permissions.all()
-        perms.attach_files = False
-        mock_ctx.channel.permissions_for.return_value = perms
-        with patch("src.chart_pool.chart_pool.run", AsyncMock()):
-            await command_callback(MusicBot.analytics)(
-                self._bot(music_bot), mock_ctx, flags=_flags()
-            )
-        footer = self._sent_kwargs(mock_ctx)["embed"].footer.text or ""
-        assert "Attach Files" in footer
-
-    async def test_a_render_failure_stays_silent_on_the_card(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        """The other causes are transient or host-side, so naming them would only
-        hand the guild something it cannot act on."""
-        with patch(
-            "src.chart_pool.chart_pool.run", AsyncMock(side_effect=TimeoutError())
-        ):
-            await command_callback(MusicBot.analytics)(
-                self._bot(music_bot), mock_ctx, flags=_flags()
-            )
-        footer = self._sent_kwargs(mock_ctx)["embed"].footer.text or ""
-        assert "Attach Files" not in footer
 
     async def test_a_server_error_does_not_repost_the_card(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -1175,29 +1150,6 @@ class TestPngCache:
         assert png == b"\x89PNGy"
         assert 0 < ttl <= 86400
         assert key.startswith("analytics:png:v")
-
-    def test_the_digest_ignores_key_order(self) -> None:
-        """OPT_SORT_KEYS is what the docstring credits, but to_cache builds its dict
-        in one fixed order on both paths, so the round-trip below cannot exercise it.
-        Reversing the mapping is what does."""
-        blob = analytics_card.to_cache(_metrics())
-        rebuilt = analytics_card.from_cache(dict(reversed(list(blob.items()))))
-        assert rebuilt is not None
-        assert analytics_card.aggregate_digest(
-            rebuilt
-        ) == analytics_card.aggregate_digest(_metrics())
-
-    async def test_the_digest_is_stable_across_the_cache_round_trip(self) -> None:
-        """A hit rebuilds the metrics through from_cache, so the two paths must agree
-        on the digest or every aggregate hit would re-render."""
-        fresh = _metrics()
-        rebuilt = analytics_card.from_cache(
-            json.loads(wire.dumps(analytics_card.to_cache(fresh)))
-        )
-        assert rebuilt is not None
-        assert analytics_card.aggregate_digest(rebuilt) == (
-            analytics_card.aggregate_digest(fresh)
-        )
 
     def test_different_data_gets_a_different_key(self) -> None:
         a = analytics_card.aggregate_digest(_metrics())

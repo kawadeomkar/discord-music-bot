@@ -7137,8 +7137,8 @@ class TestPlayerDebugDecoration:
     async def test_the_playback_error_embed_shows_one_trace_id(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
-        """It carries its own `trace: <id>` from trace_footer(span), so skip_trace
-        must dedup against it rather than naming the same trace twice. The id is the
+        """It carries its own `trace: <id>` from trace_footer(span), so the
+        debug suffix must not name the same trace twice. The id is the
         song's, so the notice and the card the user screenshots agree."""
         self._enable(music_player)
         music_player.bot.wait_until_ready = AsyncMock()

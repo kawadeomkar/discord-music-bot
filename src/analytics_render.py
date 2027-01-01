@@ -16,7 +16,6 @@ See docs/ARCHITECTURE.md#analytics-rendering.
 """
 
 import hashlib
-import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Final
 
@@ -82,9 +81,6 @@ OTHER_SOURCE: Final[str] = "other"
 # Shown for the empty query_source every pre-archive backfill row carries.
 UNKNOWN_SOURCE: Final[str] = "unknown"
 MAX_SOURCES: Final[int] = len(_SOURCE_COLORS)
-
-# The domain sources.py guarantees (normalize_query_host), plus our own bucket.
-_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9.-]{1,64}$")
 
 # Room at the top for the suptitle; hspace for the per-panel titles plus panel
 # 1's legend band.
@@ -155,14 +151,9 @@ def fold_sources(metrics: AnalyticsMetrics) -> tuple[str, ...]:
 
 
 def _source_label(source: str, kept: tuple[str, ...]) -> str:
-    """Which legend entry a raw source belongs to. A value outside the domain
-    folds into "other" rather than raising: a mis-stamped row must cost a legend
-    entry, not the whole chart."""
-    if source in kept:
-        return source
-    if _SLUG_RE.match(source):
-        return OTHER_SOURCE if OTHER_SOURCE in kept else source
-    return OTHER_SOURCE
+    """Which legend entry a raw source belongs to. fold_sources seeds every source
+    a panel looks up, so one missing from `kept` was folded into "other"."""
+    return source if source in kept else OTHER_SOURCE
 
 
 def _legend_label(source: str) -> str:
@@ -174,10 +165,7 @@ def _legend_label(source: str) -> str:
 def _color_for(source: str, kept: tuple[str, ...]) -> str:
     if source == OTHER_SOURCE:
         return _OTHER_COLOR
-    try:
-        return _SOURCE_COLORS[kept.index(source)]
-    except ValueError:
-        return _OTHER_COLOR
+    return _SOURCE_COLORS[kept.index(source)]
 
 
 def _style(ax: Any, title: str, *, ylabel: str = "", title_pad: float = 7) -> None:
@@ -221,9 +209,11 @@ def dense_buckets(m: AnalyticsMetrics) -> tuple[list[str], list[int], list[float
     return labels, plays, hours
 
 
-def _tick_stride(count: int, target: int = 10) -> int:
-    """About `target` x labels however long the series is."""
-    return max(1, -(-count // target))
+def _day_ticks(ax: Any, days: list[str]) -> None:
+    """About ten x labels however long the series is, each `MM-DD`."""
+    shown = range(0, len(days), max(1, -(-len(days) // 10)))
+    ax.set_xticks(shown)
+    ax.set_xticklabels([_ascii_safe(days[i][5:]) for i in shown])
 
 
 def _panel_daily_by_source(
@@ -269,16 +259,11 @@ def _panel_daily_by_source(
         ylabel=f"plays / {unit}",
         title_pad=17 if kept else 7,
     )
-    stride = _tick_stride(len(days))
-    ax.set_xticks(range(0, len(days), stride))
-    ax.set_xticklabels(
-        [_ascii_safe(days[i][5:]) for i in range(0, len(days), stride)],
-        rotation=0,
-    )
+    _day_ticks(ax, days)
     if kept:
         legend = ax.legend(
             fontsize=6.5,
-            ncol=max(len(kept), 1),
+            ncol=len(kept),
             frameon=False,
             loc="lower left",
             bbox_to_anchor=(0.0, 1.0),
@@ -334,9 +319,7 @@ def _panel_listening_time(
     ax.fill_between(range(len(days)), hours, color=_ACCENT, alpha=0.22)
     unit = "week" if m.bucket_unit == "week" else "day"
     _style(ax, f"Listening time per {unit}", ylabel="hours")
-    stride = _tick_stride(len(days))
-    ax.set_xticks(range(0, len(days), stride))
-    ax.set_xticklabels([_ascii_safe(days[i][5:]) for i in range(0, len(days), stride)])
+    _day_ticks(ax, days)
     ax.set_ylim(bottom=0)
 
 
@@ -379,25 +362,17 @@ def _panel_durations(ax: Any, m: AnalyticsMetrics, kept: tuple[str, ...]) -> Non
     ax.set_xticks(range(0, 21, 4))
     ax.set_xticklabels(["0", "4", "8", "12", "16", "20+"])
     ax.set_xlabel(_ascii_safe("minutes"), color=_MUTED, fontsize=8)
-    weighted = [
-        (s.source, 100.0 * s.played_secs / s.duration_secs)
-        for s in m.source_completion
-        if s.duration_secs > 0
-    ]
-    if weighted:
+    # Summed by label before ranking, so a folded group reports once. Clamped
+    # at 100: nothing constrains played_secs <= duration_secs.
+    merged: dict[str, tuple[float, float]] = {}
+    for entry in m.source_completion:
+        if entry.duration_secs > 0:
+            label = _legend_label(_source_label(entry.source, kept))
+            played, total = merged.get(label, (0.0, 0.0))
+            merged[label] = (played + entry.played_secs, total + entry.duration_secs)
+    if merged:
         # Headroom, so the note never lands on a bar.
         ax.set_ylim(top=max(max(counts), 1) * 1.28)
-        # Summed by label before ranking, so a folded group reports once. Clamped
-        # at 100: nothing constrains played_secs <= duration_secs.
-        merged: dict[str, tuple[float, float]] = {}
-        for entry in m.source_completion:
-            if entry.duration_secs > 0:
-                label = _legend_label(_source_label(entry.source, kept))
-                played, total = merged.get(label, (0.0, 0.0))
-                merged[label] = (
-                    played + entry.played_secs,
-                    total + entry.duration_secs,
-                )
         ranked = sorted(
             ((k, min(100.0, 100.0 * p / d)) for k, (p, d) in merged.items()),
             key=lambda pair: -pair[1],

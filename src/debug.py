@@ -8,6 +8,7 @@ override state; parsing, collection and rendering live here, as -ping's do.
 """
 
 import asyncio
+from functools import cache
 import math
 import os
 import resource
@@ -92,7 +93,6 @@ _PG_WINDOW_SECS = 2.0
 # deadline: covers a raised DEBUG_DEADLINE_SECS and the pre-loop send, and does
 # not stretch with either.
 _PG_PROBE_TIMEOUT_SECS = _PG_WINDOW_SECS + 6.0
-_git_sha_cache: Optional[str] = None
 
 # Block order in the embed, and which probe fills each deferred one — what lets
 # the deadline mark exactly the blocks a straggler owed.
@@ -180,7 +180,6 @@ def debug_footer(
     shard_id: Optional[int] = None,
     runtime: Optional[RuntimeSnapshot] = None,
     skip_environment: bool = False,
-    skip_trace: bool = False,
 ) -> str:
     """The debug suffix, or "" when nothing is worth showing. The environment
     leads (a property of the process); every other part has an absent case. Two
@@ -202,7 +201,7 @@ def debug_footer(
         where.append(f"lag {runtime.lag_ms:.1f} ms")
         counts.append(f"tasks {runtime.tasks}")
         counts.append(f"pool {runtime.pool_workers}")
-    if not skip_trace and span is not None and (trace_id := trace_id_of(span)):
+    if span is not None and (trace_id := trace_id_of(span)):
         counts.append(f"trace {trace_id}")
     lines = [" · ".join(line) for line in (where, counts) if line]
     if not lines:
@@ -247,13 +246,12 @@ def decorate_embeds(
         existing = embed.footer.text or ""
         base = _strip_debug_suffix(existing)
         suffix = debug_footer(
-            span=span,
+            # Read from the pre-suffix footer: error embeds carry their own trace,
+            # but a trace in our own previous suffix must not suppress the fresh one.
+            span=None if "trace:" in base or "trace " in base else span,
             elapsed_ms=elapsed_ms,
             shard_id=shard_id,
             runtime=runtime,
-            # Read from the pre-suffix footer: error embeds carry their own trace,
-            # but a trace in our own previous suffix must not suppress the fresh one.
-            skip_trace="trace:" in base or "trace " in base,
         )
         _write_footer(embed, base, suffix)
 
@@ -478,12 +476,7 @@ class DebugInputs:
     one expression."""
 
     debug_enabled: bool
-    debug_overridden: bool
-    # False only when a toggle's Redis write failed, so the snapshot can say
-    # "this session only" rather than claim a durability that did not happen.
-    debug_persisted: bool = True
-    # The operator's session debug-default is set (-settings bot debug-default).
-    debug_default_overridden: bool = False
+    debug_source: str = "host default"  # mode_source's answer
     players: int
     player: Optional[MusicPlayer] = None
     redis: Optional[aioredis.Redis] = None
@@ -556,16 +549,13 @@ def _fmt_ms(seconds: float) -> str:
     return f"{round(ms)} ms"
 
 
+@cache
 def git_sha() -> str:
     """The commit this build was made from, cached for process lifetime: the
     GIT_SHA baked into the image (a dirty tag passes through unchanged), else
     `git rev-parse` for `just run` from a checkout."""
-    global _git_sha_cache
-    if _git_sha_cache is not None:
-        return _git_sha_cache
     baked = (os.environ.get("GIT_SHA") or "").strip()
     if baked:
-        _git_sha_cache = baked
         return baked
     try:
         result = subprocess.run(
@@ -575,11 +565,10 @@ def git_sha() -> str:
             timeout=_GIT_PROBE_TIMEOUT_SECS,
             check=True,
         )
-        _git_sha_cache = result.stdout.strip() or "unknown"
+        return result.stdout.strip() or "unknown"
     except Exception as e:  # noqa: BLE001 — no checkout and no ENV is not an error
         log.debug(f"git sha probe failed: {type(e).__name__}: {e}")
-        _git_sha_cache = "unknown"
-    return _git_sha_cache
+        return "unknown"
 
 
 def build_lines(sha: Optional[str]) -> list[str]:
@@ -719,7 +708,7 @@ def read_memory() -> MemoryReading:
             scope="container",
             label="current",
         )
-    rss = _proc_vmrss_bytes()
+    rss = _proc_kib_field(_PROC_STATUS, "VmRSS:")
     if rss is not None:
         return MemoryReading(
             used_bytes=rss, limit_bytes=_physical_memory(), scope="process", label="rss"
@@ -735,29 +724,15 @@ def read_memory() -> MemoryReading:
 
 
 def _cgroup_memory_limit() -> Optional[int]:
-    raw = _read_text(_CGROUP / "memory.max")
-    if raw and raw != "max":
-        try:
-            return int(raw)
-        except ValueError:
-            return None
+    limit = _read_int(_CGROUP / "memory.max")
     # "max" means uncapped, so the host's total is the real ceiling.
-    return _meminfo_total()
+    return limit if limit is not None else _proc_kib_field(_PROC_MEMINFO, "MemTotal:")
 
 
-def _meminfo_total() -> Optional[int]:
-    for line in _read_text(_PROC_MEMINFO).splitlines():
-        if line.startswith("MemTotal:"):
-            try:
-                return int(line.split()[1]) * 1024
-            except IndexError, ValueError:
-                return None
-    return None
-
-
-def _proc_vmrss_bytes() -> Optional[int]:
-    for line in _read_text(_PROC_STATUS).splitlines():
-        if line.startswith("VmRSS:"):
+def _proc_kib_field(path: Path, label: str) -> Optional[int]:
+    """One `label   N kB` row of a /proc file, in bytes."""
+    for line in _read_text(path).splitlines():
+        if line.startswith(label):
             try:
                 return int(line.split()[1]) * 1024
             except IndexError, ValueError:
@@ -769,7 +744,7 @@ def _physical_memory() -> Optional[int]:
     try:
         return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except ValueError, OSError, AttributeError:
-        return _meminfo_total()
+        return _proc_kib_field(_PROC_MEMINFO, "MemTotal:")
 
 
 async def measure_loop_lag(delay: float) -> float:
@@ -795,15 +770,19 @@ def chart_pool_state() -> PoolState:
     return chart_pool.state
 
 
+def _pool_text(state: PoolState, noun: str) -> str:
+    spawned = "spawned" if state.spawned else "not spawned"
+    healed = f" · {state.generation} generations" if state.generation > 1 else ""
+    return f"{state.max_workers} {noun} · {spawned}{healed}"
+
+
 def runtime_lines(
     *,
-    cpu: Optional[float] = None,
-    cpu_scope: str = "",
-    cpu_total: Optional[float] = None,
-    cores: Optional[float] = None,
-    memory: Optional[MemoryReading] = None,
-    lag_ms: Optional[float] = None,
-    tasks: Optional[int] = None,
+    cpu: Optional[float],
+    sample: CpuSample,
+    memory: MemoryReading,
+    lag_ms: float,
+    tasks: int,
 ) -> list[str]:
     # A plain duration, not a `<t:…:R>` timestamp: inside a ``` fence Discord
     # prints markup as its literal source.
@@ -811,36 +790,32 @@ def runtime_lines(
     if cpu is None:
         lines.append("cpu          unknown")
     else:
-        total = f" · {fmt_duration(int(cpu_total))} total" if cpu_total else ""
-        lines.append(f"cpu          {cpu:.1f}% of {cores:g} cpus ({cpu_scope}){total}")
-    if memory is None:
-        lines.append("mem          unknown")
-    else:
-        pct = f" ({memory.percent:.0f}%)" if memory.percent is not None else ""
-        limit = f" / {_mb(memory.limit_bytes)}" if memory.limit_bytes else ""
-        lines.append(
-            f"mem          {_mb(memory.used_bytes)}{limit}{pct} · "
-            f"{memory.label} ({memory.scope})"
+        total = (
+            f" · {fmt_duration(int(sample.seconds))} total" if sample.seconds else ""
         )
-    lag = f" · lag {lag_ms:.1f} ms" if lag_ms is not None else ""
-    # "loop tasks": all_tasks() is loop-global and counts discord.py's internals.
-    # `tasks` is counted by the caller BEFORE the dashboard launches its probes;
-    # counting here would inflate by however many are still in flight.
-    count = len(asyncio.all_tasks()) if tasks is None else tasks
-    lines.append(f"loop         {count} loop tasks{lag}")
-    state = pool_state()
-    spawned = "spawned" if state.spawned else "not spawned"
-    healed = f" · {state.generation} generations" if state.generation > 1 else ""
-    lines.append(f"yt-dlp pool  {state.max_workers} workers · {spawned}{healed}")
-    # Reported even when never spawned: "not spawned" answers "why is this bot
-    # not holding 173 MB of matplotlib", and an absent row reads as a missing feature.
-    chart = chart_pool_state()
-    chart_spawned = "spawned" if chart.spawned else "not spawned"
-    chart_healed = f" · {chart.generation} generations" if chart.generation > 1 else ""
-    lines.append(
-        f"chart pool   {chart.max_workers} worker · {chart_spawned}{chart_healed}"
-    )
-    return lines
+        lines.append(
+            f"cpu          {cpu:.1f}% of {sample.cores:g} cpus ({sample.scope}){total}"
+        )
+    return [
+        *lines,
+        f"mem          {_used_of(memory.used_bytes, memory.limit_bytes)} · "
+        f"{memory.label} ({memory.scope})",
+        # "loop tasks": all_tasks() is loop-global and counts discord.py's internals.
+        # `tasks` is counted by the caller BEFORE the dashboard launches its probes;
+        # counting here would inflate by however many are still in flight.
+        f"loop         {tasks} loop tasks · lag {lag_ms:.1f} ms",
+        f"yt-dlp pool  {_pool_text(pool_state(), 'workers')}",
+        # Reported even when never spawned: "not spawned" answers "why is this bot
+        # not holding 173 MB of matplotlib", and an absent row reads as a missing feature.
+        f"chart pool   {_pool_text(chart_pool_state(), 'worker')}",
+    ]
+
+
+def _used_of(used: float, limit: Optional[float]) -> str:
+    """`used / limit (pct%)`, or `used` alone with no limit."""
+    if not limit:
+        return _mb(used)
+    return f"{_mb(used)} / {_mb(limit)} ({used / limit * 100:.0f}%)"
 
 
 def _mb(value: float) -> str:
@@ -1026,14 +1001,14 @@ def _volume_row(
     return f"{format_value(_VOLUME_SPEC, percent)} (setting; no player)"
 
 
-def guild_lines(guild: discord.Guild, inputs: DebugInputs, *, source: str) -> list[str]:
+def guild_lines(guild: discord.Guild, inputs: DebugInputs) -> list[str]:
     mp = inputs.player
     lines = [
         f"player       {'yes' if mp is not None else 'no'}",
         # display_size(), so a claimed-but-not-started song still reads as queued.
         f"queue        {mp.queue.display_size() if mp is not None else 0} queued",
         f"volume       {_volume_row(mp, inputs.settings)}",
-        f"debug        {'on' if inputs.debug_enabled else 'off'} ({source})",
+        f"debug        {'on' if inputs.debug_enabled else 'off'} ({inputs.debug_source})",
         f"settings     {settings_line(inputs.settings, read=inputs.settings_read)}",
     ]
     vc = guild.voice_client
@@ -1100,13 +1075,9 @@ def redis_lines(
         lines.append("mem          unknown")
     else:
         # Against maxmemory, the threshold volatile-lru acts at: the eviction runway.
-        ceiling = (
-            f" / {_mb(maxmemory)} ({used / maxmemory * 100:.0f}%)"
-            if maxmemory
-            else " (no maxmemory)"
-        )
+        uncapped = "" if maxmemory else " (no maxmemory)"
         frag_text = f" · frag {frag:.2f}" if isinstance(frag, (int, float)) else ""
-        lines.append(f"mem          {_mb(used)}{ceiling}{frag_text}")
+        lines.append(f"mem          {_used_of(used, maxmemory)}{uncapped}{frag_text}")
     expires = sum(
         db.get("expires", 0)
         for key, db in info.items()
@@ -1263,16 +1234,8 @@ def _container_lines(metrics: Optional[ContainerMetrics]) -> list[str]:
             "mem          n/a (no metrics source)",
         ]
     cpu = "unknown" if metrics.cpu_percent is None else f"{metrics.cpu_percent:.1f}%"
-    if metrics.used_bytes is None:
-        mem = "unknown"
-    else:
-        pct = (
-            f" ({metrics.used_bytes / metrics.limit_bytes * 100:.0f}%)"
-            if metrics.limit_bytes
-            else ""
-        )
-        limit = f" / {_mb(metrics.limit_bytes)}" if metrics.limit_bytes else ""
-        mem = f"{_mb(metrics.used_bytes)}{limit}{pct}"
+    used = metrics.used_bytes
+    mem = "unknown" if used is None else _used_of(used, metrics.limit_bytes)
     return [
         f"cpu          {cpu} — prometheus",
         f"mem          {mem} — prometheus",
@@ -1333,7 +1296,7 @@ def postgres_lines(
     before: Optional[ArchiveStats],
     after: ArchiveStats,
 ) -> list[str]:
-    """Pure renderer over the two-sample bracket _postgres_probe takes. Instant
+    """Pure renderer over the two-sample bracket _postgres_blocks takes. Instant
     fields come from `after` alone; the rates are windowed deltas clamped at 0 so
     a pg_stat_reset() between samples cannot render negative. The native rows are
     not a fallback for the Prometheus pair — they measure demand, not
@@ -1510,17 +1473,12 @@ async def _runtime_blocks(tasks: int) -> dict[str, list[str]]:
     lag_ms = await measure_loop_lag(_CPU_WINDOW_SECS)
     cpu_after = read_cpu_sample()
     return {
-        "Runtime": _safe_block(
-            "runtime",
-            lambda: runtime_lines(
-                cpu=cpu_percent(cpu_before, cpu_after),
-                cpu_scope=cpu_after.scope,
-                cpu_total=cpu_after.seconds,
-                cores=cpu_after.cores,
-                memory=read_memory(),
-                lag_ms=lag_ms,
-                tasks=tasks,
-            ),
+        "Runtime": runtime_lines(
+            cpu=cpu_percent(cpu_before, cpu_after),
+            sample=cpu_after,
+            memory=read_memory(),
+            lag_ms=lag_ms,
+            tasks=tasks,
         ),
     }
 
@@ -1554,7 +1512,7 @@ async def _redis_blocks(inputs: DebugInputs) -> dict[str, list[str]]:
     }
 
 
-async def _postgres_probe(inputs: DebugInputs) -> list[str]:
+async def _postgres_blocks(inputs: DebugInputs) -> dict[str, list[str]]:
     """Two stats() samples bracketing _PG_WINDOW_SECS, so the counter rows render
     windowed rates. The failure paths are asymmetric: a failed first sample costs
     only the rates (`unknown`); the second is the sole source of the instant
@@ -1562,7 +1520,8 @@ async def _postgres_probe(inputs: DebugInputs) -> list[str]:
     archive = inputs.archive
     if archive is None:
         # Mirrors -ping's OFF row: a missing archive reads as the choice it is.
-        return ["off (archive disabled)" if not inputs.archive_enabled else "n/a"]
+        text = "off (archive disabled)" if not inputs.archive_enabled else "n/a"
+        return {"Postgres": [text]}
     async with asyncio.timeout(_PG_PROBE_TIMEOUT_SECS):
         try:
             before = await archive.stats()
@@ -1578,13 +1537,7 @@ async def _postgres_probe(inputs: DebugInputs) -> list[str]:
             read_container_metrics(inputs.prometheus_url, _POSTGRES_CONTAINER),
             archive.stats(),
         )
-    return postgres_lines(container, before, after)
-
-
-async def _postgres_blocks(inputs: DebugInputs) -> dict[str, list[str]]:
-    return {
-        "Postgres": await _safe_block_async("postgres", lambda: _postgres_probe(inputs))
-    }
+    return {"Postgres": postgres_lines(container, before, after)}
 
 
 async def _build_blocks() -> dict[str, list[str]]:
@@ -1595,12 +1548,10 @@ async def _build_blocks() -> dict[str, list[str]]:
     per process, and contends with nothing (the yt-dlp pool has its own)."""
     loop = asyncio.get_running_loop()
     sha = await loop.run_in_executor(None, git_sha)
-    return {"Build": _safe_block("build", lambda: build_lines(sha))}
+    return {"Build": build_lines(sha)}
 
 
-def instant_blocks(
-    ctx: commands.Context, inputs: DebugInputs, *, source: str
-) -> dict[str, list[str]]:
+def instant_blocks(ctx: commands.Context, inputs: DebugInputs) -> dict[str, list[str]]:
     """Everything answerable without IO, so it is on the skeleton send."""
     blocks: dict[str, list[str]] = {}
     guild = ctx.guild
@@ -1613,9 +1564,7 @@ def instant_blocks(
             "discord", lambda: discord_lines(ctx.bot, players=inputs.players)
         )
     if guild is not None:
-        blocks["This server"] = _safe_block(
-            "guild", lambda: guild_lines(guild, inputs, source=source)
-        )
+        blocks["This server"] = _safe_block("guild", lambda: guild_lines(guild, inputs))
     return blocks
 
 
@@ -1624,13 +1573,12 @@ def render_snapshot_embed(
     inputs: DebugInputs,
     *,
     blocks: dict[str, list[str]],
-    source: str,
 ) -> discord.Embed:
     """One embed from whatever has been collected so far. Pure and cheap: the
     live loop calls it every tick and discards the result unless it differs."""
     embed = discord.Embed(
         title="\U0001f41e Debug snapshot",
-        description=_snapshot_description(inputs, ctx.guild is not None, source),
+        description=_snapshot_description(inputs, ctx.guild is not None),
         color=_DEBUG_COLOR,
     )
     for name in _BLOCK_ORDER:
@@ -1648,11 +1596,11 @@ def render_snapshot_embed(
     return embed
 
 
-def _snapshot_description(inputs: DebugInputs, in_guild: bool, source: str) -> str:
+def _snapshot_description(inputs: DebugInputs, in_guild: bool) -> str:
     scope = "this server" if in_guild else "direct messages"
     text = (
         f"Debug mode is **{'on' if inputs.debug_enabled else 'off'}** for "
-        f"{scope} ({source})."
+        f"{scope} ({inputs.debug_source})."
     )
     return text if inputs.operator else f"{text}\n\n{_OPERATOR_NOTICE}"
 
@@ -1663,12 +1611,7 @@ async def run_debug_dashboard(ctx: commands.Context, inputs: DebugInputs) -> Non
     stragglers rather than failing the card. A non-operator has no deferred
     blocks, so the driver degrades to a single send with no loop."""
     span = trace.get_current_span()
-    source = mode_source(
-        inputs.debug_overridden,
-        persisted=inputs.debug_persisted,
-        default_overridden=inputs.debug_default_overridden,
-    )
-    blocks = instant_blocks(ctx, inputs, source=source)
+    blocks = instant_blocks(ctx, inputs)
 
     # Counted before the driver creates its probe tasks — see runtime_lines.
     loop_tasks = len(asyncio.all_tasks())
@@ -1693,8 +1636,7 @@ async def run_debug_dashboard(ctx: commands.Context, inputs: DebugInputs) -> Non
 
     def _settle(key: str, outcome: dict[str, list[str]] | Exception) -> None:
         if isinstance(outcome, Exception):
-            # _safe_block guards each collector, so reaching here means the probe
-            # itself broke. Fail only its own blocks.
+            # Fail only this probe's own blocks.
             e = outcome
             log.warning(f"debug probe {key!r} failed: {type(e).__name__}: {e}")
             for name in _PROBE_BLOCKS[key]:
@@ -1711,16 +1653,14 @@ async def run_debug_dashboard(ctx: commands.Context, inputs: DebugInputs) -> Non
         probes=probes,
         settle=_settle,
         abandon=_abandon,
-        render=lambda: [
-            render_snapshot_embed(ctx, inputs, blocks=blocks, source=source)
-        ],
+        render=lambda: [render_snapshot_embed(ctx, inputs, blocks=blocks)],
         prepare=_prepare,
         tick_secs=config.debug_tick_secs(),
         deadline_secs=config.debug_deadline_secs(),
     )
 
     span.set_attribute("debug.enabled", inputs.debug_enabled)
-    span.set_attribute("debug.source", source)
+    span.set_attribute("debug.source", inputs.debug_source)
     span.set_attribute("debug.players", inputs.players)
     span.set_attribute("debug.operator", inputs.operator)
 
@@ -1816,10 +1756,7 @@ class DebugSettings:
                 shard_id=guild.shard_id if guild else None,
                 runtime=self.snapshot if host_metrics else None,
                 # Both cards print `environment:` and `trace:` in their own footer.
-                # The trace flag is inert while no span is passed; kept so adding
-                # one cannot double it.
                 skip_environment=True,
-                skip_trace=True,
             )
             or None
         )

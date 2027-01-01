@@ -22,6 +22,7 @@ from src.debug import (
     ArchiveStatsReader,
     DebugAction,
     DebugInputs,
+    mode_source,
     parse_debug_arg,
     run_debug_dashboard,
     unknown_arg_message,
@@ -131,10 +132,12 @@ async def build_inputs(ctx: commands.Context, *, cog: MusicBot) -> DebugInputs:
     )
     return DebugInputs(
         debug_enabled=cog.debug_settings.enabled(guild_id),
-        debug_overridden=cog.debug_settings.has_override(guild_id),
-        debug_persisted=guild_id is None
-        or settings.is_persisted(guild_id, ConfigField.DEBUG_MODE),
-        debug_default_overridden=cog.debug_settings.default_override is not None,
+        debug_source=mode_source(
+            cog.debug_settings.has_override(guild_id),
+            persisted=guild_id is None
+            or settings.is_persisted(guild_id, ConfigField.DEBUG_MODE),
+            default_overridden=cog.debug_settings.default_override is not None,
+        ),
         players=len(cog.mps),
         player=cog.mps.get(guild_id) if guild_id is not None else None,
         redis=cog.redis,

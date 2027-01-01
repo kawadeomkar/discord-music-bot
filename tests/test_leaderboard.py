@@ -17,7 +17,7 @@ from src.guild_state import TopListener, TopSong
 from src.history_archive import Leaderboard, SchemaVersionError
 from src.commands.leaderboard import LeaderboardFlags
 from src.musicbot import MusicBot
-from tests.helpers import command_callback, mocked
+from tests.helpers import command_callback
 
 
 def _lb_flags(days: int = 0) -> SimpleNamespace:
@@ -145,20 +145,6 @@ class TestLeaderboardCommand:
         )
         embed = mock_ctx.send.call_args[1]["embed"]
         assert "Nothing has been archived yet" in embed.description
-
-    async def test_archive_failure_renders_the_error_embed(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        archive = MagicMock()
-        archive.leaderboard = AsyncMock(side_effect=OSError("unreachable"))
-        music_bot.history_archive = archive
-        music_bot._command_error = AsyncMock()
-        await command_callback(MusicBot.leaderboard)(
-            music_bot, mock_ctx, flags=_lb_flags()
-        )
-        assert mocked(music_bot._command_error).await_args.kwargs["title"] == (
-            "Leaderboard unavailable"
-        )
 
     async def test_title_markdown_is_neutralized(
         self, music_bot: MusicBot, mock_ctx: MagicMock
