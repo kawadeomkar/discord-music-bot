@@ -132,6 +132,22 @@ class TestSkipCommand:
         assert "Paused Song" in embed.description
         assert "1:23" in embed.description  # frozen position, not 83.4
 
+    async def test_paused_skip_shows_a_link_in_the_title_as_text(
+        self, music_bot: MusicBot, mock_ctx: MagicMock
+    ) -> None:
+        """Whoever uploaded the song wrote its title, and an embed description
+        renders markdown: unescaped, the title becomes a link or styles the line."""
+        song = _song()
+        song.title = "[Free](https://evil.example) `x` **loud**"
+        mp = _mp(song)
+
+        await _skip(music_bot, mock_ctx, paused_vc(mock_ctx), mp)
+
+        assert mock_ctx.send.await_args.kwargs["embed"].description == (
+            r"⏭ Skipped **(Free)(https://evil.example) 'x' \*\*loud\*\*** — was paused at "
+            "`1:23`."
+        )
+
     async def test_noop_when_no_voice_client(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:

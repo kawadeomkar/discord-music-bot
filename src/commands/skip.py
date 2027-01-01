@@ -8,7 +8,7 @@ import discord
 from discord.ext import commands
 
 from src.musicplayer import MusicPlayer
-from src.util import fmt_duration, notice_embed
+from src.util import ECHO_MAX, fmt_duration, notice_embed, safe_label
 
 
 async def run(ctx: commands.Context, *, mp: Optional[MusicPlayer]) -> None:
@@ -47,7 +47,7 @@ async def run(ctx: commands.Context, *, mp: Optional[MusicPlayer]) -> None:
         coros.append(
             ctx.send(
                 embed=notice_embed(
-                    f"⏭ Skipped **{skipped_title}** — was paused at "
+                    f"⏭ Skipped **{safe_label(skipped_title, ECHO_MAX)}** — was paused at "
                     f"`{skipped_position}`.",
                     discord.Color.blue(),
                 )

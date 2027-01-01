@@ -20,7 +20,7 @@ from src.sources import (
     QUERY_SOURCE_SPOTIFY,
     QUERY_SOURCE_YOUTUBE,
 )
-from src.util import fmt_duration, pluralize, truncate
+from src.util import fmt_duration, pluralize, safe_label
 
 TOP_N: Final[int] = 10
 MAX_DAYS: Final[int] = 3650
@@ -31,7 +31,7 @@ CACHE_TTL_SECS: Final[int] = 60
 # so a rolling deploy would otherwise decode an old entry into a valid-looking
 # board with wrong values.
 _CACHE_VERSION: Final[int] = 2
-# Masked-link label budget. escape_markdown can double it, so 50 holds all
+# Masked-link label budget. safe_label's escaping can double it, so 50 holds all
 # twenty lines under 3 KB — inside the 6000 characters Discord counts across
 # EVERY embed in the message, shared with the Now Playing block
 # MusicContext.send prepends.
@@ -49,8 +49,7 @@ _QUERY_SOURCE_LABELS: Final[dict[str, str]] = {
     QUERY_SOURCE_SOUNDCLOUD: "SoundCloud",
 }
 # Characters that end a masked link early (a newline leaks the rest of the
-# markdown as its own text). Flattened rather than dropped so words do not
-# run together.
+# markdown as its own text). A song whose URL holds one renders unlinked.
 _LABEL_UNSAFE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -122,16 +121,6 @@ def from_cache(raw: object, *, top_n: int) -> Optional[Leaderboard]:
         return None
 
 
-def _sanitize_label(text: str) -> str:
-    """Render-safe archive text: flatten control characters, cap, neutralize
-    the brackets that break a masked link (escape_markdown does not cover
-    them), then escape the rest. Cap BEFORE escaping, or the cut can split an
-    escape pair and leave a trailing backslash that eats the next character."""
-    flattened = _LABEL_UNSAFE.sub(" ", text)
-    clipped = truncate(flattened, _TITLE_MAX)
-    return discord.utils.escape_markdown(clipped.replace("[", "(").replace("]", ")"))
-
-
 def _link_host(url: str) -> str:
     """Host of a song's link, empty when it has none. Rendered beside the label
     because both halves of a masked link come from the archive, so a title can
@@ -148,7 +137,7 @@ def _line_requester(rank: int, r: TopListener, guild: Optional[discord.Guild]) -
     once they leave — Discord renders a mention for a non-member as a raw id."""
     who = f"<@{r.requester_id}>"
     if guild is not None and guild.get_member(r.requester_id) is None:
-        who = _sanitize_label(r.requester_name) or "unknown"
+        who = safe_label(r.requester_name, _TITLE_MAX) or "unknown"
     # "listened" labels the ranking key; a bare clock reads as a track length.
     return (
         f"**{rank}.** {who} — {fmt_duration(r.played_secs)} listened · "
@@ -159,7 +148,7 @@ def _line_requester(rank: int, r: TopListener, guild: Optional[discord.Guild]) -
 def _line_song(rank: int, s: TopSong) -> str:
     # A blank title is a real archived value, and an empty masked-link label
     # renders as an invisible link.
-    title = _sanitize_label(s.title) or "Unknown"
+    title = safe_label(s.title, _TITLE_MAX) or "Unknown"
     url = s.webpage_url
     # A paren, whitespace or control character inside a masked-link URL ends the
     # markdown early; such URLs (and over-long ones) render as a plain title.
@@ -183,7 +172,9 @@ def _line_song(rank: int, s: TopSong) -> str:
     # link and a plaintext search both resolve to youtube.com. Known services
     # get their own spelling, any other token is a host and renders as itself,
     # and empty drops the segment rather than printing "unknown".
-    source = _sanitize_label(_QUERY_SOURCE_LABELS.get(s.query_source, s.query_source))
+    source = safe_label(
+        _QUERY_SOURCE_LABELS.get(s.query_source, s.query_source), _TITLE_MAX
+    )
     return f"{line} · via {source}" if source else line
 
 

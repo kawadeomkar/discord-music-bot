@@ -17,6 +17,16 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.18 — 2027-01-01
+
+**A song title can no longer style `-skip`'s reply or add a link to it.** Skipping a
+paused song showed the title as the uploader wrote it, so a title holding a link or
+Discord formatting rendered as one. It is now shown as plain text. `-leaderboard` already
+escaped most of this, and now escapes backticks and the text of links too.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.66.17 — 2027-01-01
 
 **A song YouTube refuses is looked up again before the bot gives up on it.** On some

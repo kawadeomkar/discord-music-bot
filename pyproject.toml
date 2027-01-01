@@ -1,5 +1,5 @@
 [tool.poetry]
-version = "2.66.17"
+version = "2.66.18"
 requires-poetry = '>=2.0'
 
 packages = [
