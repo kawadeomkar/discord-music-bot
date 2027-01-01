@@ -33,15 +33,15 @@ class TestVolumeCommand:
         self,
         music_bot_with_redis: MusicBot,
         mock_ctx: MagicMock,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
         mp = self._player(music_bot_with_redis)
         await command_callback(MusicBot.volume)(music_bot_with_redis, mock_ctx, "50")
 
         assert mp.volume == 0.5
-        store = GuildRedisStore(fake_redis_bot, mock_ctx.guild.id)
+        store = GuildRedisStore(fake_redis, mock_ctx.guild.id)
         assert await store.read_config() == GuildConfig(volume=0.5)
-        assert (await fake_redis_bot.hget(store.state_key(), "volume")) == b"0.5"
+        assert (await fake_redis.hget(store.state_key(), "volume")) == b"0.5"
         assert music_bot_with_redis.guild_settings.peek(mock_ctx.guild.id) == (
             GuildConfig(volume=0.5)
         )
