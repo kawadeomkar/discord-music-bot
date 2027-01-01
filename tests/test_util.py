@@ -704,10 +704,11 @@ class TestJoinTask:
         makes the joined task the _fut_waiter — so an unshielded join cancels the
         very task it promises not to cancel, mid-cleanup."""
         started = asyncio.Event()
+        release = asyncio.Event()
         joined: list[asyncio.Task[None]] = []
 
         async def _work() -> None:
-            await asyncio.sleep(0.05)
+            await release.wait()
 
         async def _joiner() -> None:
             task = asyncio.create_task(_work())
@@ -722,6 +723,7 @@ class TestJoinTask:
         joining.cancel()
         with pytest.raises(asyncio.CancelledError):
             await joining
+        release.set()
         # Finished rather than cancelled: a flag set in a finally runs on either
         # ending, so only the task's own outcome tells the two apart.
         async with asyncio.timeout(2):

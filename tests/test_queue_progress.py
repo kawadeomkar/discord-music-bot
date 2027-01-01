@@ -11,12 +11,14 @@ import asyncio
 import contextlib
 import logging
 from types import SimpleNamespace
-from typing import Any, Optional
+from collections.abc import Callable
+from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry import trace
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -84,6 +86,13 @@ _FAST_DELAY = 0.01
 
 def _fast() -> None:
     config.queue_progress_tick_secs.set_override(0.01)
+
+
+async def _until(done: Callable[[], object]) -> None:
+    """Wait for the card to get there; a slept-out delay races the driver's own."""
+    async with asyncio.timeout(5):
+        while not done():
+            await asyncio.sleep(0.002)
 
 
 def _text(embeds: list[discord.Embed]) -> str:
@@ -372,7 +381,7 @@ class TestTheDelayThreshold:
         _fast()
 
         async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-            await asyncio.sleep(0.08)
+            await _until(lambda: card_ctx.channel.send.await_count)
 
         card_ctx.channel.send.assert_awaited_once()
 
@@ -381,7 +390,7 @@ class TestTheDelayThreshold:
         album = SpotifySource(type=SourceType.ALBUM, id="aid")
 
         async with enqueue_progress(card_ctx, album, delay=_FAST_DELAY):
-            await asyncio.sleep(0.08)
+            await _until(lambda: card_ctx.channel.send.await_count)
 
         (embed,) = card_ctx.channel.send.await_args.kwargs["embeds"]
         assert embed.title == "Working on that album…"
@@ -394,7 +403,7 @@ class TestTheDelayThreshold:
         _fast()
 
         async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-            await asyncio.sleep(0.08)
+            await _until(lambda: card_ctx.channel.send.await_count)
 
         card_ctx.send.assert_not_called()
 
@@ -409,11 +418,11 @@ class TestTheCardMoves:
         async with enqueue_progress(
             card_ctx, _yt_playlist(), delay=_FAST_DELAY
         ) as progress:
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.await_count)
             # Ten seconds of resolve without waiting them out: the elapsed line
             # is what has to move, not the wall clock.
             progress.started_at -= 10.0
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.return_value.edit.await_count)
 
         assert card_ctx.channel.send.return_value.edit.await_count >= 1
 
@@ -426,10 +435,12 @@ class TestTheCardMoves:
             card_ctx, _yt_playlist(), delay=_FAST_DELAY
         ) as progress:
             progress.update(0, 100)
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.await_count)
             before = card_ctx.channel.send.return_value.edit.await_count
             progress.update(50, None)
-            await asyncio.sleep(0.05)
+            await _until(
+                lambda: card_ctx.channel.send.return_value.edit.await_count > before
+            )
 
         assert card_ctx.channel.send.return_value.edit.await_count > before
 
@@ -444,7 +455,7 @@ class TestTeardown:
         message = card_ctx.channel.send.return_value
 
         async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.await_count)
 
         message.delete.assert_awaited_once()
 
@@ -455,7 +466,7 @@ class TestTeardown:
         message = card_ctx.channel.send.return_value
 
         async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.await_count)
         after_exit = message.edit.await_count
         await asyncio.sleep(0.05)
 
@@ -473,9 +484,10 @@ class TestTeardown:
         async with enqueue_progress(
             card_ctx, _yt_playlist(), delay=_FAST_DELAY
         ) as progress:
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.await_count)
             progress.started_at -= 10.0
-            await asyncio.sleep(0.1)
+            await _until(lambda: message.edit.await_count)
+            await asyncio.sleep(0.05)
 
         assert message.edit.await_count == 1
         # Nothing to take back, so the teardown does not 404 on the delete either.
@@ -489,7 +501,7 @@ class TestTeardown:
 
         with pytest.raises(RuntimeError):
             async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                await asyncio.sleep(0.05)
+                await _until(lambda: card_ctx.channel.send.await_count)
                 raise RuntimeError("extraction failed")
 
         message.delete.assert_awaited_once()
@@ -506,7 +518,7 @@ class TestTeardown:
 
         with pytest.raises(RuntimeError, match="extraction failed"):
             async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                await asyncio.sleep(0.05)
+                await _until(lambda: card_ctx.channel.send.await_count)
                 raise RuntimeError("extraction failed")
 
     async def test_a_send_discord_refuses_leaves_the_enqueue_alone(
@@ -523,7 +535,7 @@ class TestTeardown:
         async with enqueue_progress(
             card_ctx, _yt_playlist(), delay=_FAST_DELAY
         ) as progress:
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.call_count)
             progress.update(1, 2)
 
         # The body ran to completion, nothing was edited or deleted, and the
@@ -671,7 +683,7 @@ class TestTheCardsOwnBounds:
 
         async with asyncio.timeout(2):
             async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                await asyncio.sleep(0.05)
+                await _until(lambda: card_ctx.channel.send.call_count)
         wedged.set()
         await settle()
 
@@ -725,21 +737,10 @@ class TestOneCardPerChannel:
         them: it is taken inside the extraction, below where the card is entered.
         """
         _fast()
-        second_settled = asyncio.Event()
-
-        # The first card stays up until the second request settles. A loser re-asks
-        # every tick, so a card that came down first would rightly hand it the claim.
-        async def _first() -> None:
+        async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
+            await _until(lambda: card_ctx.channel.send.await_count)
             async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                await second_settled.wait()
-
-        async def _second() -> None:
-            async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                await asyncio.sleep(0.08)
-            second_settled.set()
-
-        async with asyncio.timeout(2):
-            await asyncio.gather(_first(), _second())
+                await asyncio.sleep(0.05)
 
         card_ctx.channel.send.assert_awaited_once()
 
@@ -751,15 +752,11 @@ class TestOneCardPerChannel:
         99-second sibling beside it."""
         _fast()
 
-        async def _cache_hit() -> None:
+        # Still inside its delay for the whole test, so a claim taken at entry would
+        # hold the channel against the second.
+        async with enqueue_progress(card_ctx, _yt_playlist(), delay=30.0):
             async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                pass
-
-        async def _slow() -> None:
-            async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                await asyncio.sleep(0.08)
-
-        await asyncio.gather(_cache_hit(), _slow())
+                await _until(lambda: card_ctx.channel.send.await_count)
 
         card_ctx.channel.send.assert_awaited_once()
 
@@ -772,18 +769,21 @@ class TestAClaimLostToAnotherCard:
         pasted a second after a Mix otherwise runs ~70s with nothing on screen
         once the Mix's card goes."""
         _fast()
-        shown: list[int] = []
+        send = card_ctx.channel.send
 
-        async def _one(secs: float) -> None:
+        async with contextlib.AsyncExitStack() as later:
             async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-                await asyncio.sleep(secs)
-                shown.append(card_ctx.channel.send.await_count)
+                await _until(lambda: send.await_count)
+                await later.enter_async_context(
+                    enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY)
+                )
+                # Long enough for the second to ask for the claim and lose it.
+                await asyncio.sleep(0.05)
+            await _until(lambda: send.await_count == 2)
+            # The second came after the first went.
+            assert send.return_value.delete.await_count == 1
 
-        await asyncio.gather(_one(0.05), _one(0.3))
-
-        # The first card was up alone, and the second came after it went.
-        assert shown == [1, 2]
-        assert card_ctx.channel.send.return_value.delete.await_count == 2
+        assert send.return_value.delete.await_count == 2
 
 
 def _recorded() -> tuple[InMemorySpanExporter, Any]:
@@ -822,7 +822,12 @@ class TestCardTelemetry:
                 async with enqueue_progress(
                     card_ctx, _yt_playlist(), delay=_FAST_DELAY
                 ):
-                    await asyncio.sleep(0.1)
+                    span = cast(ReadableSpan, trace.get_current_span())
+                    await _until(
+                        lambda: (
+                            (span.attributes or {}).get("play.progress_card") == outcome
+                        )
+                    )
 
         (span,) = exporter.get_finished_spans()
         assert (span.attributes or {})["play.progress_card"] == outcome
@@ -877,7 +882,8 @@ class TestTheCeiling:
         message.edit.side_effect = discord.NotFound(MagicMock(status=404), "gone")
 
         async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-            await asyncio.sleep(0.12)
+            await _until(lambda: message.edit.await_count)
+            await _until(lambda: not util._CLAIMED_CHANNELS.get(_CARD_CLAIM))
             assert not util._CLAIMED_CHANNELS.get(_CARD_CLAIM)
         message.delete.assert_not_awaited()
 
@@ -901,9 +907,9 @@ class TestAFailedEdit:
         async with enqueue_progress(
             card_ctx, _yt_playlist(), delay=_FAST_DELAY
         ) as progress:
-            await asyncio.sleep(0.03)
+            await _until(lambda: card_ctx.channel.send.await_count)
             progress.update(5, 10)
-            await asyncio.sleep(0.05)
+            await _until(lambda: message.edit.await_count)
 
         assert message.edit.await_count >= 1
         message.delete.assert_awaited_once()
@@ -923,10 +929,10 @@ class TestADroppedRequest:
         async with enqueue_progress(
             card_ctx, _yt_playlist(), delay=_FAST_DELAY, request_settled=dropped
         ):
-            await asyncio.sleep(0.05)
+            await _until(lambda: card_ctx.channel.send.await_count)
             card_ctx.channel.send.assert_awaited_once()
             dropped.set()
-            await asyncio.sleep(0.05)
+            await _until(lambda: message.delete.await_count)
             message.delete.assert_awaited_once()
             assert not util._CLAIMED_CHANNELS.get(_CARD_CLAIM)
         message.delete.assert_awaited_once()
@@ -960,7 +966,7 @@ class TestTheStalledRender:
         message = card_ctx.channel.send.return_value
 
         async with enqueue_progress(card_ctx, _yt_playlist(), delay=_FAST_DELAY):
-            await asyncio.sleep(0.1)
+            await _until(lambda: message.edit.await_count)
 
         message.edit.assert_awaited_once()
         assert "Still working" in (
