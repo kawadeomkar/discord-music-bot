@@ -5,7 +5,7 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 
 import aiohttp
 
@@ -14,7 +14,6 @@ import redis.asyncio as aioredis
 from opentelemetry import trace
 
 from src.redis_client import (
-    cache_del,
     cache_get,
     cache_set,
     spotify_token_get_with_ttl,
@@ -33,7 +32,6 @@ _tracer = get_tracer(__name__)
 
 _TRACK_TTL = 86400  # 24h — track titles/artists don't change
 _PLAYLIST_TTL = 3600  # 1h  — playlists can be edited by users
-_ARTIST_TTL = 86400  # 24h
 _ALBUM_TTL = 86400  # 24h
 
 # Carried by the session, so it bounds the token grant as well as every API
@@ -612,9 +610,6 @@ class Spotify:
         self,
         endpoint_route: str,
         params: Optional[dict[str, Union[str, int]]] = None,
-        headers: Optional[dict[str, str]] = None,
-        data: Optional[dict[str, str]] = None,
-        http_method: str = "GET",
         deadline: Optional[float] = None,
     ) -> Any:
         """Authenticated request, refreshing the token first if expired. Raises
@@ -627,9 +622,7 @@ class Spotify:
                 if time.time() > self.token_expiry:
                     await self._refresh_token()
 
-        if headers is None:
-            headers = {}
-        headers["Authorization"] = f"Bearer {self.auth_token}"
+        headers = {"Authorization": f"Bearer {self.auth_token}"}
 
         retry_after: Optional[float] = None
         session = self._session_or_create()
@@ -638,10 +631,9 @@ class Spotify:
             # connection, and __aexit__ releases on every path including the
             # raises below.
             async with session.request(
-                http_method,
+                "GET",
                 endpoint_route,
                 headers=headers,
-                data=data,
                 params=params,
             ) as resp:
                 if resp.status in (200, 201):
@@ -690,22 +682,6 @@ class Spotify:
 
     # ── Cached API methods ────────────────────────────────────────────────────
 
-    async def _cached_call(
-        self,
-        key: str,
-        ttl: int,
-        fetch_fn: Callable[[], Awaitable[Any]],
-    ) -> Any:
-        """Cache-aside: the cached value for `key`, or `fetch_fn`'s result
-        cached under `ttl` seconds."""
-        cached = await cache_get(self._redis, key)
-        trace.get_current_span().set_attribute("spotify.cache_hit", cached is not None)
-        if cached is not None:
-            return cached
-        result = await fetch_fn()
-        await cache_set(self._redis, key, result, ttl)
-        return result
-
     @_tracer.start_as_current_span("spotify.track")
     async def track(self, tid: str) -> SpotifyTrack:
         """One track: its search term, its length and its ISRC, cached for 24h.
@@ -750,144 +726,17 @@ class Spotify:
         # would otherwise be answered from the previous build's entries.
         cache_key = f"spotify:playlist:v5:{pid}"
 
-        async def fetch() -> tuple[SpotifyPlaylist, bool]:
-            # Under `fields` Spotify answers with only the keys named, so `next`
-            # and `total` have to be asked for: without the first the walk cannot
-            # terminate, without the second progress has no denominator.
-            url = self.spotify_endpoint + f"v1/playlists/{pid}/tracks"
-            params: Optional[dict[str, Union[str, int]]] = {
-                "fields": (
-                    "items(track(name,artists(name),duration_ms,"
-                    "external_ids(isrc),external_urls(spotify))),next,total"
-                ),
-                "limit": _PLAYLIST_PAGE_SIZE,
-            }
-            titles: list[str] = []
-            tracks: list[SpotifyTrack] = []
-            duration_ms = 0
-            duration_partial = False
-            unavailable = 0
-            total: Optional[int] = None
-            walked = 0
-            pages = 0
-            # Named, so expired() can tell the whole walk running out from one
-            # page hanging and from an aiohttp timeout inside http_call: every
-            # aiohttp timeout subclasses builtin TimeoutError, so the except
-            # clause below cannot separate them on its own.
-            walk = asyncio.timeout(_PLAYLIST_WALK_TIMEOUT_SECS)
-            try:
-                async with walk:
-                    while pages < _MAX_PLAYLIST_PAGES:
-                        async with asyncio.timeout(_PLAYLIST_PAGE_TIMEOUT_SECS) as page:
-                            bounds = (page.when(), walk.when())
-                            try:
-                                resp = await self.http_call(
-                                    url,
-                                    params=params,
-                                    deadline=min(t for t in bounds if t is not None),
-                                )
-                            except SpotifyAuthError as e:
-                                if e.status != 403:
-                                    raise
-                                raise self._forbidden(pid, "HTTP 403") from e
-                        pages += 1
-                        if "items" not in resp:
-                            raise self._forbidden(pid, "a page with no items")
-                        items = resp["items"] or []
-                        walked += len(items)
-                        for item in items:
-                            track = item.get("track")
-                            if not isinstance(track, dict) or not track.get("name"):
-                                # A removed or region-dropped track (null), or an
-                                # episode with no name: nothing to search YouTube
-                                # for. Walked, not queued. A local file has a name
-                                # and is kept — the name is what the search wants.
-                                unavailable += 1
-                                continue
-                            row = _track_row(track)
-                            titles.append(row.search_title)
-                            tracks.append(row)
-                            ms = track.get("duration_ms")
-                            if isinstance(ms, int):
-                                duration_ms += ms
-                            else:
-                                duration_partial = True
-                        if total is None:
-                            total = resp.get("total")
-                        _publish(cache_key, walked, total)
-                        next_url = resp.get("next")
-                        if not next_url:
-                            break
-                        if not str(next_url).startswith(self.spotify_endpoint):
-                            # The cursor is a server-supplied URL and this walk
-                            # sends the bearer token to it. Spotify is trusted,
-                            # but a token is not something to hand to whatever a
-                            # response names — and the check costs nothing.
-                            log.error(
-                                f"spotify playlist {pid}: refusing off-origin "
-                                f"cursor after {pages} pages"
-                            )
-                            break
-                        # The cursor is a full URL carrying its own query; passing
-                        # params beside it would fight the offset it encodes.
-                        url, params = next_url, None
-                    else:
-                        log.error(
-                            f"spotify playlist {pid} still had pages after "
-                            f"{_MAX_PLAYLIST_PAGES}; stopping at {walked} items"
-                        )
-            except TimeoutError as e:
-                raise SpotifyPlaylistTooSlowError(
-                    pages, len(titles), whole_walk=walk.expired()
-                ) from e
-            span = trace.get_current_span()
-            span.set_attribute("spotify.track_count", len(titles))
-            span.set_attribute("spotify.playlist_pages", pages)
-            complete = total is None or walked >= total
-            if total is not None:
-                span.set_attribute("spotify.playlist_total", total)
-                # The walk ends by exhausting `next`. Every other ending — the
-                # page cap, a repeating cursor, a refused origin — ends it early,
-                # and `total` is the only thing that can tell. A short walk says
-                # so; answering as if it were whole is silent truncation.
-                if walked < total:
-                    span.set_attribute("spotify.playlist_short", True)
-                    log.error(
-                        f"spotify playlist {pid} walked {walked} of {total} items "
-                        f"in {pages} pages; {len(titles)} queued"
-                    )
-            # Its own request, after the walk and inside its slot: the tracks
-            # endpoint does not carry the name, and the name never fails the walk.
-            # See docs/ARCHITECTURE.md#spotify-playlist-paging.
-            name = await self._playlist_name(pid)
-            playlist = SpotifyPlaylist(
-                name=name,
-                titles=titles,
-                duration_secs=duration_ms // 1000,
-                duration_partial=duration_partial,
-                unavailable=unavailable,
-                short=not complete,
-                tracks=tracks,
-            )
-            return playlist, complete
+        return await self._shared_walk(
+            cache_key, lambda: self._playlist_walk(pid, cache_key), on_progress
+        )
 
-        async def bounded() -> SpotifyPlaylist:
-            # The slot is taken INSIDE the single flight, around the requests
-            # alone: a joiner issues none and must not queue for a slot it will
-            # not use. Same placement, and the same reason, as _extract_once's.
-            slot = await _acquire_walk_slot()
-            try:
-                playlist, complete = await fetch()
-            finally:
-                slot.release()
-            # Written by the job, so a walk whose callers were all cancelled is
-            # still kept. A short walk is not: every hit would answer it silently.
-            if complete:
-                await cache_set(
-                    self._redis, cache_key, _playlist_to_cache(playlist), _PLAYLIST_TTL
-                )
-            return playlist
-
+    async def _shared_walk(
+        self,
+        cache_key: str,
+        walk: Callable[[], Coroutine[Any, Any, SpotifyPlaylist]],
+        on_progress: Optional[ProgressFn],
+    ) -> SpotifyPlaylist:
+        """The cached collection, or one walk of it shared by every caller."""
         # A malformed entry reads as a miss, and the walk overwrites it.
         cached = await _playlist_from_cache(await cache_get(self._redis, cache_key))
         trace.get_current_span().set_attribute("spotify.cache_hit", cached is not None)
@@ -897,7 +746,7 @@ class Spotify:
         if job is not None:
             trace.get_current_span().set_attribute("spotify.walk_shared", True)
         else:
-            job = asyncio.ensure_future(bounded())
+            job = asyncio.ensure_future(walk())
             _INFLIGHT_PLAYLISTS[cache_key] = job
             # Registered before the shield, so the key is gone before any awaiter
             # resumes and a retry after a failure starts a fresh walk.
@@ -906,6 +755,144 @@ class Spotify:
         # it from the others.
         with _subscribed(cache_key, on_progress):
             return await asyncio.shield(job)
+
+    async def _playlist_walk(self, pid: str, cache_key: str) -> SpotifyPlaylist:
+        """The playlist walk itself, run once per playlist by the single flight."""
+        # The slot is taken INSIDE the single flight, around the requests
+        # alone: a joiner issues none and must not queue for a slot it will
+        # not use. Same placement, and the same reason, as _extract_once's.
+        slot = await _acquire_walk_slot()
+        try:
+            playlist = await self._playlist_pages(pid, cache_key)
+        finally:
+            slot.release()
+        # Written by the job, so a walk whose callers were all cancelled is
+        # still kept. A short walk is not: every hit would answer it silently.
+        if not playlist.short:
+            await cache_set(
+                self._redis, cache_key, _playlist_to_cache(playlist), _PLAYLIST_TTL
+            )
+        return playlist
+
+    async def _playlist_pages(self, pid: str, cache_key: str) -> SpotifyPlaylist:
+        # Under `fields` Spotify answers with only the keys named, so `next`
+        # and `total` have to be asked for: without the first the walk cannot
+        # terminate, without the second progress has no denominator.
+        url = self.spotify_endpoint + f"v1/playlists/{pid}/tracks"
+        params: Optional[dict[str, Union[str, int]]] = {
+            "fields": (
+                "items(track(name,artists(name),duration_ms,"
+                "external_ids(isrc),external_urls(spotify))),next,total"
+            ),
+            "limit": _PLAYLIST_PAGE_SIZE,
+        }
+        titles: list[str] = []
+        tracks: list[SpotifyTrack] = []
+        duration_ms = 0
+        duration_partial = False
+        unavailable = 0
+        total: Optional[int] = None
+        walked = 0
+        pages = 0
+        # Named, so expired() can tell the whole walk running out from one
+        # page hanging and from an aiohttp timeout inside http_call: every
+        # aiohttp timeout subclasses builtin TimeoutError, so the except
+        # clause below cannot separate them on its own.
+        walk = asyncio.timeout(_PLAYLIST_WALK_TIMEOUT_SECS)
+        try:
+            async with walk:
+                while pages < _MAX_PLAYLIST_PAGES:
+                    async with asyncio.timeout(_PLAYLIST_PAGE_TIMEOUT_SECS) as page:
+                        bounds = (page.when(), walk.when())
+                        try:
+                            resp = await self.http_call(
+                                url,
+                                params=params,
+                                deadline=min(t for t in bounds if t is not None),
+                            )
+                        except SpotifyAuthError as e:
+                            if e.status != 403:
+                                raise
+                            raise self._forbidden(pid, "HTTP 403") from e
+                    pages += 1
+                    if "items" not in resp:
+                        raise self._forbidden(pid, "a page with no items")
+                    items = resp["items"] or []
+                    walked += len(items)
+                    for item in items:
+                        track = item.get("track")
+                        if not isinstance(track, dict) or not track.get("name"):
+                            # A removed or region-dropped track (null), or an
+                            # episode with no name: nothing to search YouTube
+                            # for. Walked, not queued. A local file has a name
+                            # and is kept — the name is what the search wants.
+                            unavailable += 1
+                            continue
+                        row = _track_row(track)
+                        titles.append(row.search_title)
+                        tracks.append(row)
+                        ms = track.get("duration_ms")
+                        if isinstance(ms, int):
+                            duration_ms += ms
+                        else:
+                            duration_partial = True
+                    if total is None:
+                        total = resp.get("total")
+                    _publish(cache_key, walked, total)
+                    next_url = resp.get("next")
+                    if not next_url:
+                        break
+                    if not str(next_url).startswith(self.spotify_endpoint):
+                        # The cursor is a server-supplied URL and this walk
+                        # sends the bearer token to it. Spotify is trusted,
+                        # but a token is not something to hand to whatever a
+                        # response names — and the check costs nothing.
+                        log.error(
+                            f"spotify playlist {pid}: refusing off-origin "
+                            f"cursor after {pages} pages"
+                        )
+                        break
+                    # The cursor is a full URL carrying its own query; passing
+                    # params beside it would fight the offset it encodes.
+                    url, params = next_url, None
+                else:
+                    log.error(
+                        f"spotify playlist {pid} still had pages after "
+                        f"{_MAX_PLAYLIST_PAGES}; stopping at {walked} items"
+                    )
+        except TimeoutError as e:
+            raise SpotifyPlaylistTooSlowError(
+                pages, len(titles), whole_walk=walk.expired()
+            ) from e
+        span = trace.get_current_span()
+        span.set_attribute("spotify.track_count", len(titles))
+        span.set_attribute("spotify.playlist_pages", pages)
+        complete = total is None or walked >= total
+        if total is not None:
+            span.set_attribute("spotify.playlist_total", total)
+            # The walk ends by exhausting `next`. Every other ending — the
+            # page cap, a repeating cursor, a refused origin — ends it early,
+            # and `total` is the only thing that can tell. A short walk says
+            # so; answering as if it were whole is silent truncation.
+            if walked < total:
+                span.set_attribute("spotify.playlist_short", True)
+                log.error(
+                    f"spotify playlist {pid} walked {walked} of {total} items "
+                    f"in {pages} pages; {len(titles)} queued"
+                )
+        # Its own request, after the walk and inside its slot: the tracks
+        # endpoint does not carry the name, and the name never fails the walk.
+        # See docs/ARCHITECTURE.md#spotify-playlist-paging.
+        name = await self._playlist_name(pid)
+        return SpotifyPlaylist(
+            name=name,
+            titles=titles,
+            duration_secs=duration_ms // 1000,
+            duration_partial=duration_partial,
+            unavailable=unavailable,
+            short=not complete,
+            tracks=tracks,
+        )
 
     async def _page_isrcs(
         self, items: list[Any], aid: str, *, walk_deadline: Optional[float] = None
@@ -1000,24 +987,9 @@ class Spotify:
         trace.get_current_span().set_attribute("spotify.album_id", aid)
         # Versioned by the value's shape, as the playlist key is.
         cache_key = f"spotify:album_tracks:v3:{aid}"
-        cached = await _playlist_from_cache(await cache_get(self._redis, cache_key))
-        trace.get_current_span().set_attribute("spotify.cache_hit", cached is not None)
-        if cached is not None:
-            return cached
-
-        job = _INFLIGHT_PLAYLISTS.get(cache_key)
-        if job is not None:
-            trace.get_current_span().set_attribute("spotify.walk_shared", True)
-        else:
-            job = asyncio.ensure_future(self._album_walk(aid, cache_key))
-            _INFLIGHT_PLAYLISTS[cache_key] = job
-            # Registered before the shield, so the key is gone before any awaiter
-            # resumes and a retry after a failure starts a fresh walk.
-            job.add_done_callback(lambda _f: _INFLIGHT_PLAYLISTS.pop(cache_key, None))
-        # Shielded: the walk is shared, so one caller's cancellation must not take
-        # it from the others.
-        with _subscribed(cache_key, on_progress):
-            return await asyncio.shield(job)
+        return await self._shared_walk(
+            cache_key, lambda: self._album_walk(aid, cache_key), on_progress
+        )
 
     async def _album_walk(self, aid: str, cache_key: str) -> SpotifyPlaylist:
         """The album walk itself, run once per album by album()'s single flight."""
@@ -1172,49 +1144,6 @@ class Spotify:
             await cache_set(
                 self._redis, cache_key, _playlist_to_cache(album), _ALBUM_TTL
             )
-            # The previous version's value is unreadable and unreferenced from here
-            # on, and its 24h TTL would keep it resident beside this one.
-            await cache_del(self._redis, f"spotify:album_tracks:v2:{aid}")
         else:
             log.debug(f"spotify album {aid} kept no titles; not cached")
         return album
-
-    @_tracer.start_as_current_span("spotify.artists")
-    async def artists(self, ids: Union[list[str], str]) -> Any:
-        """Raw Spotify artist objects for one or more artist IDs, cached 24h.
-        Untyped: nothing in `src/` reads a field off it (no production callers),
-        so a TypedDict would be a guess with no consumer to check it."""
-        if isinstance(ids, str):
-            ids = [ids]
-        trace.get_current_span().set_attribute("spotify.artist_ids", ",".join(ids))
-        trace.get_current_span().set_attribute("spotify.artist_count", len(ids))
-
-        async def fetch() -> Any:
-            resp = await self.http_call(
-                self.spotify_endpoint + "v1/artists", params={"ids": ",".join(ids)}
-            )
-            return resp.get("artists", resp)
-
-        return await self._cached_call(
-            f"spotify:artist:{','.join(sorted(ids))}", _ARTIST_TTL, fetch
-        )
-
-    @_tracer.start_as_current_span("spotify.albums")
-    async def albums(self, ids: Union[list[str], str]) -> Any:
-        """Raw Spotify album objects for one or more album IDs, cached for 24h.
-        Untyped for the same reason as `artists()`."""
-        if isinstance(ids, str):
-            ids = [ids]
-        trace.get_current_span().set_attribute("spotify.album_ids", ",".join(ids))
-        trace.get_current_span().set_attribute("spotify.album_count", len(ids))
-
-        async def fetch() -> Any:
-            resp = await self.http_call(
-                self.spotify_endpoint + "v1/albums", params={"ids": ",".join(ids)}
-            )
-            log.debug(resp)
-            return resp.get("albums", resp)
-
-        return await self._cached_call(
-            f"spotify:album:{','.join(sorted(ids))}", _ALBUM_TTL, fetch
-        )

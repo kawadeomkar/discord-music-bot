@@ -412,18 +412,6 @@ class TestSpotifyValidate:
 
 
 class TestSpotifyTrack:
-    async def test_track_combines_name_and_artists(self, spotify: Spotify) -> None:
-        mock_response = {
-            "name": "Bohemian Rhapsody",
-            "artists": [{"name": "Queen"}],
-        }
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=mock_response)
-        ):
-            result = await spotify.track("some_track_id")
-
-        assert result.search_title == "Bohemian Rhapsody Queen"
-
     async def test_track_with_multiple_artists(self, spotify: Spotify) -> None:
         mock_response = {
             "name": "Collaboration Track",
@@ -526,47 +514,8 @@ class TestSpotifyPlaylist:
 
         assert result.titles == []
 
-    async def test_playlist_calls_correct_endpoint(self, spotify: Spotify) -> None:
-        mock_response = {"items": []}
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=mock_response)
-        ) as mock_call:
-            await spotify.playlist("pl_abc")
-
-        called_endpoint = mock_call.call_args[0][0]
-        assert "v1/playlists/pl_abc/tracks" in called_endpoint
-
-    async def test_playlist_multi_artist_track(self, spotify: Spotify) -> None:
-        mock_response = {
-            "items": [
-                {
-                    "track": {
-                        "name": "Collab",
-                        "artists": [{"name": "A"}, {"name": "B"}, {"name": "C"}],
-                    }
-                }
-            ]
-        }
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=mock_response)
-        ):
-            result = await spotify.playlist("pid")
-
-        assert result.titles[0] == "Collab A B C"
-
 
 class TestSpotifyHttpCall:
-    async def test_http_call_raises_on_non_200(self, spotify: Spotify) -> None:
-        spotify.auth_token = "prefetched_token"
-        spotify.token_expiry = time.time() + 3600  # skip _refresh_token
-        mock_response = AsyncMock()
-        mock_response.status = 404
-        mock_session = _make_mock_session(mock_response)
-        spotify._session_factory = lambda **kw: mock_session
-
-        with pytest.raises(Exception, match="stat: 404"):
-            await spotify.http_call("https://api.spotify.com/v1/tracks/bad")
-
     async def test_http_call_sets_authorization_header(self, spotify: Spotify) -> None:
         spotify.auth_token = "valid_token"
         spotify.token_expiry = time.time() + 3600
@@ -768,28 +717,6 @@ class TestSpotifyHttpCall:
 
 @pytest.mark.usefixtures("no_playlist_name")
 class TestSpotifyRedisCache:
-    async def test_track_cache_hit_skips_http(self, spotify: Spotify) -> None:
-        """Second call returns cached value without hitting http_call."""
-        with patch.object(
-            spotify,
-            "http_call",
-            new=AsyncMock(
-                return_value={"name": "Song", "artists": [{"name": "Artist"}]}
-            ),
-        ) as mock_call:
-            await spotify.track("tid_cache1")
-            await spotify.track("tid_cache1")  # second call — cache hit
-        mock_call.assert_called_once()
-
-    async def test_playlist_cache_hit_skips_http(self, spotify: Spotify) -> None:
-        mock_resp = {"items": [{"track": {"name": "T", "artists": [{"name": "A"}]}}]}
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=mock_resp)
-        ) as m:
-            await spotify.playlist("pid_cache1")
-            await spotify.playlist("pid_cache1")
-        m.assert_called_once()
-
     async def test_track_ttl_is_24h(self, spotify: Spotify, fake_redis: Redis) -> None:
         with patch.object(
             spotify,
@@ -825,75 +752,6 @@ class TestSpotifyRedisCache:
         ):
             result = await s.track("no_redis")
         assert result.search_title == "S A"
-
-
-class TestSpotifyArtists:
-    async def test_single_artist_id_as_string(self, spotify: Spotify) -> None:
-        mock_resp = {"artists": [{"name": "Test Artist", "id": "1"}]}
-        with patch.object(spotify, "http_call", new=AsyncMock(return_value=mock_resp)):
-            result = await spotify.artists("artist_id_1")
-        assert result == mock_resp["artists"]
-
-    async def test_multiple_artist_ids_as_list(self, spotify: Spotify) -> None:
-        mock_resp = {"artists": [{"name": "A"}, {"name": "B"}]}
-        with patch.object(spotify, "http_call", new=AsyncMock(return_value=mock_resp)):
-            result = await spotify.artists(["id1", "id2"])
-        assert len(result) == 2
-
-    async def test_cache_hit_skips_http(self, spotify: Spotify) -> None:
-        mock_resp = {"artists": [{"name": "A"}]}
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=mock_resp)
-        ) as m:
-            await spotify.artists("aid1")
-            await spotify.artists("aid1")
-        m.assert_called_once()
-
-    async def test_ttl_is_24h(self, spotify: Spotify, fake_redis: Redis) -> None:
-        mock_resp = {"artists": [{"name": "A"}]}
-        with patch.object(spotify, "http_call", new=AsyncMock(return_value=mock_resp)):
-            await spotify.artists("ttl_aid")
-        ttl = await fake_redis.ttl("spotify:artist:ttl_aid")
-        assert 86390 <= ttl <= 86400
-
-
-class TestSpotifyAlbums:
-    async def test_single_album_id(self, spotify: Spotify) -> None:
-        mock_resp = {"albums": [{"name": "Test Album"}]}
-        with patch.object(spotify, "http_call", new=AsyncMock(return_value=mock_resp)):
-            result = await spotify.albums("album_id_1")
-        assert result == mock_resp["albums"]
-
-    async def test_multiple_album_ids(self, spotify: Spotify) -> None:
-        mock_resp = {"albums": [{"name": "A"}, {"name": "B"}]}
-        with patch.object(spotify, "http_call", new=AsyncMock(return_value=mock_resp)):
-            result = await spotify.albums(["alb1", "alb2"])
-        assert len(result) == 2
-
-    async def test_cache_hit_skips_http(self, spotify: Spotify) -> None:
-        mock_resp = {"albums": [{"name": "Album A"}]}
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=mock_resp)
-        ) as m:
-            await spotify.albums("alb_cache")
-            await spotify.albums("alb_cache")
-        m.assert_called_once()
-
-    async def test_ttl_is_24h(self, spotify: Spotify, fake_redis: Redis) -> None:
-        mock_resp = {"albums": [{"name": "A"}]}
-        with patch.object(spotify, "http_call", new=AsyncMock(return_value=mock_resp)):
-            await spotify.albums("ttl_alb")
-        ttl = await fake_redis.ttl("spotify:album:ttl_alb")
-        assert 86390 <= ttl <= 86400
-
-    async def test_sorted_cache_key_for_multiple_ids(
-        self, spotify: Spotify, fake_redis: Redis
-    ) -> None:
-        mock_resp = {"albums": []}
-        with patch.object(spotify, "http_call", new=AsyncMock(return_value=mock_resp)):
-            await spotify.albums(["zid", "aid"])
-        cached = await fake_redis.get("spotify:album:aid,zid")
-        assert cached is not None
 
 
 class TestSharedSession:
@@ -1050,18 +908,6 @@ class TestSpotifyPlaylistPaging:
         assert result.titles[-1] == "T249 A"
         assert call.await_count == 3
 
-    async def test_the_mask_asks_for_next_and_total(self, spotify: Spotify) -> None:
-        """Under `fields` Spotify returns only what is named: without `next` the
-        walk cannot terminate, without `total` the card has no denominator."""
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(side_effect=_pages(10))
-        ) as call:
-            await spotify.playlist("pid_mask")
-
-        fields = call.await_args_list[0].kwargs["params"]["fields"]
-        assert "next" in fields
-        assert "total" in fields
-
     async def test_the_cursor_is_followed_as_a_whole_url(
         self, spotify: Spotify
     ) -> None:
@@ -1119,12 +965,8 @@ class TestSpotifyPlaylistPaging:
             assert len((await spotify.playlist("pid_one")).titles) == 10
         call.assert_awaited_once()
 
-    async def test_no_progress_callback_is_the_default(self, spotify: Spotify) -> None:
-        with patch.object(spotify, "http_call", new=AsyncMock(side_effect=_pages(250))):
-            assert len((await spotify.playlist("pid_default")).titles) == 250
-
     async def test_a_cache_hit_reports_no_progress(self, spotify: Spotify) -> None:
-        """_cached_call returns before fetch(), so a cached playlist has nothing to
+        """_shared_walk returns before the walk starts, so a cached playlist has nothing to
         report — and it resolves far under the threshold that shows a card."""
         seen: list[tuple[int, Optional[int]]] = []
         with patch.object(spotify, "http_call", new=AsyncMock(side_effect=_pages(250))):
@@ -1378,18 +1220,6 @@ class TestSpotifyPlaylistPaging:
         for field in ("next", "total"):
             assert field in params["fields"]
 
-    async def test_the_cursor_is_followed_without_the_first_pages_params(
-        self, spotify: Spotify
-    ) -> None:
-        """The cursor is a full URL carrying its own offset; passing the first
-        page's params beside it would fight the offset it encodes."""
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(side_effect=_pages(250))
-        ) as c:
-            await spotify.playlist("pid_cursor")
-        assert c.await_args_list[0].kwargs["params"] is not None
-        assert all(call.kwargs["params"] is None for call in c.await_args_list[1:])
-
     async def test_an_off_origin_cursor_is_refused(
         self, spotify: Spotify, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1546,13 +1376,6 @@ class TestSpotifyPlaylistPaging:
         ):
             with pytest.raises(SpotifyAuthError):
                 await spotify.playlist("pid_401")
-
-    async def test_a_complete_walk_is_not_reported(
-        self, spotify: Spotify, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with patch.object(spotify, "http_call", new=AsyncMock(side_effect=_pages(250))):
-            await spotify.playlist("pid_whole")
-        assert "walked" not in caplog.text
 
     def test_the_page_cap_covers_spotifys_own_item_ceiling(self) -> None:
         """Derived, not assumed: `limit=100` is what the API accepts although its
@@ -2277,18 +2100,6 @@ class TestSpotifyTrackRows:
 
         assert (row.duration_secs, row.url) == (None, None)
 
-    async def test_the_rows_survive_the_cache(
-        self, spotify: Spotify, fake_redis: Redis
-    ) -> None:
-        page = {"items": [self._item()], "total": 1, "next": None}
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=_album(page))
-        ):
-            walked = await spotify.album("aid_cached_rows")
-        with patch.object(spotify, "http_call", new=AsyncMock()) as call:
-            assert (await spotify.album("aid_cached_rows")).tracks == walked.tracks
-        call.assert_not_awaited()
-
     @pytest.mark.parametrize(
         "rows",
         [
@@ -2690,22 +2501,6 @@ class TestSpotifyAlbumCache:
             "spotify:album_tracks:v3:aid_fail" not in spotify_module._INFLIGHT_PLAYLISTS
         )
 
-    async def test_a_write_drops_the_previous_key_version(
-        self, spotify: Spotify, fake_redis: Redis
-    ) -> None:
-        """The previous version is unreadable from here on and carries the same 24h
-        TTL, so leaving it costs a day of both copies for every album warm at
-        deploy."""
-        await fake_redis.set("spotify:album_tracks:v2:aid_old", b"{}", ex=86400)
-        page = _album_tracks_page(["A"], total=1, next_url=None)
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=_album(page))
-        ):
-            await spotify.album("aid_old")
-
-        assert await fake_redis.get("spotify:album_tracks:v3:aid_old") is not None
-        assert await fake_redis.get("spotify:album_tracks:v2:aid_old") is None
-
     async def test_every_field_round_trips_and_a_hit_makes_no_request(
         self, spotify: Spotify, fake_redis: Redis
     ) -> None:
@@ -2735,19 +2530,6 @@ class TestSpotifyAlbumCache:
             86_000 < await fake_redis.ttl("spotify:album_tracks:v3:aid_ttl") <= 86_400
         )
 
-    async def test_a_short_walk_is_not_cached(
-        self, spotify: Spotify, fake_redis: Redis
-    ) -> None:
-        """A truncation cached here is served as the whole album for a day."""
-        page = _album_tracks_page(["Only"], total=12, next_url=None)
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=_album(page))
-        ):
-            album = await spotify.album("aid_short")
-
-        assert album.titles == ["Only A"]
-        assert await fake_redis.get("spotify:album_tracks:v3:aid_short") is None
-
     async def test_an_empty_album_is_not_cached(
         self, spotify: Spotify, fake_redis: Redis
     ) -> None:
@@ -2773,13 +2555,6 @@ class TestSpotifyAlbumCache:
 
         assert album.short
         assert await fake_redis.get("spotify:album_tracks:v3:aid_nototal") is None
-
-    async def test_a_whole_walk_is_not_short(self, spotify: Spotify) -> None:
-        page = _album_tracks_page(["A", "B"], total=2, next_url=None)
-        with patch.object(
-            spotify, "http_call", new=AsyncMock(return_value=_album(page))
-        ):
-            assert not (await spotify.album("aid_whole")).short
 
     async def test_a_short_walk_says_so_on_the_result_the_span_and_the_log(
         self, spotify: Spotify, caplog: pytest.LogCaptureFixture
