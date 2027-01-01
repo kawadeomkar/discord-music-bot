@@ -295,7 +295,7 @@ Per-guild synchronization primitives and what they protect are tabled in the
   but those name runtime imports either way.
 - **Dataclasses**: schema/value objects are `frozen=True, slots=True, kw_only=True`;
   `kw_only` is deliberately load-bearing where adjacent same-type params could transpose
-  (see `ExtractRequest`).
+  (see `ResolvedPlaylist`).
 - **Serialization**: stdlib `json` only. Everything stored in Redis or hashed is
   written by `src.wire.dumps`, whose bytes `tests/test_wire.py` pins (queue entries are
   LREMed by value); reads call `json.loads`. Snowflake IDs stay native ints — never
@@ -355,7 +355,7 @@ Every environment variable, its default and its bounds: `.claude/rules/config.md
 |---|---|---|
 | redis_client.py `push_history` | ISSUE | non-evictable keys can OOM Redis and stall ALL writes. Only the OUTBOX can still get there — the history lists are capped per guild (~24 KB each), so their total scales with guild count, not runtime. `HISTORY_OUTBOX_MAX` is the opt-in bound on the outbox (and a disabled archive removes the outbox entirely); a memory alarm is still owed |
 | sources.py `SoundcloudSource` | TODO | SoundCloud timestamp params ignored (YouTube-only `t`/`ts` parsing) — `-play --timestamp` is how such a track gets a start offset |
-| youtube.py `yt_source` / `_first_video_entry` | TODOs | untyped `Exception("Could not find song")`; dead `download=True` param; no format validation on search results (the marker moved to `_first_video_entry` with the loop it describes) |
+| youtube.py `yt_source` / `_first_video_entry` | TODOs | untyped `Exception("Could not find song")`; no format validation on search results (the marker moved to `_first_video_entry` with the loop it describes) |
 | musicbot.py `__init__` | HACK | `getattr(bot, "redis")` hides the MusicBotApp dependency from the type checker |
 | main.py `on_ready` | FIXME | "Bot commands:" log line actually logs an intent flag |
 

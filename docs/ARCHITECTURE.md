@@ -296,7 +296,7 @@ graph TD
 | `QueueObject` | `queue_item.py` | Frozen, slotted, keyword-only dataclass, compared and hashed by identity (`eq=False`): `webpage_url`, `title`, `requester`, `ts` (seek secs), `user_input`, `duration`, `uploader`, `thumbnail`, `persisted` (False only for the crash-recovered current song), `search` (the `ytsearch:` term while the item is unresolved — [one queue item](#one-queue-item)) |
 | `NpCard` | `queue_item.py` | Frozen, slotted, keyword-only dataclass: `message_id`, `channel_id` (from `message.channel.id`, never the home channel), `dedicated` — the authorization for the by-id delete — and a runtime-only `host_ref` (`NpHostRef`: the `Message` and its own embeds, the only thing that can strip-edit a response host). None on an item with nothing to clean up |
 | `YTDL` | `youtube.py` | `FFmpegOpusAudio` subclass with full song metadata; holds the `QueueObject` it plays (`queued`) and answers the ask off it ([the ask a playing song holds](#the-ask-a-playing-song-holds)); counts its own `read()` calls → `elapsed_secs`/`position_secs`; the object passed to `voice_client.play()` |
-| `YTSource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `url`, `ytsearch`, `ts`, `process`, `type` (`SourceType.TRACK`/`PLAYLIST`), `index` (the playlist's 1-based start position), and `source_id`/`collection_id` — a parse result, never a queue item. The two ids are [the parse's identity](#source-identity), and `source_id` also tells whether `ts` belongs to the queued head. |
+| `YTSource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `url`, `ytsearch`, `ts`, `type` (`SourceType.TRACK`/`PLAYLIST`), `index` (the playlist's 1-based start position), and `source_id`/`collection_id` — a parse result, never a queue item. The two ids are [the parse's identity](#source-identity), and `source_id` also tells whether `ts` belongs to the queued head. |
 | `SpotifySource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `type` (`SourceType.TRACK`/`PLAYLIST`/`ALBUM`), `id`; `url` is the canonical open.spotify.com link, and `source_id`/`collection_id` are properties over the two of them. |
 | `SoundcloudSource` | `sources.py` | Frozen, slotted, keyword-only dataclass: `url`; `source_id` is a property read from its path. |
 | `GuildQueue` | `guild_queue.py` | Queue domain class; every live item is a `QueueObject`, resolved or not ([one queue item](#one-queue-item)) |
@@ -859,10 +859,9 @@ The rules that keep an id honest:
 **Stamped once, at enqueue.** A queued item carries the same two fields, taken from the
 parse of what the user typed — never from what the resolve returned, because a Spotify link
 becomes a YouTube URL and a search becomes whatever YouTube ranked first. Every stamping
-helper (`yt_source`, `_resolve_term`, `yt_playlist`, `_queue_object_from_identity`,
-`_searches_for`) takes the ids as keyword-only arguments
-with **no default**, so a new call site that forgets them fails pyright rather than writing
-a plausible `""`. Nothing is written into `ytdl:source`, `ytdl:playlist` or `SourceIdentity`:
+helper (`yt_source`, `yt_playlist`, `_queue_object_from_identity`, `_searches_for`)
+takes the ids as keyword-only arguments with **no default**, so a new call site that
+forgets them fails pyright rather than writing a plausible `""`. Nothing is written into `ytdl:source`, `ytdl:playlist` or `SourceIdentity`:
 those entries are shared across asks, and a stored id would leak one ask's identity into
 another's.
 
@@ -3596,8 +3595,7 @@ recovers the transient case before the loop hears about it
 
 Four things cross into the worker processes, each with its own contract:
 
-- **The request** — frozen, slotted and `kw_only`, so adjacent same-type parameters
-  (`download`/`process`) cannot transpose at a call site.
+- **The request** — frozen, slotted and `kw_only`, so a call site names every field.
 - **The callable** — pickled by qualified name, so it must stay module-level and be
   resolved per call. Capturing it would silently defeat every
   `patch("src.youtube._ytdlp_extract")` in the suite.
