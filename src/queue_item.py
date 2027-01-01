@@ -79,7 +79,7 @@ class QueueObject:
     uploader: Optional[str] = None  # YouTube channel name
     thumbnail: Optional[str] = None
     # False only for the crash-recovered head restore_crashed() re-queues: it was
-    # never RPUSHed to the Redis list, so the loop must skip its redis_pop_for().
+    # never RPUSHed to the Redis list, so its dequeue owes no LPOP.
     # Read via guild_queue.is_persisted().
     persisted: bool = True
     # ── interjection flags ──

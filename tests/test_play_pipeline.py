@@ -1364,7 +1364,7 @@ class TestEnqueuePlaylist:
         mp.queue = queue
 
         async def _put(obj: Any, *, prefetch: bool = True) -> None:
-            await queue.put(list(obj), batch=not prefetch)
+            await queue.put(list(obj))
 
         async def _put_front(obj: Any, *, prefetch: bool = True) -> None:
             await queue.put_front(list(obj))
@@ -1431,7 +1431,7 @@ class TestEnqueueSingle:
         mp.queue = queue
 
         async def _put(obj: Any, *, prefetch: bool = True) -> None:
-            await queue.put(obj if isinstance(obj, list) else [obj], batch=not prefetch)
+            await queue.put(obj if isinstance(obj, list) else [obj])
 
         mp.queue_put = AsyncMock(side_effect=_put)
         head, *tail = [

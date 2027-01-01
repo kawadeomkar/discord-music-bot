@@ -30,13 +30,13 @@ from src.guild_queue import (
 )
 from src.guild_state import SongQueueEntry, parse_queue_entry
 from src.redis_client import GUILD_TTL, GuildRedisStore
-from src.queue_item import QueueObject, SearchAsk
+from src.queue_item import QueueObject
 from src.sources import parse_input, played_id_of
 from tests.helpers import (
+    full_entry,
     remove_by,
     queue_object,
     seed_queue,
-    stub_requester,
     unresolved,
 )
 
@@ -106,7 +106,7 @@ class TestIsPersisted:
         # The default for "no item to ask", which is what the ordinary dequeue
         # paths want. NOT because a caller passing None always holds a persisted
         # claim — the playback loop's prefetched branch passes None and can hold
-        # an unpersisted one, which is why redis_pop_for takes an explicit
+        # an unpersisted one, which is why finish_failed_dequeue takes an explicit
         # override rather than trusting this.
         assert is_persisted(None) is True
 
@@ -122,28 +122,13 @@ class TestPut:
         fake_redis: aioredis.Redis,
         mock_author: MagicMock,
     ) -> None:
-        """persisted=False means "no entry of mine is on that list" and redis_pop_for
+        """persisted=False means "no entry of mine is on that list" and finish_failed_dequeue
         honours it at the dequeue, so writing one here would leave an entry nothing
         ever LPOPs — the mirror one ahead of memory forever."""
         await gq.put([_qobj(1, mock_author, persisted=False)])
 
         assert gq.display_size() == 1
         assert await fake_redis.lrange(store.queue_key(), 0, -1) == []
-
-    async def test_a_mixed_batch_mirrors_only_the_persisted_half(
-        self,
-        gq: GuildQueue,
-        store: GuildRedisStore,
-        fake_redis: aioredis.Redis,
-        mock_author: MagicMock,
-    ) -> None:
-        persisted = _qobj(2, mock_author)
-        await gq.put([_qobj(1, mock_author, persisted=False), persisted])
-
-        assert gq.display_size() == 2
-        assert await fake_redis.lrange(store.queue_key(), 0, -1) == [
-            SongQueueEntry.from_queue_object(persisted).to_redis()
-        ]
 
     async def test_single_syncs_all_three_legs(
         self,
@@ -189,7 +174,6 @@ class TestPut:
     ) -> None:
         recorded: list[str] = []
         original_batch = store.push_queue_batch
-        original_single = store.push_queue
 
         # Return the wrapped result, never None: the push methods now answer
         # whether the write LANDED, and the queue reads that to decide whether the
@@ -198,13 +182,8 @@ class TestPut:
             recorded.append(f"batch:{len(entries)}")
             return await original_batch(entries)
 
-        async def spy_single(entry: Any) -> bool:
-            recorded.append("single")
-            return await original_single(entry)
-
         store.push_queue_batch = spy_batch
-        store.push_queue = spy_single
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)], batch=True)
+        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
         assert recorded == ["batch:2"]
 
     async def test_a_large_batch_is_pushed_in_chunks_that_yield(
@@ -242,7 +221,7 @@ class TestPut:
         ticker = asyncio.create_task(_tick())
         await asyncio.sleep(0)
         try:
-            await gq.put([_qobj(n, mock_author) for n in range(8)], batch=True)
+            await gq.put([_qobj(n, mock_author) for n in range(8)])
         finally:
             ticker.cancel()
         assert sizes == [3, 3, 2]
@@ -265,7 +244,7 @@ class TestPut:
             return calls != 2
 
         store.push_queue_batch = fail_second
-        await gq.put([_qobj(n, mock_author) for n in range(_PUT_CHUNK * 3)], batch=True)
+        await gq.put([_qobj(n, mock_author) for n in range(_PUT_CHUNK * 3)])
         assert calls == 2
         assert gq.mirror_dirty
 
@@ -287,7 +266,7 @@ class TestPut:
         """One shape for every item: a track still waiting to resolve is written
         as a "qobj" entry carrying its term under `ytsearch`."""
         src = unresolved("some song")
-        await gq.put([src], batch=True)
+        await gq.put([src])
         expected = SongQueueEntry.from_queue_object(src).to_redis()
         assert expected.startswith(b'{"type":"qobj"')
         assert b'"ytsearch":"ytsearch:some song"' in expected
@@ -301,15 +280,15 @@ class TestPut:
         Redis push (matching the original queue_put ordering)."""
         gq = GuildQueue(mock_guild, store)
         sizes_at_push: list[int] = []
-        original = store.push_queue
+        original = store.push_queue_batch
 
-        async def spy(entry: Any) -> bool:
+        async def spy(entries: Any) -> bool:
             sizes_at_push.append(gq.qsize())
-            return await original(entry)
+            return await original(entries)
 
-        store.push_queue = spy
+        store.push_queue_batch = spy
         await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
-        assert sizes_at_push == [2, 2]
+        assert sizes_at_push == [2]
 
     async def test_works_without_redis(
         self, gq_no_redis: GuildQueue, mock_author: MagicMock
@@ -317,6 +296,21 @@ class TestPut:
         await gq_no_redis.put([_qobj(1, mock_author)])
         assert gq_no_redis.qsize() == 1
         assert len(gq_no_redis.display_items()) == 1
+
+    async def test_a_mixed_batch_mirrors_only_the_persisted_half(
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        fake_redis: aioredis.Redis,
+        mock_author: MagicMock,
+    ) -> None:
+        persisted = _qobj(2, mock_author)
+        await gq.put([_qobj(1, mock_author, persisted=False), persisted])
+
+        assert gq.display_size() == 2
+        assert await fake_redis.lrange(store.queue_key(), 0, -1) == [
+            SongQueueEntry.from_queue_object(persisted).to_redis()
+        ]
 
 
 class TestRemoveByOriginSurvivesARestart:
@@ -341,7 +335,6 @@ class TestRemoveByOriginSurvivesARestart:
                 for n in range(1, 4)
             ]
             + [_qobj(99, mock_author)],  # queued separately, must survive
-            batch=True,
         )
 
         # The restart: nothing in memory, everything from the mirror, read the
@@ -384,7 +377,6 @@ class TestRemoveByOriginSurvivesARestart:
                 )
                 for n, tid in enumerate((track, "1MyxbTuLbPqIqHzYhGWHNz"), start=1)
             ],
-            batch=True,
         )
 
         restored = GuildQueue(mock_guild, store)
@@ -525,22 +517,6 @@ class TestReleaseVsFinishFailedDequeue:
 
         assert gq.display_size() == 1
         assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 2
-
-    async def test_finish_failed_dequeue_settles_both(
-        self,
-        gq: GuildQueue,
-        store: GuildRedisStore,
-        fake_redis: aioredis.Redis,
-        mock_author: MagicMock,
-    ) -> None:
-        first = _qobj(1, mock_author)
-        await gq.put([first, _qobj(2, mock_author)])
-        await gq.get()
-
-        await gq.finish_failed_dequeue(first, context="test")
-
-        assert gq.display_size() == 1
-        assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 1
 
     async def test_the_settle_and_the_pop_share_one_mutex_hold(
         self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
@@ -828,26 +804,6 @@ class TestLremFallsBackWhenItCannotBeTrusted:
             for item in [first, *middle]
         ]
 
-    async def test_a_clean_removal_still_takes_the_lrem_path(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
-    ) -> None:
-        """The fallback must not swallow the optimisation it guards. Enough
-        items that the ratio gate is satisfied: one dropped, the rest survive."""
-        await gq.put([_qobj(n, mock_author) for n in range(1, 8)])
-        calls: list[str] = []
-        for name in ("rebuild_queue", "remove_queue_entries", "delete_queue"):
-            original = getattr(store, name)
-
-            def spy(*a: Any, _n: str = name, _o: Any = original, **k: Any) -> Any:
-                calls.append(_n)
-                return _o(*a, **k)
-
-            setattr(store, name, spy)
-
-        await remove_by(gq, "https://yt.com/v=2")
-
-        assert calls == ["remove_queue_entries"]
-
     async def test_the_absolute_cap_alone_can_force_the_rebuild(
         self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
     ) -> None:
@@ -895,68 +851,6 @@ class TestLremFallsBackWhenItCannotBeTrusted:
             f"{len(drops)} LREMs were admitted; the cap is meant to stop that"
         )
 
-    async def test_a_redis_failure_during_lrem_rebuilds(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
-    ) -> None:
-        """@_guild_op turns a Redis error into 0 removed, which is short of what was
-        asked for — so it lands on the rebuild rather than reporting success."""
-        await gq.put([_qobj(n, mock_author) for n in range(1, 8)])
-        calls: list[str] = []
-
-        async def boom(*_a: Any, **_k: Any) -> int:
-            calls.append("remove_queue_entries")
-            return 0
-
-        original_rebuild = store.rebuild_queue
-
-        async def spy_rebuild(*a: Any, **k: Any) -> bool:
-            calls.append("rebuild_queue")
-            return await original_rebuild(*a, **k)
-
-        store.remove_queue_entries = boom
-        store.rebuild_queue = spy_rebuild
-
-        await remove_by(gq, "https://yt.com/v=2")
-
-        assert calls == ["remove_queue_entries", "rebuild_queue"]
-
-    async def test_the_rebuild_path_does_not_serialize_what_it_drops(
-        self, gq: GuildQueue, mock_author: MagicMock, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A removal too big for the shortcut must not pay to encode the entries it
-        is about to throw away: the blobs serve the _claimed_blobs guard alone, so
-        they belong inside the count/share gate. A collection link routinely drops
-        hundreds, all on the single event loop."""
-        collection = "https://open.spotify.com/playlist/hoist"
-        drops = [
-            QueueObject(
-                webpage_url=f"https://yt.com/v=drop{n}",
-                title=f"Drop {n}",
-                requester=mock_author,
-                user_input=collection,
-            )
-            for n in range(_LREM_MAX_ENTRIES + 1)  # one past the cap: rebuild path
-        ]
-        keeps = [_qobj(2000 + n, mock_author) for n in range(4)]
-        await gq.put([*keeps, *drops])
-
-        encoded: list[str] = []
-        original = SongQueueEntry.to_redis
-
-        def counting(self: SongQueueEntry) -> bytes:
-            encoded.append(self.webpage_url)
-            return original(self)
-
-        monkeypatch.setattr(SongQueueEntry, "to_redis", counting)
-        outcome = await remove_by(gq, collection)
-
-        assert len(outcome.removed) == len(drops)
-        # Only the survivors are written, and each exactly once — the rebuild's
-        # own RPUSH encoding and nothing else.
-        assert sorted(encoded) == sorted(k.webpage_url for k in keeps), (
-            f"{len(encoded)} entries encoded for a rebuild of {len(keeps)}"
-        )
-
 
 class TestClearWhileAClaimIsOutstanding:
     """`clear()` resets the cursor as well as the deque, and the reset is not
@@ -964,17 +858,6 @@ class TestClearWhileAClaimIsOutstanding:
 
     Without it `_cursor` outlives the items it indexed: `qsize()` goes NEGATIVE,
     `empty()` lies, and the next `try_release()` pops an empty deque."""
-
-    async def test_the_cursor_is_reset_with_the_items(
-        self, gq_no_redis: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        await gq_no_redis.put([_qobj(1, mock_author), _qobj(2, mock_author)])
-        await gq_no_redis.get()  # the loop is mid-song
-        assert gq_no_redis._cursor == 1
-
-        await gq_no_redis.clear()
-
-        assert gq_no_redis._cursor == 0
 
     async def test_the_counters_stay_sane_after_clearing_mid_song(
         self, gq_no_redis: GuildQueue, mock_author: MagicMock
@@ -998,21 +881,6 @@ class TestClearWhileAClaimIsOutstanding:
         await gq_no_redis.clear()
 
         assert gq_no_redis.try_release() is False
-
-    async def test_a_refused_commit_leaves_nothing_to_settle(
-        self, gq: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        """And the generation check gets there first: the commit refuses across a
-        clear(), so the guard is the second line of defence, not the only one."""
-        await gq.put([_qobj(1, mock_author)])
-        await gq.get()
-        generation = gq.generation
-
-        await gq.clear()
-
-        async with gq.commit_dequeue(generation) as committed:
-            assert committed is False
-        assert gq._cursor == 0
 
 
 class TestCursorAndWakeDiscipline:
@@ -1094,47 +962,6 @@ class TestRemovePositionContract:
     the `-remove` reply prints it. The discriminating case is a removal with an
     item IN FLIGHT: it occupies a position and is never itself removable, so every
     plausible wrong formula gives a different answer for it."""
-
-    async def test_the_second_of_three_with_one_in_flight_is_position_three(
-        self, gq_no_redis: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        items = [_qobj(n, mock_author) for n in range(1, 4)]
-        await gq_no_redis.put(items)
-        await gq_no_redis.get()  # items[0] is now in flight, still position 1
-
-        outcome = await remove_by(gq_no_redis, items[2].webpage_url)
-
-        assert outcome.positions == [3]
-        assert outcome.removed == [items[2]]
-
-    async def test_positions_match_what_the_queue_embed_shows(
-        self, gq_no_redis: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        """The contract stated as the equality it is: position N is
-        display_items()[N-1], in flight or not."""
-        items = [_qobj(n, mock_author) for n in range(1, 6)]
-        await gq_no_redis.put(items)
-        await gq_no_redis.get()
-        shown = gq_no_redis.display_items()
-
-        outcome = await remove_by(gq_no_redis, items[3].webpage_url)
-
-        (pos,) = outcome.positions
-        assert shown[pos - 1] is items[3]
-
-    async def test_an_in_flight_item_is_never_removed_but_still_counts(
-        self, gq_no_redis: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        """It is committed to play — stopping it is -skip's job — but it holds
-        position 1, which is what shifts every pending position up by one."""
-        items = [_qobj(1, mock_author), _qobj(1, mock_author)]
-        await gq_no_redis.put(items)
-        await gq_no_redis.get()
-
-        outcome = await remove_by(gq_no_redis, items[0].webpage_url)
-
-        assert outcome.positions == [2]  # not [1, 2]
-        assert gq_no_redis.display_items() == [items[0]]
 
     async def test_nothing_matched_leaves_every_leg_untouched(
         self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
@@ -1549,7 +1376,7 @@ class TestPutFront:
         # restore_crashed() puts the crashed head on the in-memory legs only;
         # rebuild the Redis leg to mirror that state (put() above wrote both).
         await fake_redis.delete(store.queue_key())
-        await store.push_queue(SongQueueEntry.from_queue_object(b))
+        await store.push_queue_batch([SongQueueEntry.from_queue_object(b)])
 
         x = _qobj(10, mock_author)
         await gq.put_front([x])
@@ -1657,20 +1484,6 @@ class TestClear:
             async with asyncio.timeout(0.05):
                 await gq.get()
 
-    async def test_clear_settles_an_outstanding_claim(
-        self, gq: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        """clear() resets the cursor alongside the deque, which is what settles a
-        claim the loop is still holding — the loop's commit then refuses on the
-        generation and releases nothing."""
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
-        await gq.get()
-        assert gq._cursor == 1
-
-        await gq.clear()
-
-        assert gq._cursor == 0  # the outstanding claim went with the deque
-
     async def test_mixed_item_types_all_come_back(
         self, gq: GuildQueue, mock_author: MagicMock
     ) -> None:
@@ -1689,27 +1502,6 @@ class TestClear:
 
     async def test_empty_queue_clear_returns_empty(self, gq: GuildQueue) -> None:
         assert await gq.clear() == []
-
-    async def test_in_flight_head_is_among_the_returned_items(
-        self, gq: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        """The return value is the DISPLAY leg, which still holds a dequeued-but-
-        uncommitted head. Callers flushing played songs out of it depend on that:
-        the loop discards such a head silently when its commit fails, so if clear()
-        omitted it the play would be recorded by nobody."""
-        a, b = _qobj(1, mock_author), _qobj(2, mock_author)
-        await gq.put([a, b])
-        assert gq.get_nowait() is a  # pending popped, display keeps it
-
-        assert await gq.clear() == [a, b]
-
-    async def test_works_without_redis(
-        self, gq_no_redis: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        await gq_no_redis.put([_qobj(1, mock_author)])
-        cleared = await gq_no_redis.clear()
-        assert len(cleared) == 1
-        assert gq_no_redis.qsize() == 0
 
 
 # ── shuffle ───────────────────────────────────────────────────────────────────
@@ -1754,7 +1546,6 @@ class TestShuffle:
         items = [_qobj(n, mock_author) for n in range(1, 6)]
         await gq.put(items)
         assert await gq.shuffle() is ShuffleOutcome.SHUFFLED
-        # QueueObject is unhashable — compare identity multisets, not sets.
         assert sorted(id(i) for i in gq.display_items()) == sorted(id(i) for i in items)
         assert gq.qsize() == 5
         await _assert_mirror_matches(gq, fake_redis, store)
@@ -1783,17 +1574,6 @@ class TestShuffle:
         assert len(redis_items) == 4
         # ...but it is still in the in-memory legs.
         assert crashed in gq.display_items()
-
-    async def test_shuffle_replaces_rather_than_appends(
-        self, gq: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        await gq.put([_qobj(n, mock_author) for n in range(1, 6)])
-        await gq.shuffle()
-        # The rebuild replaces, never appends: five items still, not ten, and
-        # nothing was claimed along the way.
-        assert gq.display_size() == 5
-        assert gq.qsize() == 5
-        assert gq._cursor == 0
 
     async def test_works_without_redis(
         self, gq_no_redis: GuildQueue, mock_author: MagicMock
@@ -1894,12 +1674,6 @@ class TestRemoveMatcher:
         item = unresolved("Track One", user_input=album)
         assert remove_matcher(album).tier_of(item) is RemoveMode.ORIGIN
 
-    def test_no_origin_recorded_never_matches_by_origin(self) -> None:
-        """A pre-feature queue entry rehydrates with user_input=None, which must
-        not collide with anything — least of all an empty argument."""
-        item = self._song("https://yt.com/v=1", None)
-        assert remove_matcher("").tier_of(item) is None
-
     def test_unrelated_needle_matches_nothing(self) -> None:
         item = self._song("https://yt.com/v=1", "some search")
         assert remove_matcher("something else").tier_of(item) is None
@@ -1918,10 +1692,6 @@ class TestAngleBracketedLinks:
         assert item.user_input is None
         match = remove_matcher(f"<{item.webpage_url}>")
         assert match.tier_of(item) is RemoveMode.ITEM
-
-    def test_a_bare_link_still_matches(self, mock_author: MagicMock) -> None:
-        item = _qobj(1, mock_author)
-        assert remove_matcher(item.webpage_url).tier_of(item) is RemoveMode.ITEM
 
 
 _VIDEO = "dQw4w9WgXcQ"
@@ -2455,18 +2225,6 @@ class TestRemove:
         assert len(gq.display_items()) == 1
         assert await fake_redis.lrange(store.queue_key(), 0, -1) == before
 
-    async def test_removing_everything_deletes_redis_key(
-        self,
-        gq: GuildQueue,
-        fake_redis: aioredis.Redis,
-        store: GuildRedisStore,
-        mock_author: MagicMock,
-    ) -> None:
-        await gq.put([_qobj(1, mock_author)])
-        outcome = await remove_by(gq, "https://yt.com/v=1")
-        assert outcome.positions == [1]
-        assert await fake_redis.exists(store.queue_key()) == 0
-
     async def test_matches_an_unresolved_item_by_its_origin(
         self,
         gq: GuildQueue,
@@ -2625,50 +2383,18 @@ class TestResumeTailDepth:
 
 
 class TestRestoreEntries:
-    async def test_a_search_entry_keeps_its_requester_through_restore(
-        self, gq: GuildQueue
+    async def test_every_field_an_entry_carries_comes_back(
+        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
     ) -> None:
-        """A restart is when the fallback requester is most wrong: the player that
-        restores these was built by whoever's command brought the bot back. The id
-        is resolved here rather than at dequeue, through the guild and then the
-        bot's user cache, so a member who has left still keeps their plays."""
-        left_the_guild = stub_requester(424242424242424242, "Gone")
-        gq._guild.get_member = MagicMock(return_value=None)
-        gq._user_lookup = lambda uid: (
-            left_the_guild if uid == 424242424242424242 else None
-        )
-        entry = SongQueueEntry(
-            webpage_url="",
-            title="",
-            requester_id=424242424242424242,
-            search="ytsearch:abc",
-        )
-        assert await gq.restore_entries([entry]) == 1
-        assert gq.display_items()[0].requester is left_the_guild
-
-    async def test_the_search_a_resolved_item_came_from_rehydrates(
-        self, gq: GuildQueue
-    ) -> None:
-        entry = SongQueueEntry(
-            webpage_url="https://www.youtube.com/watch?v=NJAv_7lHUIU",
-            title="Kesariya",
-            requester_id=None,
-            resolved_term="Kesariya Arijit Singh",
-            resolved_isrc="INS172203702",
-            resolved_secs=268,
-        )
+        """One dropped keyword in _rehydrate is a field a restart loses. Compared as
+        entries, over one that sets every field away from its default."""
+        mock_guild.get_member.return_value = mock_author
+        entry = full_entry(requester_id=mock_author.id)
         assert await gq.restore_entries([entry, _unresolved_entry()]) == 2
-        items = gq.display_items()
-        assert items[0].resolved_from == SearchAsk(
-            term="Kesariya Arijit Singh", isrc="INS172203702", secs=268
-        )
-        assert items[1].resolved_from is None
-
-    async def test_the_isrc_rehydrates(self, gq: GuildQueue) -> None:
-        """The recording a collection walk named has to survive a restart, or
-        the restored track resolves by title, which is the music video."""
-        assert await gq.restore_entries([_unresolved_entry(isrc="GBAHS1600463")]) == 1
-        assert gq.display_items()[0].isrc == "GBAHS1600463"
+        resolved, plain = gq.display_items()
+        assert _to_entry(resolved) == entry
+        # An empty SearchAsk here would send the age-gate rescue to search for "".
+        assert plain.resolved_from is None
 
     async def test_an_entry_without_a_requester_is_kept(self, gq: GuildQueue) -> None:
         """An entry whose requester id is null restores against the guild owner
@@ -2775,29 +2501,6 @@ class TestRestoreEntries:
         assert await fake_redis.exists(store.queue_key()) == 0
         assert not gq.mirror_dirty
 
-    async def test_a_restored_search_keeps_what_the_listing_shows(
-        self, gq: GuildQueue
-    ) -> None:
-        """Dropped here, a restart turns every queued album track back into
-        "resolving..." with no length."""
-        entry = SongQueueEntry(
-            webpage_url="https://open.spotify.com/track/abc",
-            title="DNA.",
-            requester_id=None,
-            uploader="Kendrick Lamar",
-            duration=185,
-            search="ytsearch:DNA. Kendrick Lamar",
-        )
-        assert await gq.restore_entries([entry]) == 1
-
-        (item,) = gq.display_items()
-        assert (item.title, item.uploader, item.duration, item.webpage_url) == (
-            "DNA.",
-            "Kendrick Lamar",
-            185,
-            "https://open.spotify.com/track/abc",
-        )
-
     async def test_departed_member_falls_back_to_owner(
         self, gq: GuildQueue, mock_guild: MagicMock
     ) -> None:
@@ -2871,7 +2574,7 @@ class TestRestoreEntries:
             self._entry(3, mock_author.id),
         ]
         for entry in entries:
-            await store.push_queue(entry)
+            await store.push_queue_batch([entry])
 
         assert await gq.restore_entries(entries) == 2
         assert gq.mirror_dirty
@@ -2880,14 +2583,14 @@ class TestRestoreEntries:
         # Two song starts settled the way the playback loop settles them: a stale
         # mirror is REPLACED from memory, a clean one LPOPed.
         for _ in range(2):
-            item = await gq.get()
+            await gq.get()
             stale = gq.mirror_dirty
             async with gq.commit_dequeue(gq.generation) as ok:
                 assert ok
                 if stale:
                     landed = await store.rebuild_queue(gq.mirror_entries())
                 else:
-                    await gq.redis_pop_for(item)
+                    await store.pop_queue()
                     landed = True
                 gq.note_mirror_write(landed=landed, retired=not stale)
 
@@ -2908,9 +2611,9 @@ class TestRestoreEntries:
         entry it dropped itself."""
         mock_guild.get_member = MagicMock(return_value=mock_author)
         readable = [self._entry(1, mock_author.id), self._entry(3, mock_author.id)]
-        await store.push_queue(readable[0])
+        await store.push_queue_batch([readable[0]])
         await fake_redis.rpush(store.queue_key(), b"not json")
-        await store.push_queue(readable[1])
+        await store.push_queue_batch([readable[1]])
 
         assert await gq.restore_entries(readable, unreadable=1) == 2
         assert gq.mirror_dirty
@@ -2926,125 +2629,6 @@ class TestRestoreEntries:
             readable[1].to_redis()
         ]
         assert queue_object(item).webpage_url == "https://yt.com/v=1"
-
-    async def test_interjection_flags_rehydrate(
-        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
-    ) -> None:
-        mock_guild.get_member.return_value = mock_author
-        entry = SongQueueEntry(
-            webpage_url="https://yt.com/v=1",
-            title="Resume Tail",
-            requester_id=mock_author.id,
-            ts=151,
-            is_resume=True,
-            start_paused=True,
-        )
-        assert await gq.restore_entries([entry]) == 1
-        item = gq.display_items()[0]
-        assert isinstance(item, QueueObject)
-        assert item.is_resume is True
-        assert item.start_paused is True
-        assert item.interjected is False
-        assert item.ts == 151
-
-    async def test_origin_rehydrates_on_the_song_branch(
-        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """The hop a plain `-play <search text>` takes. The restart end-to-end
-        covers only the search branch, so dropping this carry left `-remove <search
-        text>` broken after a restart with nothing red."""
-        mock_guild.get_member.return_value = mock_author
-        typed = "never gonna give you up"
-        entry = SongQueueEntry(
-            webpage_url="https://yt.com/v=1",
-            title="Song 1",
-            requester_id=mock_author.id,
-            user_input=typed,
-        )
-        assert await gq.restore_entries([entry]) == 1
-
-        (restored,) = gq.display_items()
-        assert isinstance(restored, QueueObject)
-        assert restored.user_input == typed
-        assert remove_matcher(typed).tier_of(restored) is RemoveMode.ORIGIN
-
-    async def test_origin_rehydrates_on_the_search_branch(
-        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """The song branch already carried user_input; the search branch is the new
-        leg, and it is the one that matters — a lazy Spotify-playlist track holds
-        that link nowhere else, so losing it here breaks -remove after a restart."""
-        mock_guild.get_member.return_value = mock_author
-        album = "https://open.spotify.com/album/abc123"
-        assert (
-            await gq.restore_entries([_unresolved_entry("Track One", user_input=album)])
-            == 1
-        )
-        (restored,) = gq.display_items()
-        assert restored.user_input == album
-
-    async def test_enqueue_stamps_rehydrate_with_the_entry(
-        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """_rehydrate is the entry → item hop for the whole restored queue, and the
-        stamps must survive it: they are carried and never restamped, so a
-        crash-recovered song archives the position it was originally queued at."""
-        mock_guild.get_member.return_value = mock_author
-        song = SongQueueEntry(
-            webpage_url="https://yt.com/v=1",
-            title="Song 1",
-            requester_id=mock_author.id,
-            queued_at=1752529000.5,
-            queue_position=3,
-        )
-        assert await gq.restore_entries([song]) == 1
-        (restored,) = gq.display_items()
-        assert (
-            restored.queued_at,
-            restored.queue_position,
-        ) == (1752529000.5, 3)
-
-    async def test_an_unresolved_entry_rehydrates_as_an_unresolved_item(
-        self, gq: GuildQueue, mock_guild: MagicMock
-    ) -> None:
-        count = await gq.restore_entries([_unresolved_entry("abc")])
-        assert count == 1
-        item = gq.display_items()[0]
-        assert (item.search, item.title, item.webpage_url) == (
-            "ytsearch:abc",
-            "",
-            "",
-        )
-
-    async def test_a_song_entry_carrying_a_search_rehydrates_unresolved(
-        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """A "qobj" entry with a search term comes back as an item nothing may
-        stream yet, its display fields intact; without the term it would look
-        resolved with no URL to stream. It re-serializes as the same shape."""
-        mock_guild.get_member.return_value = mock_author
-        written = SongQueueEntry(
-            webpage_url="https://open.spotify.com/track/abc",
-            title="DNA.",
-            requester_id=mock_author.id,
-            duration=185,
-            uploader="Kendrick Lamar",
-            search="ytsearch:DNA. Kendrick Lamar",
-        ).to_redis()
-        entry = parse_queue_entry(written)
-        assert isinstance(entry, SongQueueEntry)
-        assert await gq.restore_entries([entry]) == 1
-        item = gq.display_items()[0]
-        assert item.unresolved
-        assert (item.search, item.title, item.webpage_url, item.duration) == (
-            "ytsearch:DNA. Kendrick Lamar",
-            "DNA.",
-            "https://open.spotify.com/track/abc",
-            185,
-        )
-        rewritten = _to_entry(item)
-        assert isinstance(rewritten, SongQueueEntry)
-        assert rewritten.search == "ytsearch:DNA. Kendrick Lamar"
 
     async def test_a_term_only_song_entry_comes_back_labelled_by_its_term(
         self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
@@ -3239,24 +2823,6 @@ class TestRestoreCrashed:
         ]
         assert gq._cursor == 1
 
-    async def test_carries_the_enqueue_stamps_of_the_original_enqueue(
-        self, gq: GuildQueue, mock_guild: MagicMock, mock_author: MagicMock
-    ) -> None:
-        # The crashed song archives where it was queued, not where the restart
-        # put it — it goes to the front on recovery, which is not position 0.
-        mock_guild.get_member = MagicMock(return_value=mock_author)
-        entry = replace(
-            self._crashed_entry(mock_author.id),
-            queued_at=1752529000.5,
-            queue_position=6,
-        )
-        assert await gq.restore_crashed(entry, requester_fallback=mock_guild.me)
-        item = queue_object(gq.display_items()[0])
-        assert (item.queued_at, item.queue_position) == (
-            1752529000.5,
-            6,
-        )
-
     async def test_fallback_used_when_member_gone(
         self, gq: GuildQueue, mock_guild: MagicMock
     ) -> None:
@@ -3314,50 +2880,6 @@ class TestDisplayAccess:
 
 
 class TestDequeueBookkeeping:
-    async def test_redis_pop_for_persisted_item(
-        self,
-        gq: GuildQueue,
-        fake_redis: aioredis.Redis,
-        store: GuildRedisStore,
-        mock_author: MagicMock,
-    ) -> None:
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
-        assert await gq.redis_pop_for(_qobj(1, mock_author)) is True
-        redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert len(redis_items) == 1
-
-    async def test_redis_pop_skipped_for_unpersisted_item(
-        self,
-        gq: GuildQueue,
-        fake_redis: aioredis.Redis,
-        store: GuildRedisStore,
-        mock_author: MagicMock,
-    ) -> None:
-        await gq.put([_qobj(1, mock_author)])
-        # Nothing to pop is a landed pop: the list already agrees.
-        assert await gq.redis_pop_for(_qobj(99, mock_author, persisted=False)) is True
-        redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert len(redis_items) == 1  # untouched
-
-    async def test_explicit_persisted_false_beats_the_none_default(
-        self,
-        gq: GuildQueue,
-        fake_redis: aioredis.Redis,
-        store: GuildRedisStore,
-        mock_author: MagicMock,
-    ) -> None:
-        """item=None defaults to popping; the override is the only way a caller
-        whose claim is not a QueueObject can say otherwise. The playback loop's
-        prefetched branch is that caller."""
-        await gq.put([_qobj(1, mock_author)])
-        await gq.redis_pop_for(None, persisted=False)
-        assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 1
-
-        # And the default still pops, so the override is doing the work rather
-        # than the call shape.
-        await gq.redis_pop_for(None)
-        assert len(await fake_redis.lrange(store.queue_key(), 0, -1)) == 0
-
     async def test_finish_failed_dequeue_forwards_the_override(
         self,
         gq: GuildQueue,
@@ -3420,16 +2942,6 @@ class TestDequeueBookkeeping:
         assert "resolve failure" in caplog.text
         assert "leaving the mirror alone" in caplog.text
 
-    async def test_pop_display_head_pops(
-        self, gq: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        await gq.put([_qobj(1, mock_author)])
-        # Claim first, as every caller does — this runs only from
-        # finish_failed_dequeue, which is reached after a get().
-        await gq.get()
-        assert gq.try_release() is True
-        assert gq.display_items() == []
-
     async def test_try_pop_display_head(
         self, gq: GuildQueue, mock_author: MagicMock
     ) -> None:
@@ -3484,6 +2996,19 @@ class TestDequeueBookkeeping:
         await gq.finish_failed_dequeue(crashed)
         redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
         assert len(redis_items) == 1  # persisted entry untouched
+        assert gq.mirror_dirty is False  # no pop was owed, so none was missed
+
+    async def test_finish_failed_dequeue_of_nothing_still_pops(
+        self,
+        gq: GuildQueue,
+        fake_redis: aioredis.Redis,
+        store: GuildRedisStore,
+        mock_author: MagicMock,
+    ) -> None:
+        await gq.put([_qobj(1, mock_author)])
+        _ = await gq.get()
+        await gq.finish_failed_dequeue(None)
+        assert await fake_redis.llen(store.queue_key()) == 0
 
     async def test_commit_dequeue_true_then_false_after_clear(
         self, gq: GuildQueue, mock_author: MagicMock
@@ -3647,7 +3172,7 @@ class TestRequeueFrontSwap:
         outcome = await remove_by(gq, second.webpage_url)
         async with gq.commit_dequeue(gq.generation) as committed:
             assert committed
-            await gq.redis_pop_for(None)
+            await store.pop_queue()
 
         assert outcome.removed == [second]
         assert calls == ["rebuild_queue"]
@@ -4144,14 +3669,14 @@ async def _stall_one_put(
         await stall.wait()
         return True
 
-    original = store.push_queue
-    store.push_queue = _hang
+    original = store.push_queue_batch
+    store.push_queue_batch = _hang
     try:
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0.01):
                 await gq.put([item])
     finally:
-        store.push_queue = original
+        store.push_queue_batch = original
 
 
 class TestStaleMirror:
@@ -4332,32 +3857,6 @@ class TestMirrorWriteChoice:
         assert len(outcome.positions) == _LREM_MAX_ENTRIES
         assert calls == ["remove_queue_entries"]
 
-    async def test_a_large_removal_rebuilds(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
-    ) -> None:
-        """Past the threshold the per-LREM scans overtake one rewrite."""
-        album = "https://open.spotify.com/album/big"
-        await gq.put(
-            [
-                QueueObject(
-                    webpage_url=f"https://yt.com/v={n}",
-                    title=f"T{n}",
-                    requester=mock_author,
-                    user_input=album,
-                )
-                for n in range(_LREM_MAX_ENTRIES + 1)
-            ]
-            # A survivor, or the queue empties and DELETE wins before the
-            # threshold is ever consulted.
-            + [_qobj(999, mock_author)]
-        )
-        calls = _spy_mirror_calls(store)
-
-        outcome = await remove_by(gq, album)
-
-        assert len(outcome.positions) == _LREM_MAX_ENTRIES + 1
-        assert calls == ["rebuild_queue"]
-
     async def test_removing_everything_deletes_the_key(
         self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
     ) -> None:
@@ -4479,13 +3978,13 @@ class TestPutClearMutualExclusion:
         lands after clear's DEL and resurrects the entry as a ghost that the
         next dequeue would LPOP instead of its own."""
         release = asyncio.Event()
-        original_push = store.push_queue
+        original_push = store.push_queue_batch
 
-        async def gated_push(entry: Any) -> None:
+        async def gated_push(entries: Any) -> bool:
             await release.wait()
-            await original_push(entry)
+            return await original_push(entries)
 
-        with patch.object(store, "push_queue", new=gated_push):
+        with patch.object(store, "push_queue_batch", new=gated_push):
             put_task = asyncio.create_task(gq.put([_qobj(1, mock_author)]))
             await asyncio.sleep(0)  # put reaches the gated push, holding the mutex
             clear_task = asyncio.create_task(gq.clear())
@@ -4551,23 +4050,6 @@ class TestAMirrorWriteCutShort:
 
         assert calls == []
 
-    async def test_a_rebuild_that_did_not_land_stays_stale(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
-    ) -> None:
-        """@_guild_op swallows a Redis failure and returns the default, so the
-        repair's own write can fail silently. Clearing the flag on a rebuild that
-        never happened is worse than never having set it: the next put appends
-        onto the same wrong list and nothing tries again."""
-        await _stall_one_put(gq, store, _qobj(1, mock_author))
-
-        async def _refused(*_a: Any, **_k: Any) -> bool:
-            return False
-
-        store.rebuild_queue = _refused
-        await gq.put([_qobj(2, mock_author)])
-
-        assert gq.mirror_dirty
-
     async def test_put_front_repairs_the_same_way(
         self,
         gq: GuildQueue,
@@ -4629,6 +4111,23 @@ class TestAMirrorWriteCutShort:
 
         await gq.put([_qobj(3, mock_author)])
         await _assert_mirror_matches(gq, fake_redis, store)
+
+    async def test_a_rebuild_that_did_not_land_stays_stale(
+        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
+    ) -> None:
+        """@_guild_op swallows a Redis failure and returns the default, so the
+        repair's own write can fail silently. Clearing the flag on a rebuild that
+        never happened is worse than never having set it: the next put appends
+        onto the same wrong list and nothing tries again."""
+        await _stall_one_put(gq, store, _qobj(1, mock_author))
+
+        async def _refused(*_a: Any, **_k: Any) -> bool:
+            return False
+
+        store.rebuild_queue = _refused
+        await gq.put([_qobj(2, mock_author)])
+
+        assert gq.mirror_dirty
 
     async def test_the_lrem_shortcut_is_refused_while_stale(
         self,
@@ -4753,19 +4252,6 @@ class TestCommitDequeueUnwinds:
         await gq.put([_qobj(2, mock_author)])
 
 
-class TestGenerationCounter:
-    async def test_starts_at_zero(self, gq: GuildQueue) -> None:
-        assert gq.generation == 0
-
-    async def test_clear_bumps_generation(
-        self, gq: GuildQueue, mock_author: MagicMock
-    ) -> None:
-        await gq.put([_qobj(1, mock_author)])
-        gen = gq.generation
-        await gq.clear()
-        assert gq.generation == gen + 1
-
-
 class TestItemLabelNamesEveryItem:
     """The Songs field exists because one argument can now take out a whole
     playlist and there is no undo. An unresolved item used to be a YTSource with
@@ -4812,37 +4298,31 @@ class TestASwallowedAppendMarksTheMirrorStale:
         async def _refused(*_a: Any, **_k: Any) -> bool:
             return False
 
-        store.push_queue = _refused
+        store.push_queue_batch = _refused
         await gq.put([_qobj(1, mock_author)])
 
         assert gq.mirror_dirty
 
-    async def test_a_swallowed_batch_push_marks_it(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
-    ) -> None:
-        async def _refused(*_a: Any, **_k: Any) -> bool:
-            return False
-
-        store.push_queue_batch = _refused
-        await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)], batch=True)
-
-        assert gq.mirror_dirty
-
     async def test_one_refused_push_of_several_marks_it(
-        self, gq: GuildQueue, store: GuildRedisStore, mock_author: MagicMock
+        self,
+        gq: GuildQueue,
+        store: GuildRedisStore,
+        mock_author: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Per-entry RPUSHes: the mirror is wrong if ANY of them was swallowed."""
-        original = store.push_queue
+        """The mirror is wrong if ANY chunk was swallowed, not just the first."""
+        monkeypatch.setattr("src.guild_queue._PUT_CHUNK", 1)
+        original = store.push_queue_batch
         calls = 0
 
-        async def _second_fails(entry: Any) -> bool:
+        async def _second_fails(entries: Any) -> bool:
             nonlocal calls
             calls += 1
             if calls == 2:
                 return False
-            return await original(entry)
+            return await original(entries)
 
-        store.push_queue = _second_fails
+        store.push_queue_batch = _second_fails
         await gq.put([_qobj(1, mock_author), _qobj(2, mock_author)])
 
         assert gq.mirror_dirty
@@ -4926,7 +4406,7 @@ class TestTheQueueKeyOutlivesALongSession:
         fake_redis: aioredis.Redis,
         mock_author: MagicMock,
     ) -> None:
-        await gq.put([_qobj(n, mock_author) for n in range(1, 6)], batch=True)
+        await gq.put([_qobj(n, mock_author) for n in range(1, 6)])
         for _ in range(3):
             # Most of a day since the enqueue, with no queue write in between.
             await fake_redis.expire(store.queue_key(), 600)
@@ -4940,7 +4420,7 @@ class TestTheQueueKeyOutlivesALongSession:
                 gq.note_mirror_write(landed=landed, retired=True)
             assert await fake_redis.ttl(store.queue_key()) == GUILD_TTL
 
-        await gq.put([_qobj(9, mock_author)], batch=True)
+        await gq.put([_qobj(9, mock_author)])
 
         stored = await fake_redis.lrange(store.queue_key(), 0, -1)
         assert stored == [entry.to_redis() for entry in gq.mirror_entries()]

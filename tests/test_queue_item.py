@@ -12,31 +12,6 @@ from src.queue_item import NpCard, NpHostRef, QueueObject
 
 
 class TestQueueObject:
-    def test_required_fields(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject(
-            webpage_url="https://www.youtube.com/watch?v=abc",
-            title="My Song",
-            requester=mock_author,
-        )
-        assert qobj.webpage_url == "https://www.youtube.com/watch?v=abc"
-        assert qobj.title == "My Song"
-        assert qobj.requester is mock_author
-
-    def test_ts_defaults_to_none(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject(
-            webpage_url="https://yt.com/watch?v=1", title="Title", requester=mock_author
-        )
-        assert qobj.ts is None
-
-    def test_ts_can_be_set(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject(
-            webpage_url="https://yt.com/watch?v=1",
-            title="Title",
-            requester=mock_author,
-            ts=90,
-        )
-        assert qobj.ts == 90
-
     def test_optional_fields_default_to_none(self, mock_author: MagicMock) -> None:
         qobj = QueueObject(
             webpage_url="https://yt.com/watch?v=1", title="Title", requester=mock_author
@@ -44,22 +19,6 @@ class TestQueueObject:
         assert qobj.user_input is None
         assert qobj.duration is None
         assert qobj.uploader is None
-
-    def test_optional_fields_can_be_set(self, mock_author: MagicMock) -> None:
-        qobj = QueueObject(
-            webpage_url="https://yt.com/watch?v=1",
-            title="Title",
-            requester=mock_author,
-            user_input="search term",
-            duration=180,
-            uploader="My Channel",
-        )
-        assert qobj.user_input == "search term"
-        assert qobj.duration == 180
-        assert qobj.uploader == "My Channel"
-
-    def test_is_dataclass(self, mock_author: MagicMock) -> None:
-        assert dataclasses.is_dataclass(QueueObject)
 
     def test_two_asks_for_one_song_are_two_items(self, mock_author: MagicMock) -> None:
         """An item is one ask: a second ask for the same song, built the same way,

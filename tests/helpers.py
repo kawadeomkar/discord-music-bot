@@ -18,7 +18,7 @@ from discord.ext import commands
 from discord.utils import MISSING as _DISCORD_MISSING
 
 from src.guild_queue import GuildQueue, RemoveMode, RemoveOutcome, remove_matcher
-from src.guild_state import GuildConfig
+from src.guild_state import GuildConfig, SongQueueEntry
 from src.queue_item import QueueObject
 from src.redis_client import GuildRedisStore, iter_guild_configs
 from src.settings import GuildSettings
@@ -525,3 +525,41 @@ async def player_remove(
 def members(cls: type) -> set[str]:
     """The values of a constants class's UPPER_CASE attributes."""
     return {v for k, v in vars(cls).items() if k.isupper()}
+
+
+def full_entry(**overrides: Any) -> SongQueueEntry:
+    """A queue entry with every field away from its default, so an equality test
+    over it catches any one field a copy or a restore drops."""
+    entry = SongQueueEntry(
+        webpage_url="https://open.spotify.com/track/abc",
+        title="DNA.",
+        requester_id=42,
+        ts=151,
+        user_input="https://open.spotify.com/album/xyz",
+        duration=185,
+        uploader="Kendrick Lamar",
+        thumbnail="https://i.example/t.jpg",
+        persisted=False,
+        interjected=True,
+        is_resume=True,
+        start_paused=True,
+        queued_at=1752529000.5,
+        queue_position=3,
+        query_source="spotify",
+        source_id="abc",
+        collection_id="xyz",
+        played_at=1752529100.5,
+        np_message_id=11,
+        np_channel_id=12,
+        np_dedicated=True,
+        search="ytsearch:DNA. Kendrick Lamar",
+        isrc="USUM71703085",
+        resolved_term="DNA. Kendrick Lamar",
+        resolved_isrc="USUM71703085",
+        resolved_secs=186,
+    )
+    unset = [
+        f.name for f in dataclasses.fields(entry) if getattr(entry, f.name) == f.default
+    ]
+    assert not unset, "a new entry field needs a value here"
+    return replace(entry, **overrides)

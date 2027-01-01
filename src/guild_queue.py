@@ -311,18 +311,8 @@ def remove_matcher(
     folded = _normalize(collapsed)
     if not is_link(link):
         return RemoveNeedle(text=collapsed.strip("<>"), folded=folded)
-    if target is not None:
-        collection_id = target.collection_id
-        return RemoveNeedle(
-            text=link,
-            folded=folded,
-            source_id=target.source_id,
-            collection_id=collection_id,
-            kind=_needle_kind(target),
-            noun=_collection_noun(target, collection_id),
-        )
     try:
-        source = parse_input(link)
+        source = target if target is not None else parse_input(link)
     except UnsupportedSpotifyLinkError:
         # A Spotify link the parser will not use names nothing, but its text is
         # still what someone typed: ORIGIN, and the literal leg, remain.
@@ -387,7 +377,7 @@ def is_persisted(item: Optional[QueueObject]) -> bool:
     """True when the item has a matching entry on the Redis list — its dequeue
     must be mirrored with an LPOP, and rebuilds may write it back. Only the
     crash-recovered "current song" is persisted=False (its LPOP committed in the
-    run that crashed). None counts as persisted — see redis_pop_for."""
+    run that crashed). None, a claim with no item to ask, counts as persisted."""
     return item.persisted if item is not None else True
 
 
@@ -569,13 +559,11 @@ class GuildQueue:
     async def put(
         self,
         items: Sequence[QueueObject],
-        *,
-        batch: bool = False,
     ) -> list[QueueObject]:
         """Enqueue on the deque, then the mirror, under the bulk-mutation mutex:
         a clear()/shuffle() interleaving while the pushes suspend would rebuild
         the mirror before they land, leaving ghosts the next dequeue LPOPs.
-        batch=True pushes _PUT_CHUNK entries per round trip (bulk playlist)."""
+        _PUT_CHUNK entries go per round trip."""
         async with self._mutex:
             queued = list(items)
             self._items.extend(queued)
@@ -585,30 +573,24 @@ class GuildQueue:
             if self._mirror_dirty:
                 # Repair, not append: an RPUSH onto a list of the wrong shape
                 # preserves the difference. The rebuild IS this put's mirror write.
-                await self._write_mirror(self._items)
+                await self._write_mirror()
                 return queued
             # A persisted=False entry written here would never be LPOPed at its
-            # dequeue (redis_pop_for skips them), leaving the mirror an entry ahead.
+            # dequeue (finish_failed_dequeue skips them), leaving the mirror an
+            # entry ahead.
             persisted = [item for item in queued if is_persisted(item)]
             if not persisted:
                 return queued
+            landed = True
             with self._mirror_write():
-                if batch:
-                    # In chunks, each its own round trip, under the one mutex hold:
-                    # a failed chunk stops the rest and marks the mirror for rebuild.
-                    landed = True
-                    for start in range(0, len(persisted), _PUT_CHUNK):
-                        chunk = persisted[start : start + _PUT_CHUNK]
-                        entries = [_to_entry(item) for item in chunk]
-                        if not await self._store.push_queue_batch(entries):
-                            landed = False
-                            break
-                else:
-                    entries = [_to_entry(item) for item in persisted]
-                    landed = True
-                    for entry in entries:
-                        if not await self._store.push_queue(entry):
-                            landed = False
+                # In chunks, each its own round trip, under the one mutex hold: a
+                # failed chunk stops the rest and marks the mirror for rebuild.
+                for start in range(0, len(persisted), _PUT_CHUNK):
+                    chunk = persisted[start : start + _PUT_CHUNK]
+                    entries = [_to_entry(item) for item in chunk]
+                    if not await self._store.push_queue_batch(entries):
+                        landed = False
+                        break
             # A swallowed RPUSH is the common way this mirror goes short: the context
             # manager above sees only a cancellation, so the flag rides the return.
             self._mirror_dirty = not landed
@@ -638,7 +620,7 @@ class GuildQueue:
             self._sync_wake()
 
             if self._cursor or self._mirror_dirty:
-                await self._write_mirror(self._items, unpark=unpark)
+                await self._write_mirror(unpark=unpark)
             elif self._store is not None:
                 # An LPUSH of just the new items, not a replacement — so not
                 # _write_mirror's job. Only with no in-flight head.
@@ -676,7 +658,7 @@ class GuildQueue:
             self._sync_wake()
             # An emptied deque means DELETE in _write_mirror, which also records
             # whether the write landed.
-            await self._write_mirror(self._items)
+            await self._write_mirror()
         return cleared_items
 
     async def shuffle(self) -> ShuffleOutcome:
@@ -698,7 +680,7 @@ class GuildQueue:
             # DELETE when nothing persisted survives: it heals a mirror
             # holding entries memory no longer has.
             if tail:
-                await self._write_mirror(self._items)
+                await self._write_mirror()
 
         return ShuffleOutcome.SHUFFLED
 
@@ -754,20 +736,13 @@ class GuildQueue:
                 else 0
             )
 
-            if not picked:
-                return RemoveOutcome(
-                    removed=[],
-                    positions=[],
-                    mode=None,
-                    blocked="claimed" if blocked else None,
-                    collection_left=collection_left,
-                )
-            await self._remove_picked(picked, kept)
+            if picked:
+                await self._remove_picked(picked, kept)
 
         return RemoveOutcome(
             removed=[item for _, item in picked],
             positions=[pos for pos, _ in picked],
-            mode=tier,
+            mode=tier if picked else None,
             blocked="claimed" if blocked else None,
             collection_left=collection_left,
         )
@@ -806,7 +781,13 @@ class GuildQueue:
                 if pos in wanted and pos > self._cursor
             ]
             if picked:
-                await self._remove_picked(picked)
+                dropped = {pos for pos, _ in picked}
+                kept = [
+                    item
+                    for pos, item in enumerate(self._items, start=1)
+                    if pos not in dropped
+                ]
+                await self._remove_picked(picked, kept)
         return RemoveOutcome(
             removed=[item for _, item in picked],
             positions=[pos for pos, _ in picked],
@@ -817,26 +798,15 @@ class GuildQueue:
     async def _remove_picked(
         self,
         picked: Sequence[tuple[int, QueueObject]],
-        kept: Optional[Sequence[QueueObject]] = None,
+        kept: Sequence[QueueObject],
     ) -> None:
         """Take these (position, item) pairs, all pending, out of the deque and the
-        mirror, inside the caller's mutex hold.
-
-        `kept` is the survivors in order, for a caller that already walked the deque
-        to choose `picked`: at 10,000 items the walk IS the cost, and walking twice
-        holds the event loop for twice as long under the mutex."""
+        mirror, inside the caller's mutex hold. `kept` is the survivors in order."""
         removed = [item for _, item in picked]
-        if kept is None:
-            dropped = {pos for pos, _ in picked}
-            kept = [
-                item
-                for pos, item in enumerate(self._items, start=1)
-                if pos not in dropped
-            ]
         self._items = deque(kept)
         self._sync_wake()  # cursor unchanged — nothing before it can move
         try:
-            await self._write_mirror(self._items, removed=removed)
+            await self._write_mirror(removed=removed)
         finally:
             # After the write, which LREMs by these records.
             for item in removed:
@@ -982,8 +952,8 @@ class GuildQueue:
         mutex spans the settle and the LPOP so a bulk mutation cannot rebuild the
         mirror between them. The LPOP is GATED on the settle: nothing claimed
         means a clear() already retired this item, so the mirror holds only what
-        was queued afterwards. `persisted` overrides what `item` says about
-        itself — see redis_pop_for.
+        was queued afterwards, and a claim that was never on the list
+        (persisted=False) owes no LPOP: one would delete an unrelated song.
 
         A cancel while waiting for the mutex gives the claim back, as a cancelled
         prefetch does: neither leg has moved, and the canceller (-remove, a front
@@ -1001,11 +971,14 @@ class GuildQueue:
                     "leaving the mirror alone"
                 )
                 return
-            with self._mirror_write():
-                landed = await self.redis_pop_for(item, persisted=persisted)
-            # Never cleared here: an LPOP that lands on a stale list leaves it stale.
-            if not landed:
-                self._mirror_dirty = True
+            if persisted is None:
+                persisted = is_persisted(item)
+            if persisted and self._store is not None:
+                with self._mirror_write():
+                    landed = await self._store.pop_queue()
+                # Never cleared here: an LPOP landing on a stale list leaves it stale.
+                if not landed:
+                    self._mirror_dirty = True
         finally:
             self._mutex.release()
 
@@ -1056,33 +1029,16 @@ class GuildQueue:
         self._mirror_written = [s for s in self._items if is_persisted(s)]
         return [_to_entry(s) for s in self._mirror_written]
 
-    async def redis_pop_for(
-        self, item: Optional[QueueObject], *, persisted: Optional[bool] = None
-    ) -> bool:
-        """Mirror one in-memory dequeue to Redis via LPOP — unless the entry was
-        never on the list (persisted=False), where an LPOP would delete an
-        unrelated, still-queued song. `persisted` is for the playback loop, which
-        settles a claim it took as a prefetched YTDL; that claim can be
-        unpersisted (a cold-start -play front-inserts ahead of a crash-recovered
-        head, so the prefetch takes that head) and item=None defaults to popping.
-        Reports whether the list agrees afterwards: nothing to pop is a landed pop."""
-        if persisted is None:
-            persisted = is_persisted(item)
-        if self._store is not None and persisted:
-            return await self._store.pop_queue()
-        return True
-
     # ── Internal ──────────────────────────────────────────────────────────────
 
     async def _write_mirror(
         self,
-        items: Sequence[QueueObject],
         *,
         removed: Sequence[QueueObject] = (),
         unpark: bool = False,
     ) -> None:
-        """Bring the Redis mirror in line with `items` (the persisted subset, in
-        order) by DELETE, LREM or rebuild. Empty means DELETE, not skip, or the
+        """Bring the Redis mirror in line with the deque (the persisted subset,
+        in order) by DELETE, LREM or rebuild. Empty means DELETE, not skip, or the
         old list survives for the next restore. persisted=False items are never
         written in.
 
@@ -1101,7 +1057,7 @@ class GuildQueue:
         leaves the park."""
         if self._store is None:
             return
-        survivors = sum(1 for s in items if is_persisted(s))
+        survivors = sum(1 for s in self._items if is_persisted(s))
         if not survivors:
             with self._mirror_write():
                 landed = await self._store.delete_queue()
@@ -1127,7 +1083,7 @@ class GuildQueue:
                     f"queue mirror diverged from memory in guild {self._guild.id}; "
                     "rebuilding instead of removing"
                 )
-        written = [s for s in items if is_persisted(s)]
+        written = [s for s in self._items if is_persisted(s)]
         with self._mirror_write():
             landed = await self._store.rebuild_queue(
                 [_to_entry(s) for s in written], unpark=unpark

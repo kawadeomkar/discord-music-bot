@@ -7,7 +7,7 @@ card are different shapes. See docs/ARCHITECTURE.md#queue-rows.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Final, Optional, Union
 
 import discord
@@ -29,24 +29,10 @@ ROWS_BUDGET = 3400
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EtaWalk:
     """Accumulator for the queue's ETA walk; `now` is invariant across a walk and
-    passed alongside. Frozen: advancing is `replace()` + rebind."""
+    passed alongside. Frozen: advance_walk() builds the next one."""
 
     cumulative_secs: int
     uncertain: bool
-
-    def advance(self, remaining: Optional[int]) -> EtaWalk:
-        """The next walk state after an item whose remaining time is `remaining`,
-        or None when its duration is unknown."""
-        if remaining is None:
-            return replace(self, uncertain=True)
-        return replace(self, cumulative_secs=self.cumulative_secs + remaining)
-
-    def advance_estimate(self, secs: int) -> EtaWalk:
-        """The next state after an item whose length is someone else's figure: the
-        seconds count, and every time after it is approximate."""
-        return replace(
-            self, cumulative_secs=self.cumulative_secs + secs, uncertain=True
-        )
 
 
 def fmt_total_duration(secs: int) -> str:
@@ -97,34 +83,28 @@ def remaining_secs(item: QueueObject) -> Optional[int]:
     return item.duration
 
 
+def _countable_secs(item: QueueObject) -> Optional[int]:
+    """The seconds `item` adds to a total: a search's length is an estimate."""
+    return item.duration if item.unresolved else remaining_secs(item)
+
+
 def advance_walk(walk: EtaWalk, item: QueueObject) -> EtaWalk:
     """The walk after `item` has played. An unresolved search counts the length it
     carries, which is Spotify's and not the YouTube match's, as an estimate."""
-    if not item.unresolved:
-        return walk.advance(remaining_secs(item))
-    if item.duration is not None:
-        return walk.advance_estimate(item.duration)
-    return walk.advance(None)
+    secs = _countable_secs(item)
+    return EtaWalk(
+        cumulative_secs=walk.cumulative_secs + (secs or 0),
+        uncertain=walk.uncertain or item.unresolved or secs is None,
+    )
 
 
 def queue_runtime(items: Sequence[QueueObject]) -> tuple[int, bool]:
     """Total remaining playtime of queued items, and whether the total is
     approximate — set when a duration is unknown, and when one is Spotify's
     estimate rather than the played track's. Either way it renders with a "~"."""
-    total_secs = 0
-    partial = False
-    for item in items:
-        if not item.unresolved:
-            remaining = remaining_secs(item)
-        else:
-            # A search's length is an estimate: it counts, and the total says so.
-            remaining = item.duration
-            partial = True
-        if remaining is not None:
-            total_secs += remaining
-        else:
-            partial = True
-    return total_secs, partial
+    secs = [_countable_secs(item) for item in items]
+    partial = None in secs or any(item.unresolved for item in items)
+    return sum(s or 0 for s in secs), partial
 
 
 def queue_row(
@@ -176,18 +156,17 @@ def queue_rows(
     now: float,
     walk: EtaWalk,
     byline: bool = True,
-    limit: int = ROW_LIMIT,
     budget: int = ROWS_BUDGET,
 ) -> str:
     """The first rows of `items`, numbered from `first_index`, chaining the ETA
-    walk from `walk`, then "... and N more" for the rest. Bounded by `limit` rows
+    walk from `walk`, then "... and N more" for the rest. Bounded by ROW_LIMIT rows
     AND by `budget` characters, so a listing of long titles ends early rather
     than overflowing the description. Two-line rows are set apart by a blank
     line, one-line rows are not. "" for no items."""
     gap = "\n\n" if byline else "\n"
     rows: list[str] = []
     used = 0
-    for offset, item in enumerate(items[:limit]):
+    for offset, item in enumerate(items[:ROW_LIMIT]):
         row = queue_row(item, first_index + offset, now=now, walk=walk, byline=byline)
         # The gap only exists between rows, so the first is charged for none: `used`
         # is exactly what join() will return.

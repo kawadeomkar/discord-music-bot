@@ -906,22 +906,11 @@ class GuildRedisStore:
     # mirror stale; the rebuilds restate the whole list, so they keep the retry.
 
     @_guild_op(default=False)
-    async def push_queue(self, entry: SongQueueEntry) -> bool:
-        """RPUSH one queue entry and refresh TTL on all guild keys. Reports whether
-        it landed: the failure is swallowed here, and the caller has no other way to
-        learn its mirror is now short of the deque."""
-        pipe = self.redis.pipeline()
-        pipe.rpush(self.queue_key(), entry.to_redis())
-        self._pipe_expire_all(pipe)
-        with send_once():
-            await pipe.execute()
-        return True
-
-    @_guild_op(default=False)
     async def push_queue_batch(self, entries: Sequence[SongQueueEntry]) -> bool:
         """RPUSH all entries in one round-trip and refresh TTL on all guild keys.
-        Reports whether it landed, like push_queue; nothing to write is a landed
-        write, since the mirror already agrees with the deque."""
+        Reports whether it landed: the failure is swallowed here, and the caller has
+        no other way to learn its mirror is now short of the deque. Nothing to write
+        is a landed write, since the mirror already agrees."""
         if not entries:
             return True
         pipe = self.redis.pipeline()
@@ -954,7 +943,7 @@ class GuildRedisStore:
 
     @_guild_op(default=False)
     async def pop_queue(self) -> bool:
-        """LPOP the queue head. Reports whether it landed, like push_queue: a
+        """LPOP the queue head. Reports whether it landed, like push_queue_batch: a
         swallowed failure leaves the list one entry ahead of memory, and the
         False is what lets finish_failed_dequeue mark the mirror stale."""
         # At-most-once: LPOP has no ack, so a crash after this loses the song
