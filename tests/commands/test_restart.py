@@ -620,6 +620,7 @@ class TestRestartCurrent:
             getattr(accumulated, name) != defaults[name] for name in _RESTART_RESETS
         ), "the fixture must set every reset field off its default"
         give_queue_object(live_song, accumulated)
+        live_song.start_offset = 120
         music_player.current_song = live_song
 
         await restart_now()

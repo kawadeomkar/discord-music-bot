@@ -102,13 +102,8 @@ async def restart_current(
     # a pasted link all archive as youtube.com), and user_input, what -remove
     # matches on — while everything the interrupted play accumulated is dropped.
     restart = replace(
-        current.queued,
-        webpage_url=current.webpage_url,
-        title=current.title or "",
+        mp.requeued_form(current),
         requester=requester,
-        duration=current.duration_secs or None,
-        uploader=current.uploader,
-        thumbnail=current.thumbnail,
         queued_at=queued_at,
         queue_position=queue_position,
         # Renders the queue card as a restart for the window before the loop

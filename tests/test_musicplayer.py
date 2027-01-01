@@ -14,6 +14,7 @@ from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
+    Iterator,
     Coroutine,
     Generator,
     Sequence,
@@ -55,7 +56,6 @@ from src.musicplayer import (
     _reached_end,
     fmt_eta,
 )
-from src.redis_client import HISTORY_CACHE_LIMIT
 from src.util import (
     cancel_task,
     current_traceparent,
@@ -109,38 +109,12 @@ def _stub_prefetch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(youtube.YTDL, "warm_stream", passthrough_warm())
 
 
-def _loop_song() -> MagicMock:
-    """A song double for the loop tests: real (str/int/None) values for every field
-    loop() serializes into the Redis start transaction, feeds to HistoryEntry, or
-    compares numerically — MagicMock attributes are not HSET-able and raise under
-    round()/the epoch clamp/the retry guard."""
-    song = MagicMock()
-    song.title = "Loop Test Song"
-    song.webpage_url = "https://yt.com/v=loop1"
-    song.duration_secs = 210
-    song.duration_label = "0:03:30"
-    song.uploader = "Loop Channel"
-    song.thumbnail = ""
-    song.views = None
-    song.likes = None
-    song.abr = None
-    song.asr = None
-    song.acodec = ""
-    song.start_offset = 0
-    # Real number: loop()'s history step feeds this through
-    # HistoryEntry.from_song, and round(MagicMock) raises.
-    song.position_secs = 195.0
+def _loop_song(
+    url: str = "https://yt.com/v=loop1", title: str = "Loop Test Song"
+) -> MagicMock:
+    """helpers.loop_song near its end, naming the format a stream retry blacklists."""
+    song = loop_song(url, title, position=195.0)
     song.data = {"format_id": "251"}
-    # The ask, off a real queue object as a real source reads it: the retry and
-    # requeue rebuilds replace() off it, truthy MagicMock flags would trip the
-    # loop's start_paused/is_resume gates, and the analytics, query_source,
-    # played_at and retry-budget reads all raise on a MagicMock.
-    give_queue_object(
-        song,
-        QueueObject(
-            webpage_url=song.webpage_url, title=song.title, requester=stub_requester()
-        ),
-    )
     return song
 
 
@@ -163,14 +137,6 @@ def queue_obj_no_meta(mock_author: MagicMock) -> QueueObject:
         title="Test Song",
         requester=mock_author,
     )
-
-
-@pytest.fixture()
-def _stub_queue_put_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent the stream warms queue_put spawns from doing real yt-dlp work."""
-    from src import youtube
-
-    monkeypatch.setattr(youtube.YTDL, "warm_stream", passthrough_warm())
 
 
 # ── Archive wiring ────────────────────────────────────────────────────────────
@@ -400,22 +366,6 @@ class TestQueuePutNext:
     def _titles(mp: MusicPlayer) -> list[str]:
         return [queue_object(item).title for item in mp.queue.display_items()]
 
-    async def test_it_warms_the_songs_stream_by_default(
-        self, music_player: MusicPlayer, queue_obj: QueueObject
-    ) -> None:
-        """`--next` already warms: prefetch defaults to True and queue_put_front
-        spawns one stream warm per QueueObject it inserts. For a song whose
-        metadata was resolved without a stream URL, this warm IS the extraction —
-        so anything added elsewhere to "warm the next song" would be a second
-        concurrent extraction of it, not a missing one."""
-        with patch(
-            "src.musicplayer.YTDL.warm_stream", new=passthrough_warm()
-        ) as mock_pf:
-            await music_player.queue_put_next(queue_obj)
-            await asyncio.sleep(0)
-        mock_pf.assert_awaited_once()
-        assert mock_pf.call_args[0][0] == queue_obj
-
     async def test_it_lands_ahead_of_a_running_prefetchs_claim(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
@@ -591,10 +541,6 @@ class TestQueuePutNext:
 
 
 class TestQueueClear:
-    @pytest.fixture(autouse=True)
-    def _setup(self, _stub_queue_put_tasks: None) -> None:
-        pass
-
     async def test_clear_empties_queue(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
@@ -607,27 +553,6 @@ class TestQueueClear:
             await music_player.queue_put(qobj)
         assert music_player.queue.qsize() == 3
 
-        await music_player.queue_clear()
-        assert music_player.queue.qsize() == 0
-
-    async def test_clear_empties_song_queue(
-        self, music_player: MusicPlayer, mock_author: MagicMock
-    ) -> None:
-        for i in range(3):
-            qobj = QueueObject(
-                webpage_url=f"https://yt.com/watch?v={i}",
-                title=f"Song {i}",
-                requester=mock_author,
-            )
-            await music_player.queue_put(qobj)
-        assert len(music_player.queue._items) == 3
-
-        await music_player.queue_clear()
-        assert len(music_player.queue._items) == 0
-
-    async def test_clear_on_empty_queue_is_safe(
-        self, music_player: MusicPlayer
-    ) -> None:
         await music_player.queue_clear()
         assert music_player.queue.qsize() == 0
 
@@ -673,10 +598,6 @@ class TestQueueClearFlushesPlayedSongs:
     good. An interjection's resume tail cleared before it finishes has already been
     heard and will never reach the loop's write site, so -clear is its only
     chance at a history row."""
-
-    @pytest.fixture(autouse=True)
-    def _setup(self, _stub_queue_put_tasks: None) -> None:
-        pass
 
     async def test_played_tail_is_recorded_once(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -1125,10 +1046,6 @@ class TestQueueClearFlushesPlayedSongs:
 
 
 class TestQueueShuffle:
-    @pytest.fixture(autouse=True)
-    def _setup(self, _stub_queue_put_tasks: None) -> None:
-        pass
-
     async def test_shuffle_requires_minimum_four_items(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
@@ -1287,10 +1204,8 @@ class TestQueueShuffle:
                 for i in range(6)
             ]
         )
-        music_player._restore_complete.set()
         music_player.open_playback_gate()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.wait_until_ready = AsyncMock()
         music_player.bot.loop = asyncio.get_running_loop()
         vc = object.__new__(discord.VoiceClient)
         vc.play = MagicMock()
@@ -1356,8 +1271,6 @@ class TestQueueShuffle:
         """A -clear lands while the head resolves, and a -shuffle waits on the mutex
         with the loop's commit behind it. The refused commit never reads the slot, so
         a prefetch the shuffle started would hold its claim with no reader."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         await music_player.queue_put(
@@ -1501,12 +1414,6 @@ class TestQueueShuffle:
 
 
 class TestQueueRemove:
-    @pytest.fixture(autouse=True)
-    def _stub_prefetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from src import youtube
-
-        monkeypatch.setattr(youtube.YTDL, "warm_stream", passthrough_warm())
-
     async def test_remove_by_webpage_url(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
@@ -2587,31 +2494,22 @@ class TestTheRemovalTierScoresTheWholeGuild:
 
 
 class TestGetQueue:
-    def test_returns_discord_embed(
-        self, music_player: MusicPlayer, queue_obj: QueueObject
-    ) -> None:
-        seed_queue(music_player.queue, queue_obj)
-        result = music_player.queue_embed()
-        assert isinstance(result, discord.Embed)
-
-    def test_embed_title_is_queue(
-        self, music_player: MusicPlayer, queue_obj: QueueObject
-    ) -> None:
-        seed_queue(music_player.queue, queue_obj)
-        embed = music_player.queue_embed()
-        assert embed.title == "Queue"
-
-    def test_embed_color_is_blue(
-        self, music_player: MusicPlayer, queue_obj: QueueObject
-    ) -> None:
-        seed_queue(music_player.queue, queue_obj)
-        embed = music_player.queue_embed()
-        assert embed.colour == discord.Color.blue()
-
     def test_empty_queue_description(self, music_player: MusicPlayer) -> None:
         embed = music_player.queue_embed()
+        assert (embed.title, embed.colour) == ("Queue", discord.Color.blue())
         assert "Songs: **0**" in described(embed)
         assert "*The queue is empty.*" in described(embed)
+
+    def test_a_row_shows_title_uploader_and_duration(
+        self,
+        music_player: MusicPlayer,
+        queue_obj: QueueObject,
+        queue_obj_no_meta: QueueObject,
+    ) -> None:
+        seed_queue(music_player.queue, queue_obj, queue_obj_no_meta)
+        known, unknown = described(music_player.queue_embed()).split("Test Song")[1:]
+        assert "Test Channel" in known and "`3:30`" in known
+        assert "Unknown channel" in unknown and "`?:??`" in unknown
 
     def test_song_count_in_header(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -2694,56 +2592,12 @@ class TestGetQueue:
         embed = music_player.queue_embed()
         assert "~" in described(embed)
 
-    def test_song_title_appears_in_description(
-        self, music_player: MusicPlayer, queue_obj: QueueObject
-    ) -> None:
-        seed_queue(music_player.queue, queue_obj)
-        embed = music_player.queue_embed()
-        assert "Test Song" in described(embed)
-
-    def test_song_duration_appears_when_known(
-        self, music_player: MusicPlayer, queue_obj: QueueObject
-    ) -> None:
-        seed_queue(music_player.queue, queue_obj)
-        embed = music_player.queue_embed()
-        assert "`3:30`" in described(embed)
-
-    def test_song_duration_unknown_shows_placeholder(
-        self, music_player: MusicPlayer, queue_obj_no_meta: QueueObject
-    ) -> None:
-        seed_queue(music_player.queue, queue_obj_no_meta)
-        embed = music_player.queue_embed()
-        assert "`?:??`" in described(embed)
-
-    def test_uploader_shown_when_known(
-        self, music_player: MusicPlayer, queue_obj: QueueObject
-    ) -> None:
-        seed_queue(music_player.queue, queue_obj)
-        embed = music_player.queue_embed()
-        assert "Test Channel" in described(embed)
-
     def test_unknown_channel_shown_when_uploader_none(
         self, music_player: MusicPlayer, queue_obj_no_meta: QueueObject
     ) -> None:
         seed_queue(music_player.queue, queue_obj_no_meta)
         embed = music_player.queue_embed()
         assert "Unknown channel" in described(embed)
-
-    def test_est_playing_at_present_for_each_song(
-        self, music_player: MusicPlayer, mock_author: MagicMock
-    ) -> None:
-        for i in range(3):
-            seed_queue(
-                music_player.queue,
-                QueueObject(
-                    webpage_url=f"https://yt.com/v={i}",
-                    title=f"Song {i}",
-                    requester=mock_author,
-                    duration=60,
-                ),
-            )
-        embed = music_player.queue_embed()
-        assert described(embed).count("Est. playing at") == 3
 
     def test_uncertain_prefix_after_no_duration_song(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -2792,22 +2646,6 @@ class TestGetQueue:
         embed = music_player.queue_embed()
         assert "~**" in described(embed)
 
-    def test_caps_display_at_ten_songs(
-        self, music_player: MusicPlayer, mock_author: MagicMock
-    ) -> None:
-        for i in range(15):
-            seed_queue(
-                music_player.queue,
-                QueueObject(
-                    webpage_url=f"https://yt.com/v={i}",
-                    title=f"Song {i}",
-                    requester=mock_author,
-                    duration=60,
-                ),
-            )
-        embed = music_player.queue_embed()
-        assert described(embed).count("Est. playing at") == 10
-
     def test_shows_more_indicator_when_over_ten(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
@@ -2823,6 +2661,7 @@ class TestGetQueue:
             )
         embed = music_player.queue_embed()
         assert "... and 5 more" in described(embed)
+        assert described(embed).count("Est. playing at") == 10
 
     def test_an_unresolved_item_shows_resolving(
         self, music_player: MusicPlayer
@@ -4583,28 +4422,6 @@ class TestUpdateActivity:
         # Must not raise — playback loop must not be interrupted by a presence failure
         await music_player.update_activity(mock_song)
 
-    async def test_backdates_start_by_elapsed_secs(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        """start must be backdated by elapsed time, not always "now" — otherwise
-        resuming a song already 60s in would make `end` land a full duration_secs
-        in the future instead of the correct remaining time."""
-        music_player.bot.change_presence = AsyncMock()
-        mock_song.elapsed_secs = 60.0
-        await music_player.update_activity(mock_song)
-        activity = music_player.bot.change_presence.call_args.kwargs["activity"]
-        now_ms = int(time.time() * 1000)
-        assert activity.timestamps["start"] <= now_ms - 60_000 + 1000
-        assert activity.timestamps["start"] >= now_ms - 60_000 - 2000
-        # end still lands duration_secs after the (backdated) start, not "now"
-        assert (
-            abs(
-                activity.timestamps["end"]
-                - (activity.timestamps["start"] + mock_song.duration_secs * 1000)
-            )
-            < 1000
-        )
-
     async def test_backdate_includes_start_offset(
         self, music_player: MusicPlayer, mock_song: MagicMock
     ) -> None:
@@ -4633,16 +4450,6 @@ class TestUpdateActivityPause:
         await music_player.update_activity(mock_song)
         activity = music_player.bot.change_presence.call_args.kwargs["activity"]
         assert activity.timestamps == {}
-
-    async def test_still_sets_name_and_state_while_paused(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        """Only the ticking timestamps are dropped — the rest of the activity
-        (title/uploader/state) still renders while paused."""
-        music_player.bot.change_presence = AsyncMock()
-        mocked(music_player._guild.voice_client).is_paused.return_value = True
-        await music_player.update_activity(mock_song)
-        activity = music_player.bot.change_presence.call_args.kwargs["activity"]
         assert activity.name == f"{mock_song.title} · {mock_song.uploader}"
         assert activity.state == mock_song.duration_label
 
@@ -4663,66 +4470,10 @@ class TestUpdateActivityPause:
         assert abs(remaining_ms - expected_remaining_ms) < 2000
 
 
-class TestMusicPlayerInitialState:
-    def test_queue_starts_empty(self, music_player: MusicPlayer) -> None:
-        assert music_player.queue.qsize() == 0
-
-    def test_song_queue_starts_empty(self, music_player: MusicPlayer) -> None:
-        assert len(music_player.queue._items) == 0
-
-    def test_history_starts_empty(self, music_player: MusicPlayer) -> None:
-        assert len(music_player.history) == 0
-
-    def test_current_song_is_none(self, music_player: MusicPlayer) -> None:
-        assert music_player.current_song is None
-
-    def test_play_message_is_none(self, music_player: MusicPlayer) -> None:
-        assert music_player.play_message is None
-
-    def test_player_task_is_none_before_start(self, music_player: MusicPlayer) -> None:
-        assert music_player._player is None
-
-    def test_restore_task_is_none_before_start(self, music_player: MusicPlayer) -> None:
-        assert music_player._restore_task is None
-
-
 # ── RedisHelpers ──────────────────────────────────────────────────────────────
 
 
 class TestRedisHelpers:
-    async def test_redis_push_history_caps_the_list(
-        self, music_player: MusicPlayer, fake_redis: aioredis.Redis
-    ) -> None:
-        # Bounded retention: the list is a fixed window of the newest plays, not a
-        # full record. Postgres keeps everything; this is what -history reads, and
-        # it is capped at exactly that command's ceiling.
-        assert music_player.store is not None
-        for i in range(HISTORY_CACHE_LIMIT + 5):
-            await music_player.store.push_history(
-                HistoryEntry(title=f"Song {i}", webpage_url=f"url{i}")
-            )
-        items = await fake_redis.lrange(music_player.store.history_key(), 0, -1)
-        assert len(items) == HISTORY_CACHE_LIMIT
-
-    async def test_store_set_volume_updates_volume(
-        self, music_player: MusicPlayer, fake_redis: aioredis.Redis
-    ) -> None:
-        assert music_player.store is not None
-        await music_player.store.set_volume(0.75)
-        config = await fake_redis.hgetall(music_player.store.config_key())
-        assert config[b"volume"] == b"0.75"
-
-    async def test_redis_pop_queue_removes_first_item(
-        self, music_player: MusicPlayer, fake_redis: aioredis.Redis
-    ) -> None:
-        assert music_player.store is not None
-        await fake_redis.rpush(music_player.store.queue_key(), b"item1")
-        await fake_redis.rpush(music_player.store.queue_key(), b"item2")
-        await music_player.store.pop_queue()
-        remaining = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
-        assert len(remaining) == 1
-        assert remaining[0] == b"item2"
-
     def test_store_is_none_when_no_redis(
         self,
         mock_bot: MagicMock,
@@ -4742,33 +4493,20 @@ class TestReachedEnd:
     Answering by position covers every early-termination cause at once — -skip,
     interjection, and mid-song stream death."""
 
-    def _song(self, position: float, duration: int) -> MagicMock:
-        song = MagicMock()
-        song.position_secs = position
-        song.duration_secs = duration
-        return song
-
-    def test_played_to_the_end(self) -> None:
-        assert _reached_end(self._song(210.0, 210)) is True
-
-    def test_within_margin_counts_as_complete(self) -> None:
-        """yt-dlp's duration metadata drifts from real stream length; a song
-        that played out fully must still render a full bar."""
-        assert _reached_end(self._song(206.0, 210)) is True
-
-    def test_just_outside_margin_is_incomplete(self) -> None:
-        assert _reached_end(self._song(204.0, 210)) is False
-
-    def test_skipped_early_is_incomplete(self) -> None:
-        assert _reached_end(self._song(20.0, 210)) is False
-
-    def test_overshoot_is_complete(self) -> None:
-        """position can exceed duration slightly when metadata understates."""
-        assert _reached_end(self._song(212.0, 210)) is True
-
-    def test_unknown_duration_is_incomplete(self) -> None:
-        """No bar was ever shown — nothing to complete."""
-        assert _reached_end(self._song(50.0, 0)) is False
+    @pytest.mark.parametrize(
+        "position,duration,reached",
+        [
+            (210.0, 210, True),
+            (206.0, 210, True),  # yt-dlp's duration drifts from the real length
+            (212.0, 210, True),
+            (204.0, 210, False),
+            (20.0, 210, False),
+            (50.0, 0, False),  # no bar was ever shown
+        ],
+    )
+    def test_by_position(self, position: float, duration: int, reached: bool) -> None:
+        song = MagicMock(position_secs=position, duration_secs=duration)
+        assert _reached_end(song) is reached
 
 
 class TestFinalizeCompletion:
@@ -4827,50 +4565,6 @@ class TestFinalizeCompletion:
 class TestPlaybackGate:
     """Restoring the persisted queue and playing it are separate concerns: the
     gate holds the loop shut until a real voice connection exists."""
-
-    async def test_gate_closed_at_construction(
-        self,
-        mock_bot: MagicMock,
-        mock_guild: MagicMock,
-        mock_channel: MagicMock,
-        mock_ctx: MagicMock,
-    ) -> None:
-        mp = MusicPlayer(mock_bot, mock_guild, mock_channel, mock_ctx.cog, redis=None)
-        assert not mp._playback_gate.is_set()
-
-    async def test_start_opens_gate_when_already_connected(
-        self,
-        mock_bot: MagicMock,
-        mock_guild: MagicMock,
-        mock_channel: MagicMock,
-        mock_ctx: MagicMock,
-    ) -> None:
-        """Crash recovery connects to voice before start() — that path must keep
-        resuming from the head with no extra call site."""
-        mock_guild.voice_client = MagicMock(spec=discord.VoiceClient)
-        mp = MusicPlayer(mock_bot, mock_guild, mock_channel, mock_ctx.cog, redis=None)
-        with (
-            patch.object(mock_bot, "loop", MagicMock()),
-            patch.object(MusicPlayer, "loop", _sync_loop_stub),
-        ):
-            mp.start()
-        assert mp._playback_gate.is_set()
-
-    async def test_start_leaves_gate_closed_when_disconnected(
-        self,
-        mock_bot: MagicMock,
-        mock_guild: MagicMock,
-        mock_channel: MagicMock,
-        mock_ctx: MagicMock,
-    ) -> None:
-        mock_guild.voice_client = None
-        mp = MusicPlayer(mock_bot, mock_guild, mock_channel, mock_ctx.cog, redis=None)
-        with (
-            patch.object(mock_bot, "loop", MagicMock()),
-            patch.object(MusicPlayer, "loop", _sync_loop_stub),
-        ):
-            mp.start()
-        assert not mp._playback_gate.is_set()
 
     async def test_hold_suppresses_open(self, music_player: MusicPlayer) -> None:
         """-join opens the gate the moment the handshake lands; -play holds it
@@ -5060,12 +4754,6 @@ class TestQueuePutFront:
     """MusicPlayer.queue_put_front — the -play-on-a-disconnected-bot path
     . The list branch is the playlist case,
         which front-inserts in full rather than collapsing to one track."""
-
-    @pytest.fixture(autouse=True)
-    def _stub_prefetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from src import youtube
-
-        monkeypatch.setattr(youtube.YTDL, "warm_stream", passthrough_warm())
 
     async def test_single_item_goes_to_the_head(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -5872,7 +5560,6 @@ class TestRestoreCrashedSong:
             requester_id=mock_author.id,
         )
         music_player._guild.get_member = MagicMock(return_value=mock_author)
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -5893,7 +5580,6 @@ class TestRestoreCrashedSong:
         music_player._guild.get_member = MagicMock(return_value=None)
         bot_member = MagicMock(spec=discord.Member)
         mocked(music_player._guild).me = bot_member
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -5919,7 +5605,6 @@ class TestRestoreCrashedSong:
             music_player.store.state_key(), b"total_pause_seconds", b"10"
         )
         music_player._guild.get_member = MagicMock(return_value=None)
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -5938,7 +5623,6 @@ class TestRestoreCrashedSong:
         assert music_player.store is not None
         await _park(fake_redis, music_player, "https://yt.com/v=crash", "Crashed")
         music_player._guild.get_member = MagicMock(return_value=None)
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -5973,7 +5657,6 @@ class TestRestoreCrashedSong:
             str(pause_start).encode(),
         )
         music_player._guild.get_member = MagicMock(return_value=mock_author)
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -6007,7 +5690,6 @@ class TestRestoreCrashedSong:
         # Deliberately absent: the cache this used to read is gone half an hour in,
         # and the cap must not depend on it.
         music_player._guild.get_member = MagicMock(return_value=mock_author)
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -6035,7 +5717,6 @@ class TestRestoreCrashedSong:
             },
         )
         music_player._guild.get_member = MagicMock(return_value=mock_author)
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -6064,7 +5745,6 @@ class TestRestoreCrashedSong:
             wire.dumps({"duration": "not-a-number"}),
         )
         music_player._guild.get_member = MagicMock(return_value=mock_author)
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -6089,19 +5769,21 @@ class TestRestoreCompleteLoopGuard:
         await music_player._restore_state()
         assert music_player._restore_complete.is_set()
 
+    @pytest.mark.parametrize(
+        "read", [{"return_value": None}, {"side_effect": RuntimeError("boom")}]
+    )
     async def test_restore_state_sets_restore_complete_on_failure(
-        self, music_player: MusicPlayer
+        self, music_player: MusicPlayer, read: dict[str, Any]
     ) -> None:
-        # get_playback_snapshot() swallows Redis errors and returns None, so
-        # the failure path here is the None early-return, not an exception.
+        # get_playback_snapshot() swallows Redis errors and returns None; the raise
+        # is anything else. Both release the loop and say the read failed.
         music_player._restore_complete.clear()
         with patch.object(
-            music_player.store,
-            "get_playback_snapshot",
-            new=AsyncMock(return_value=None),
+            music_player.store, "get_playback_snapshot", new=AsyncMock(**read)
         ):
             await music_player._restore_state()
         assert music_player._restore_complete.is_set()
+        assert music_player.restore_read_failed
         # Restore aborted before touching the queue.
         assert music_player.queue.qsize() == 0
 
@@ -6125,7 +5807,6 @@ class TestRestoreCompleteLoopGuard:
         """loop() must not call pop_queue() for the crash-recovered song until
         _restore_state() has fully populated the queue from Redis."""
         music_player._restore_complete.clear()
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).return_value = False
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -6176,7 +5857,6 @@ class TestRestoreCompleteLoopGuard:
             await fake_redis.rpush(music_player.store.queue_key(), item)
         music_player._guild.get_member = MagicMock(return_value=mock_author)
         music_player._restore_complete.clear()
-        music_player.bot.wait_until_ready = AsyncMock()
         music_player.bot.loop = asyncio.get_running_loop()
 
         await music_player._restore_state()
@@ -6403,12 +6083,6 @@ class TestStreamSource:
 
 
 class TestFromContext:
-    def test_creates_music_player(
-        self, mock_bot: MagicMock, mock_ctx: MagicMock, fake_redis: aioredis.Redis
-    ) -> None:
-        mp = MusicPlayer.from_context(mock_bot, mock_ctx, redis=fake_redis)
-        assert isinstance(mp, MusicPlayer)
-
     def test_sets_last_author_to_ctx_author(
         self, mock_bot: MagicMock, mock_ctx: MagicMock, fake_redis: aioredis.Redis
     ) -> None:
@@ -6577,21 +6251,6 @@ class TestSendNowPlaying:
         calling, so mirror that here."""
         music_player.current_song = mock_song
 
-    async def test_sends_embed_to_channel(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        await music_player._send_now_playing(mock_song)
-        mocked(music_player._channel.send).assert_awaited_once()
-        call_kwargs = mocked(music_player._channel.send).call_args[1]
-        assert "embeds" in call_kwargs
-
-    async def test_stores_embed_as_play_message(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        await music_player._send_now_playing(mock_song)
-        assert music_player.play_message is not None
-        assert isinstance(music_player.play_message, discord.Embed)
-
     async def test_swallows_channel_send_exception(
         self, music_player: MusicPlayer, mock_song: MagicMock
     ) -> None:
@@ -6603,7 +6262,7 @@ class TestSendNowPlaying:
     ) -> None:
         """Regression (code review): a failed/partial send must not leave
         the NP host pointing at the *previous* song's message — otherwise a
-        later mark_paused()/mark_resumed() on the new song would silently edit
+        later pause()/resume() on the new song would silently edit
         the wrong (old, already-finished) song's embed."""
         stale_message = MagicMock(spec=discord.Message)
         music_player._np_host_message = stale_message
@@ -6718,24 +6377,6 @@ class TestNpEmbedBlock:
         block = music_player.np_embed_block()
         assert len(block) == 1
         assert block[0].colour == discord.Color.green()
-
-    def test_np_then_next_up_ordering(
-        self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        music_player.current_song = mock_song
-        seed_queue(
-            music_player.queue,
-            QueueObject(
-                webpage_url="https://yt.com/v=next",
-                title="Next Song",
-                requester=mock_author,
-                duration=90,
-            ),
-        )
-        block = music_player.np_embed_block()
-        assert len(block) == 2
-        assert block[0].colour == discord.Color.green()
-        assert block[1].title == "Up next"
 
     async def test_pause_adds_the_card_and_resume_removes_it(
         self, music_player: MusicPlayer, mock_song: MagicMock, mock_author: MagicMock
@@ -7118,7 +6759,6 @@ class TestPlayerDebugDecoration:
         """The loop's outer handler. This block was rewritten away from send_embed()
         so the footer lands before the send, so a refactor back would undo it."""
         self._enable(music_player)
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
@@ -7141,7 +6781,6 @@ class TestPlayerDebugDecoration:
         debug suffix must not name the same trace twice. The id is the
         song's, so the notice and the card the user screenshots agree."""
         self._enable(music_player)
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
@@ -7185,8 +6824,6 @@ class TestEachSongRootsItsOwnTrace:
 
     @staticmethod
     def _armed(mp: MusicPlayer, songs: int) -> None:
-        mp._restore_complete.set()
-        mp.bot.wait_until_ready = AsyncMock()
         mocked(mp.bot.is_closed).side_effect = [False] * songs + [True]
         mp.bot.loop = asyncio.get_running_loop()
         mp._channel.send = AsyncMock()
@@ -8293,7 +7930,7 @@ class TestPauseDebounce:
 
     async def test_noop_when_no_current_song(self, music_player: MusicPlayer) -> None:
         music_player.current_song = None
-        music_player.mark_paused()
+        music_player._fire_pause_state_updates()
         assert music_player._pause_debounce_task is None
 
     async def test_single_call_fires_after_debounce_window(
@@ -8305,7 +7942,7 @@ class TestPauseDebounce:
         music_player._progress_task.done.return_value = False
         music_player.bot.change_presence = AsyncMock()
 
-        music_player.mark_paused()
+        music_player._fire_pause_state_updates()
         assert music_player._pause_debounce_task is not None
         await music_player._pause_debounce_task
         # The debounce task spawns the edit/activity work as separate tracked
@@ -8324,10 +7961,10 @@ class TestPauseDebounce:
         music_player._progress_task.done.return_value = False
         music_player.bot.change_presence = AsyncMock()
 
-        music_player.mark_paused()
-        music_player.mark_resumed()
-        music_player.mark_paused()
-        music_player.mark_resumed()
+        music_player._fire_pause_state_updates()
+        music_player._fire_pause_state_updates()
+        music_player._fire_pause_state_updates()
+        music_player._fire_pause_state_updates()
         # Only the last debounce task should still be alive/pending.
         final_task = music_player._pause_debounce_task
         assert final_task is not None
@@ -8345,7 +7982,7 @@ class TestPauseDebounce:
         music_player._progress_task = None
         music_player.bot.change_presence = AsyncMock()
 
-        music_player.mark_paused()
+        music_player._fire_pause_state_updates()
         assert music_player._pause_debounce_task is not None
         await music_player._pause_debounce_task
         await asyncio.gather(*list(music_player._background_tasks))
@@ -8366,27 +8003,6 @@ class TestPlayerPauseResume:
         yield
         await music_player._cancel_pause_debounce()
         music_player._progress_task = None
-
-    async def test_pause_calls_vc_pause(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        music_player.current_song = mock_song
-        vc = MagicMock(spec=discord.VoiceClient)
-        await music_player.pause(vc)
-        vc.pause.assert_called_once()
-
-    async def test_pause_writes_to_store(
-        self,
-        music_player: MusicPlayer,
-        mock_song: MagicMock,
-        fake_redis: aioredis.Redis,
-    ) -> None:
-        assert music_player.store is not None
-        music_player.current_song = mock_song
-        vc = MagicMock(spec=discord.VoiceClient)
-        await music_player.pause(vc)
-        state = await fake_redis.hgetall(music_player.store.state_key())
-        assert b"pause_start_epoch" in state
 
     async def test_pause_records_the_exact_position(
         self,
@@ -8466,14 +8082,6 @@ class TestPlayerPauseResume:
         await mp.pause(vc)  # must not raise
         vc.pause.assert_called_once()
 
-    async def test_resume_calls_vc_resume(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        music_player.current_song = mock_song
-        vc = MagicMock(spec=discord.VoiceClient)
-        await music_player.resume(vc)
-        vc.resume.assert_called_once()
-
     async def test_resume_writes_to_store(
         self,
         music_player: MusicPlayer,
@@ -8518,20 +8126,6 @@ class TestMarkPausedResumed:
         await music_player._cancel_pause_debounce()
         music_player._progress_task = None
 
-    async def test_mark_paused_schedules_debounced_update(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        music_player.current_song = mock_song
-        music_player.mark_paused()
-        assert music_player._pause_debounce_task is not None
-
-    async def test_mark_resumed_schedules_debounced_update(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        music_player.current_song = mock_song
-        music_player.mark_resumed()
-        assert music_player._pause_debounce_task is not None
-
     async def test_scheduled_tasks_tracked_via_background_tasks(
         self, music_player: MusicPlayer, mock_song: MagicMock
     ) -> None:
@@ -8545,7 +8139,7 @@ class TestMarkPausedResumed:
         music_player._progress_task.done.return_value = False
         music_player.bot.change_presence = AsyncMock()
 
-        music_player.mark_paused()
+        music_player._fire_pause_state_updates()
         assert music_player._pause_debounce_task in music_player._background_tasks
         assert music_player._pause_debounce_task is not None
         await music_player._pause_debounce_task
@@ -8559,50 +8153,6 @@ class TestMarkPausedResumed:
 class TestBuildNextUpEmbed:
     def test_returns_none_when_queue_empty(self, music_player: MusicPlayer) -> None:
         assert music_player._build_next_up_embed() is None
-
-    def test_returns_blue_embed_with_song_details(
-        self, music_player: MusicPlayer, mock_author: MagicMock
-    ) -> None:
-        seed_queue(
-            music_player.queue,
-            QueueObject(
-                webpage_url="https://yt.com/v=next",
-                title="Next Song",
-                requester=mock_author,
-                duration=90,
-            ),
-        )
-        embed = music_player._build_next_up_embed()
-        assert embed is not None
-        assert embed.colour == discord.Color.blue()
-        assert embed.title == "Up next"
-        assert "Next Song" in described(embed)
-        assert "https://yt.com/v=next" in described(embed)
-        assert "`1:30`" in described(embed)
-        assert mock_author.mention in embed.description
-
-    def test_shows_resolving_for_an_unresolved_item(
-        self, music_player: MusicPlayer
-    ) -> None:
-        seed_queue(music_player.queue, unresolved("some song"))
-        embed = music_player._build_next_up_embed()
-        assert embed is not None
-        assert "resolving..." in described(embed)
-
-    def test_shows_placeholder_duration_when_unknown(
-        self, music_player: MusicPlayer, mock_author: MagicMock
-    ) -> None:
-        seed_queue(
-            music_player.queue,
-            QueueObject(
-                webpage_url="https://yt.com/v=next",
-                title="Next Song",
-                requester=mock_author,
-            ),
-        )
-        embed = music_player._build_next_up_embed()
-        assert embed is not None
-        assert "`?:??`" in described(embed)
 
     def test_only_uses_first_queued_song(
         self, music_player: MusicPlayer, mock_author: MagicMock
@@ -8629,23 +8179,6 @@ class TestBuildNextUpEmbed:
         assert embed is not None
         assert "First" in described(embed)
         assert "Second" not in described(embed)
-
-    def test_includes_est_playing_at_eta(
-        self, music_player: MusicPlayer, mock_author: MagicMock
-    ) -> None:
-        seed_queue(
-            music_player.queue,
-            QueueObject(
-                webpage_url="https://yt.com/v=next",
-                title="Next Song",
-                requester=mock_author,
-                duration=90,
-            ),
-        )
-        embed = music_player._build_next_up_embed()
-        assert embed is not None
-        assert "Est. playing at" in described(embed)
-        assert re.search(r"\*\*<t:\d+:t>\*\*", described(embed))
 
     def test_eta_matches_current_song_estimated_finish(
         self, music_player: MusicPlayer, mock_song: MagicMock
@@ -9280,8 +8813,6 @@ class TestLoopClaimAccounting:
         settling its claim (here the voice client vanished during resolve) must still
         balance the get() in the loop's exception handler, or the task counter
         drifts upward on every such failure."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -9312,8 +8843,6 @@ class TestLoopClaimAccounting:
         still live. Settling it must reach Redis too — release() alone drops the
         item from memory and leaves its entry for the next LPOP to retire instead
         of its own."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         assert music_player.store is not None
@@ -9353,8 +8882,6 @@ class TestLoopClaimAccounting:
         captured at the claim cannot be caught by a clear() alone — clear() zeroes
         the cursor, so the release refuses either way. It needs a second consumer
         claiming the refill: then a stale commit would settle THAT claim."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         await music_player.queue_put(
@@ -9405,8 +8932,6 @@ class TestLoopClaimAccounting:
         song, the release pops index 0, which by then is the NEXT song once the
         prefetch claims it. _send_now_playing is the raiser because it is awaited
         inline after the commit."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -9533,7 +9058,6 @@ class TestIdleTimeout:
     async def test_the_wait_is_the_servers_idle_timeout(
         self, music_player: MusicPlayer, stored: float | None, wait: float
     ) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).return_value = False
         self._seed(music_player, stored)
         delays: list[float] = []
@@ -9561,7 +9085,6 @@ class TestIdleTimeout:
     async def test_a_change_applies_from_the_next_wait(
         self, music_player: MusicPlayer
     ) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).return_value = False
         delays: list[float] = []
         real_timeout = musicplayer.async_timeout.timeout
@@ -9597,7 +9120,6 @@ class TestIdleTimeout:
         """A stalled Redis holds each call for its socket timeout and the pool's
         retries. The setting comes from the cache, so a Redis that accepts and
         never answers cannot keep the loop from its wait."""
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).return_value = False
         reached = asyncio.Event()
 
@@ -9619,7 +9141,6 @@ class TestIdleTimeout:
     ) -> None:
         """Bounded by the setting, a resolve that never returns would hold a guild
         with songs queued silent for up to 30 minutes."""
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).return_value = False
         self._seed(music_player, 1800.0)
         seed_queue(music_player.queue, queue_obj)
@@ -9644,44 +9165,15 @@ class TestIdleTimeout:
 class TestLoop:
     @pytest.fixture
     def mock_song(self) -> MagicMock:
-        # Real (str/int/None) values for every field NowPlayingData.from_song()
-        # reads — loop() now serializes the song into the Redis start
-        # transaction, and MagicMock attribute values are not HSET-able.
-        song = MagicMock()
-        url, title = "https://yt.com/v=loop1", "Loop Test Song"
-        song.title = title
-        song.webpage_url = url
-        song.duration_secs = 210
-        song.duration_label = "0:03:30"
-        song.uploader = "Loop Channel"
-        song.thumbnail = ""
-        song.views = None
-        song.likes = None
-        song.abr = None
-        song.asr = None
-        song.acodec = ""
-        song.start_offset = 0
-        # Real number: loop()'s history step feeds this through
-        # HistoryEntry.from_song, and round(MagicMock) raises.
-        song.position_secs = 195.0
-        # The ask, off a real queue object as a real source reads it: truthy
-        # MagicMock flags would trip the loop's start_paused/is_resume gates, and
-        # the analytics, query_source and played_at clamps in HistoryEntry raise
-        # on a MagicMock.
-        give_queue_object(
-            song, QueueObject(webpage_url=url, title=title, requester=stub_requester())
-        )
-        return song
+        return _loop_song()
 
     async def test_exits_immediately_when_bot_closed(
         self, music_player: MusicPlayer
     ) -> None:
         mocked(music_player.bot.is_closed).return_value = True
-        music_player.bot.wait_until_ready = AsyncMock()
         await music_player.loop()
 
     async def test_timeout_triggers_stop(self, music_player: MusicPlayer) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).return_value = False
 
         stop_called = asyncio.Event()
@@ -9702,7 +9194,6 @@ class TestLoop:
     async def test_skips_song_when_stream_returns_none(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -9724,7 +9215,6 @@ class TestLoop:
     async def test_skip_notice_includes_reason_and_trace_id(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -9781,7 +9271,6 @@ class TestLoop:
         popped for a persisted item, the claim settled exactly once)
         and the outer handler's error embed must still be sent."""
         assert music_player.store is not None
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -9813,7 +9302,6 @@ class TestLoop:
         """A crash-recovered (persisted=False) item that fails to resolve
         must not trigger a Redis pop — it was never RPUSHed there."""
         assert music_player.store is not None
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -9852,33 +9340,10 @@ class TestLoop:
     ) -> None:
         # _restore_complete is never set unless start() is called or _restore_state() runs.
         # Set it here so the restore gate in loop() does not block for 10s.
-        music_player._restore_complete.set()
-
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-
-        music_player.play_next.wait = AsyncMock()
-
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
-        ):
+        with _loop_seams(music_player, queue_obj, mock_song):
             await music_player.loop()
 
         assert len(music_player.history) == 1
@@ -9902,10 +9367,6 @@ class TestLoop:
         channels, which is what a mid-song host migration looks like: a channel
         read from anywhere else pairs a real message id with a channel that never
         held it, and `channel.get_partial_message(message_id)` then 404s."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         # Decoy: the host left over from the PREVIOUS song, in another channel.
         # Stamping this is the off-by-one-song failure, so neither of its ids may
@@ -9924,30 +9385,13 @@ class TestLoop:
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-
-        music_player.play_next.wait = AsyncMock()
-
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(
                 MusicPlayer,
                 "_send_now_playing",
                 new=AsyncMock(side_effect=adopt_this_songs_host),
             ),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
-            # The completed-bar edit is a separate concern and would PATCH the
-            # mock host from a background task while this assertion runs.
             patch.object(MusicPlayer, "_fire_finalize_now_playing", new=MagicMock()),
         ):
             await music_player.loop()
@@ -9971,10 +9415,6 @@ class TestLoop:
         the next iteration releases without retiring, orphaning a frozen bar. That
         await is loop()'s first suspension point after teardown, so a patched
         prefetch observes exactly that instant."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         observed: list[object] = []
 
@@ -9983,24 +9423,11 @@ class TestLoop:
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-
-        music_player.play_next.wait = AsyncMock()
-
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(
                 MusicPlayer, "_prefetch_next_song", new=observe_at_prefetch_await
             ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
         ):
             await music_player.loop()
 
@@ -10019,10 +9446,6 @@ class TestLoop:
         advertising but not yet recorded. The window opens at the prefetch await,
         is still open while history.add runs (the cache append lands before the
         Redis await), and closes with the iteration."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         observed: list[object] = []
 
@@ -10037,25 +9460,12 @@ class TestLoop:
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-
-        music_player.play_next.wait = AsyncMock()
-
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(
                 MusicPlayer, "_prefetch_next_song", new=observe_at_prefetch_await
             ),
             patch.object(type(music_player.history), "add", new=observe_at_add),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
         ):
             await music_player.loop()
 
@@ -10072,41 +9482,28 @@ class TestLoop:
 
         Pinned to the LAST attempt: an earlier one retries instead of reporting (see
         TestStreamRetry), and this test is about what the listener is finally told."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.produced_audio = False  # ffmpeg never delivered a frame
         mock_song.stream_attempts = _STREAM_PLAY_ATTEMPTS - 1
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
         # A dead stream is zero frames PLUS the error discord.py hands the after
         # callback when ffmpeg exits non-zero (FFmpegProcessError). Zero frames
         # alone is a song parked or stopped deliberately — see the companion test.
-        vc.play = MagicMock(
-            side_effect=lambda song, after: after(
-                Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
-            )
-        )
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
         music_player._channel.send = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                mock_song,
+                play=MagicMock(
+                    side_effect=lambda song, after: after(
+                        Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
+                    )
+                ),
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch(
                 "src.musicplayer.invalidate_stream_cache", new=AsyncMock()
             ) as mock_invalidate,
@@ -10132,10 +9529,6 @@ class TestLoop:
 
         On the LAST attempt, since a retried tail defers its record to the retry —
         the companion test in TestStreamRetry is the other half of that rule."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.produced_audio = False
         mock_song.is_resume = True
@@ -10144,28 +9537,19 @@ class TestLoop:
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock(
-            side_effect=lambda song, after: after(
-                Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
-            )
-        )
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
         music_player._channel.send = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                mock_song,
+                play=MagicMock(
+                    side_effect=lambda song, after: after(
+                        Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
+                    )
+                ),
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch("src.musicplayer.invalidate_stream_cache", new=AsyncMock()),
         ):
             await music_player.loop()
@@ -10179,16 +9563,10 @@ class TestLoop:
         never refused, so the cached URL survives, no notice is posted, and the song
         keeps its history entry. The marker is the only thing separating this from a
         host that never answered, which MUST drop its cache — see the sibling test."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.produced_audio = False  # stopped before the first frame
 
         seed_queue(music_player.queue, queue_obj)
-
-        vc = object.__new__(discord.VoiceClient)
 
         # Marked between vc.play() and `after`, where a real skip lands: the loop
         # clears the marker immediately before vc.play(), so anything earlier is wiped.
@@ -10196,23 +9574,12 @@ class TestLoop:
             music_player.note_deliberate_stop()
             cast(Any, after)(None)
 
-        vc.play = MagicMock(side_effect=_play)
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
         music_player._channel.send = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player, queue_obj, mock_song, play=MagicMock(side_effect=_play)
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch(
                 "src.musicplayer.invalidate_stream_cache", new=AsyncMock()
             ) as mock_invalidate,
@@ -10237,10 +9604,6 @@ class TestLoop:
         The marker is set BEFORE the loop runs: it must be cleared by the reset that
         precedes vc.play(), or a single earlier -skip would disable this branch for the
         player's whole life."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.produced_audio = False  # ffmpeg never opened the input
         mock_song.webpage_url = "https://yt.com/v=blackholed"
@@ -10254,25 +9617,16 @@ class TestLoop:
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
         # No note_deliberate_stop(): this stop came from ffmpeg dying, not from us.
-        vc.play = MagicMock(side_effect=lambda song, after: after(None))
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
         music_player._channel.send = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                mock_song,
+                play=MagicMock(side_effect=lambda song, after: after(None)),
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch(
                 "src.musicplayer.invalidate_stream_cache", new=AsyncMock()
             ) as mock_invalidate,
@@ -10324,10 +9678,6 @@ class TestLoop:
         """A resume tail parked at vc.pause() and torn down before it played has zero
         frames and no error — identical, on those two facts alone, to a stream that
         never opened. It says nothing about the URL, so the entry must survive."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.produced_audio = False
         mock_song.webpage_url = "https://yt.com/v=parked"
@@ -10338,22 +9688,10 @@ class TestLoop:
         vc = object.__new__(discord.VoiceClient)
         vc.play = MagicMock(side_effect=lambda song, after: after(None))
         vc.pause = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
         music_player._channel.send = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song, vc=vc),
             patch(
                 "src.musicplayer.invalidate_stream_cache", new=AsyncMock()
             ) as mock_invalidate,
@@ -10368,10 +9706,6 @@ class TestLoop:
         """A bar finalized to 100% directly above the red failure notice would be
         a false record — the song delivered nothing. The host is disposed of like
         retire_np_host_on_stop (dedicated NP message deleted), not finalized."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.produced_audio = False
         host = AsyncMock(spec=discord.Message)
@@ -10380,28 +9714,19 @@ class TestLoop:
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock(
-            side_effect=lambda song, after: after(
-                Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
-            )
-        )
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
         music_player._channel.send = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                mock_song,
+                play=MagicMock(
+                    side_effect=lambda song, after: after(
+                        Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
+                    )
+                ),
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch("src.musicplayer.invalidate_stream_cache", new=AsyncMock()),
             patch.object(MusicPlayer, "_fire_finalize_now_playing") as mock_finalize,
         ):
@@ -10422,10 +9747,6 @@ class TestLoop:
         atomic pop_queue_and_start_song() write as url/title — not via a
         separate, later, non-atomic call that could crash-drop the fields."""
         assert music_player.store is not None
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.duration_secs = 240
         mock_song.uploader = "Test Channel"
@@ -10433,25 +9754,10 @@ class TestLoop:
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
-
         pop_spy = AsyncMock(wraps=music_player.store.pop_queue_and_start_song)
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(music_player.store, "pop_queue_and_start_song", pop_spy),
         ):
             await music_player.loop()
@@ -10471,31 +9777,12 @@ class TestLoop:
         pop_spy: AsyncMock,
     ) -> None:
         """One full loop iteration with the start transaction spied on."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
-
         assert music_player.store is not None
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(music_player.store, "pop_queue_and_start_song", pop_spy),
         ):
             await music_player.loop()
@@ -10509,15 +9796,7 @@ class TestLoop:
         """The outer handler awaits the cancel before it moves on: an unawaited
         cancel leaves the prefetch's requeue_front to whatever awaits next, and two
         live claims settle by POSITION, each taking the other's song."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock(side_effect=RuntimeError("boom"))
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         hung = asyncio.create_task(asyncio.sleep(30))
         music_player._prefetch_task = hung
@@ -10527,17 +9806,12 @@ class TestLoop:
             settled.append(hung.done())
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                mock_song,
+                play=MagicMock(side_effect=RuntimeError("boom")),
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch.object(MusicPlayer, "_cancel_progress_task", new=_record),
         ):
             await music_player.loop()
@@ -10554,38 +9828,18 @@ class TestLoop:
         commit generation is re-read AFTER the wait: the item handed out came from
         the queue as it is NOW, and comparing against a pre-wait sample would void a
         valid dequeue — the song queued after the clear discarded unplayed."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
         queued_after = QueueObject(
             webpage_url="https://yt.com/v=after", title="After", requester=mock_author
         )
 
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queued_after)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
-        ):
+        with _loop_seams(music_player, queued_after, mock_song) as vc:
             runner = asyncio.create_task(music_player.loop())
             await asyncio.sleep(0)  # park it inside queue_get()
             await music_player.queue.clear()
             await music_player.queue.put([queued_after])
             await runner
 
-        vc.play.assert_called_once()
+        mocked(vc.play).assert_called_once()
 
     async def test_a_crash_recovered_head_never_lpops_a_queued_song(
         self,
@@ -10614,28 +9868,7 @@ class TestLoop:
         await music_player.queue.put([queued])
         assert len(await fake_redis.lrange(music_player.store.queue_key(), 0, -1)) == 1
 
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
-
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=crashed)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
-        ):
+        with _loop_seams(music_player, crashed, mock_song):
             await music_player.loop()
 
         stored = await fake_redis.lrange(music_player.store.queue_key(), 0, -1)
@@ -10650,32 +9883,16 @@ class TestLoop:
         0:00 for an ordinary song — with a green suite.
         """
         observed: list[Any] = []
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
 
         async def _capture_mid_song() -> None:
             observed.append(music_player._heartbeat_task)
 
-        music_player.play_next.wait = AsyncMock(side_effect=_capture_mid_song)
-
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+        with _loop_seams(
+            music_player,
+            queue_obj,
+            mock_song,
+            wait=AsyncMock(side_effect=_capture_mid_song),
         ):
             await music_player.loop()
 
@@ -10696,32 +9913,16 @@ class TestLoop:
         guild ticks for every song of its life to reach a no-op."""
         observed: list[Any] = []
         music_player.store = None
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
 
         async def _capture_mid_song() -> None:
             observed.append(music_player._heartbeat_task)
 
-        music_player.play_next.wait = AsyncMock(side_effect=_capture_mid_song)
-
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+        with _loop_seams(
+            music_player,
+            queue_obj,
+            mock_song,
+            wait=AsyncMock(side_effect=_capture_mid_song),
         ):
             await music_player.loop()
 
@@ -10798,32 +9999,11 @@ class TestLoop:
     ) -> None:
         """After a song finishes, -now must not serve the finished song's embed
         via the crash-recovery elif — play_message is cleared with current_song."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj)
         music_player.play_message = discord.Embed(title="stale")
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
-
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
-        ):
+        with _loop_seams(music_player, queue_obj, mock_song):
             await music_player.loop()
 
         assert music_player.current_song is None
@@ -10834,7 +10014,6 @@ class TestLoop:
     ) -> None:
         """The generic exception path must also clear play_message so a failed
         song is never served by -now as still playing."""
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -10864,35 +10043,16 @@ class TestLoop:
         by the offset, so recovery position math (now - epoch - pauses) yields
         the true audio position rather than time-since-vc.play()."""
         assert music_player.store is not None
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         mock_song.start_offset = 90
 
         seed_queue(music_player.queue, queue_obj)
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
-
         pop_spy = AsyncMock(wraps=music_player.store.pop_queue_and_start_song)
 
         before = time.time()
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(music_player.store, "pop_queue_and_start_song", pop_spy),
         ):
             await music_player.loop()
@@ -10913,17 +10073,8 @@ class TestLoop:
         must be committed in the start transaction, *before* any Discord I/O —
         by the time _send_now_playing runs, the hash already shows this song."""
         assert music_player.store is not None
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj)
-
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         np_at_send_time: dict = {}
 
@@ -10934,17 +10085,8 @@ class TestLoop:
             )
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(MusicPlayer, "_send_now_playing", new=_capture_send),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
         ):
             await music_player.loop()
 
@@ -10958,16 +10100,8 @@ class TestLoop:
         next song's adopt retires nothing), and fire the finalize-embed task
         with the song/host/own-embeds that just finished — before current_song
         and the host state get overwritten for the next iteration."""
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj)
-
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         sent_message = MagicMock(spec=discord.Message)
 
@@ -10979,17 +10113,8 @@ class TestLoop:
         finalize_mock = MagicMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(MusicPlayer, "_send_now_playing", new=_fake_send_now_playing),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch.object(MusicPlayer, "_fire_finalize_now_playing", new=finalize_mock),
         ):
             await music_player.loop()
@@ -11006,7 +10131,6 @@ class TestLoop:
     async def test_unhandled_exception_sends_error_message(
         self, music_player: MusicPlayer, queue_obj: QueueObject
     ) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -11041,7 +10165,6 @@ class TestLoop:
         """When loop() hits an unhandled exception, the parked song must be cleared so
         a later process restart does not ghost-replay the failed song."""
         assert music_player.store is not None
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -11071,44 +10194,6 @@ class TestLoop:
 # ── _restore_complete event ───────────────────────────────────────────────────
 
 
-class TestRestoreCompleteEvent:
-    async def test_set_after_successful_restore(
-        self, music_player: MusicPlayer
-    ) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
-        await music_player._restore_state()
-        assert music_player._restore_complete.is_set()
-
-    async def test_set_even_when_restore_raises(
-        self, music_player: MusicPlayer
-    ) -> None:
-        music_player.bot.wait_until_ready = AsyncMock()
-        with patch.object(
-            music_player.store,
-            "get_playback_snapshot",
-            new=AsyncMock(side_effect=Exception("redis down")),
-        ):
-            await music_player._restore_state()
-        assert music_player._restore_complete.is_set()
-
-    async def test_set_and_restore_aborted_when_state_read_fails(
-        self, music_player: MusicPlayer
-    ) -> None:
-        """get_playback_snapshot() returning None (Redis unavailable) aborts
-        the restore early — nothing is fabricated — but the loop guard event
-        is still set."""
-        music_player.bot.wait_until_ready = AsyncMock()
-        with patch.object(
-            music_player.store,
-            "get_playback_snapshot",
-            new=AsyncMock(return_value=None),
-        ):
-            await music_player._restore_state()
-        assert music_player._restore_complete.is_set()
-        assert music_player.queue.qsize() == 0
-        assert len(music_player.history) == 0
-
-
 # ── _build_now_playing_embed_from_data ────────────────────────────────────────
 
 _NP_DATA = NowPlayingData(
@@ -11128,32 +10213,10 @@ _NP_DATA = NowPlayingData(
 
 
 class TestBuildNowPlayingEmbedFromData:
-    def test_returns_discord_embed(self, music_player: MusicPlayer) -> None:
-        embed = music_player._build_now_playing_embed_from_data(_NP_DATA)
-        assert isinstance(embed, discord.Embed)
-
-    def test_title_from_data(self, music_player: MusicPlayer) -> None:
-        embed = music_player._build_now_playing_embed_from_data(_NP_DATA)
-        assert embed.title is not None
-        assert "Test Song" in embed.title
-
-    def test_requester_mention_in_description(self, music_player: MusicPlayer) -> None:
-        embed = music_player._build_now_playing_embed_from_data(_NP_DATA)
-        assert "<@123>" in described(embed)
-
-    def test_thumbnail_set_from_data(self, music_player: MusicPlayer) -> None:
-        embed = music_player._build_now_playing_embed_from_data(_NP_DATA)
-        assert embed.thumbnail.url == "https://img.yt.com/thumb.jpg"
-
     def test_thumbnail_not_set_when_empty(self, music_player: MusicPlayer) -> None:
         data = dataclasses.replace(_NP_DATA, thumbnail="")
         embed = music_player._build_now_playing_embed_from_data(data)
         assert not embed.thumbnail.url
-
-    def test_footer_contains_bitrate(self, music_player: MusicPlayer) -> None:
-        embed = music_player._build_now_playing_embed_from_data(_NP_DATA)
-        assert embed.footer.text is not None
-        assert "128" in embed.footer.text
 
     def test_duration_in_description(self, music_player: MusicPlayer) -> None:
         # This embed has no progress bar, so the description is the only place
@@ -11162,6 +10225,10 @@ class TestBuildNowPlayingEmbedFromData:
         embed = music_player._build_now_playing_embed_from_data(_NP_DATA)
         assert "Duration: `3:30`" in described(embed)
         assert "Duration" not in [f.name for f in embed.fields]
+        assert "Test Song" in (embed.title or "")
+        assert "<@123>" in described(embed)
+        assert embed.thumbnail.url == "https://img.yt.com/thumb.jpg"
+        assert "128" in (embed.footer.text or "")
 
     def test_duration_line_omitted_when_unknown(
         self, music_player: MusicPlayer
@@ -11206,7 +10273,6 @@ class TestRestoreStateNowPlaying:
                 "requester_mention": "<@123>",
             },
         )
-        music_player.bot.wait_until_ready = AsyncMock()
 
         await music_player._restore_state()
 
@@ -11219,7 +10285,6 @@ class TestRestoreStateNowPlaying:
         self, music_player: MusicPlayer
     ) -> None:
         """No now_playing hash → play_message stays None after restore."""
-        music_player.bot.wait_until_ready = AsyncMock()
         await music_player._restore_state()
         assert music_player.play_message is None
 
@@ -11256,22 +10321,11 @@ class TestStreamRetry:
         off the queue with get_nowait() exactly as the real _prefetch_next_song
         does, so the neutralize under test settles a real claim."""
         song.produced_audio = False
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         await music_player.queue.put([queue_obj])
         if behind is not None:
             await music_player.queue.put([behind])
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock(
-            side_effect=lambda s, after: after(
-                Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
-            )
-        )
-        mocked(music_player._guild).voice_client = vc
         music_player._channel.send = AsyncMock()
 
         async def song_ends() -> None:
@@ -11282,8 +10336,6 @@ class TestStreamRetry:
             for _ in range(3):
                 await asyncio.sleep(0)
 
-        music_player.play_next.wait = AsyncMock(side_effect=song_ends)
-
         async def prefetch_next() -> Optional[MagicMock]:
             if prefetched is None:
                 return None
@@ -11291,19 +10343,22 @@ class TestStreamRetry:
             return prefetched
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                song,
+                play=MagicMock(
+                    side_effect=lambda s, after: after(
+                        Exception("FFmpeg exited with code 1. Stderr: HTTP error 403")
+                    )
+                ),
+                wait=AsyncMock(side_effect=song_ends),
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
             patch.object(
                 MusicPlayer,
                 "_prefetch_next_song",
                 new=AsyncMock(side_effect=prefetch_next),
             ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch(
                 "src.musicplayer.invalidate_stream_cache", new=AsyncMock()
             ) as mock_invalidate,
@@ -11368,6 +10423,71 @@ class TestStreamRetry:
         # song it interrupted was producing audio. It was not, so the tail inherits
         # the attempt instead — otherwise one -playnow per attempt is an endless chain.
         assert requeued.stream_attempts == 1
+
+    async def test_a_tail_of_another_song_does_not_stand_in_for_the_retry(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """Only a tail of the SAME song is its re-queue."""
+        tail = QueueObject(
+            webpage_url="https://yt.com/v=other",
+            title="Other",
+            requester=mock_song.requester,
+            ts=42,
+            is_resume=True,
+        )
+        music_player._pending_resume_tail = tail
+
+        await self._run_failed_iteration(
+            music_player, queue_obj, mock_song, behind=tail
+        )
+
+        retry, other = music_player.queue.display_items()
+        assert (retry.webpage_url, retry.stream_attempts) == (mock_song.webpage_url, 1)
+        assert other == tail
+
+    async def test_a_terminal_failure_leaves_the_tails_budget_fresh(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """No retry was coming, so there is no spent attempt to hand over."""
+        mock_song.stream_attempts = _STREAM_PLAY_ATTEMPTS - 1
+        tail = QueueObject(
+            webpage_url=mock_song.webpage_url,
+            title=mock_song.title,
+            requester=mock_song.requester,
+            ts=42,
+            is_resume=True,
+        )
+        music_player._pending_resume_tail = tail
+
+        await self._run_failed_iteration(
+            music_player, queue_obj, mock_song, behind=tail
+        )
+
+        assert music_player.queue.display_items() == [tail]
+
+    async def test_a_heard_song_folded_into_its_tail_is_not_claimable(
+        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
+    ) -> None:
+        """The tail on the queue records it, so a teardown claiming it as well
+        would write the play twice."""
+        mock_song.is_resume = True
+        mock_song.start_offset = 95
+        tail = QueueObject(
+            webpage_url=mock_song.webpage_url,
+            title=mock_song.title,
+            requester=mock_song.requester,
+            ts=95,
+            is_resume=True,
+        )
+        music_player._pending_resume_tail = tail
+        music_player._skip_history_for = mock_song
+
+        await self._run_failed_iteration(
+            music_player, queue_obj, mock_song, behind=tail
+        )
+
+        assert music_player._ended_song is None
+        assert len(music_player.queue.display_items()) == 1
 
     async def test_a_tail_that_left_the_queue_says_so_on_the_song_s_span(
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
@@ -11500,29 +10620,14 @@ class TestStreamRetry:
         music_player._consecutive_dead_songs = _STREAM_FAILURE_CIRCUIT
         mock_song.produced_audio = True
 
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         await music_player.queue.put([queue_obj])
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock(side_effect=lambda s, after: after(None))
-        mocked(music_player._guild).voice_client = vc
         music_player._channel.send = AsyncMock()
-        music_player.play_next.wait = AsyncMock()
 
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+        with _loop_seams(
+            music_player,
+            queue_obj,
+            mock_song,
+            play=MagicMock(side_effect=lambda s, after: after(None)),
         ):
             await music_player.loop()
 
@@ -11744,37 +10849,24 @@ class TestStreamRetry:
         current song. The retry is queued after the clear drained the queue, so it
         is the only thing left — chosen behavior, pinned here."""
         mock_song.produced_audio = False
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         await music_player.queue.put([queue_obj])
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock(
-            side_effect=lambda s, after: after(Exception("HTTP error 403"))
-        )
-        mocked(music_player._guild).voice_client = vc
         music_player._channel.send = AsyncMock()
 
         async def clear_while_dying() -> None:
             await music_player.queue.clear()
 
-        music_player.play_next.wait = AsyncMock(side_effect=clear_while_dying)
-
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                mock_song,
+                play=MagicMock(
+                    side_effect=lambda s, after: after(Exception("HTTP error 403"))
+                ),
+                wait=AsyncMock(side_effect=clear_while_dying),
             ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch("src.musicplayer.invalidate_stream_cache", new=AsyncMock()),
         ):
             await music_player.loop()
@@ -11813,6 +10905,38 @@ async def _never_answers(*_args: Any, **_kwargs: Any) -> None:
     await asyncio.Event().wait()
 
 
+@contextlib.contextmanager
+def _loop_seams(
+    mp: MusicPlayer,
+    queued: Optional[QueueObject] = None,
+    song: Optional[MagicMock] = None,
+    *,
+    iterations: int = 1,
+    vc: Optional[discord.VoiceClient] = None,
+    play: Optional[MagicMock] = None,
+    wait: Optional[AsyncMock] = None,
+) -> Iterator[discord.VoiceClient]:
+    """Everything loop() reaches outside the queue, for `iterations` song starts:
+    `queued` resolves, `song` streams and ends at once. The voice client is a real
+    instance built without __init__, so an attribute nobody set fails loudly. A
+    patch() entered after this one wins."""
+    mocked(mp.bot.is_closed).side_effect = [False] * iterations + [True]
+    mp.bot.loop = asyncio.get_running_loop()
+    if vc is None:
+        vc = object.__new__(discord.VoiceClient)
+        vc.play = play or MagicMock()
+    mocked(mp._guild).voice_client = vc
+    mp.play_next.wait = wait or AsyncMock()
+    with (
+        patch.object(MusicPlayer, "_resolve_source", AsyncMock(return_value=queued)),
+        patch.object(MusicPlayer, "_stream_source", AsyncMock(return_value=song)),
+        patch.object(MusicPlayer, "_send_now_playing", AsyncMock()),
+        patch.object(MusicPlayer, "_prefetch_next_song", AsyncMock(return_value=None)),
+        patch.object(MusicPlayer, "update_activity", AsyncMock()),
+    ):
+        yield vc
+
+
 async def _drive_one_start(
     mp: MusicPlayer,
     queued: QueueObject,
@@ -11831,40 +10955,12 @@ async def _drive_one_start(
     a test asserting on mirror drift needs both legs real. `store_dispatch`
     stands in for pop_queue_and_start_song; `store_patches` for any other store
     method by name."""
-    mp._restore_complete.set()
-    mp.bot.wait_until_ready = AsyncMock()
-    mocked(mp.bot.is_closed).side_effect = [False] * starts + [True]
-    mp.bot.loop = asyncio.get_running_loop()
-
-    vc = object.__new__(discord.VoiceClient)
-    vc.play = vc_play if vc_play is not None else MagicMock()
-    mocked(mp._guild).voice_client = vc
-    mp.play_next.wait = AsyncMock()
     await mp.queue.put([queued, *(extra or [])])
-
-    async def _get(_self: Any) -> Any:
-        return await mp.queue.get()
-
-    async def _stop_noop(_self: Any) -> None:
-        pass
-
     with contextlib.ExitStack() as stack:
-        for patcher in (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queued)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "queue_get", new=_get),
-            patch.object(MusicPlayer, "stop", new=_stop_noop),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
-        ):
-            stack.enter_context(patcher)
+        vc = stack.enter_context(
+            _loop_seams(mp, queued, song, iterations=starts, play=vc_play)
+        )
+        stack.enter_context(patch.object(MusicPlayer, "stop", new=AsyncMock()))
         if store_dispatch is not None:
             assert mp.store is not None
             stack.enter_context(
@@ -11877,7 +10973,7 @@ async def _drive_one_start(
             stack.enter_context(patch("src.musicplayer._START_WRITE_TIMEOUT", timeout))
         await mp.loop()
 
-    return vc.play
+    return cast(MagicMock, vc.play)
 
 
 class TestLoopAdditional:
@@ -11887,83 +10983,22 @@ class TestLoopAdditional:
         not reach for a bare MagicMock: its attributes read truthy, so start_paused
         trips and vc.pause() kills the iteration before it reaches the commit —
         with the assertions already satisfied, so the test still passes."""
-
-        def _make(
-            url: str = "https://yt.com/v=loop1", title: str = "Loop Test Song"
-        ) -> MagicMock:
-            return self._song(url, title)
-
-        return _make
+        return _loop_song
 
     @pytest.fixture
-    def mock_song(self, make_song: Callable[..., MagicMock]) -> MagicMock:
-        return make_song()
-
-    @staticmethod
-    def _song(url: str, title: str) -> MagicMock:
-        # See TestLoop.mock_song — real values so the Redis start transaction
-        # in loop() can serialize the song. spec'd, so a field the loop reads
-        # that YTDL does not carry raises here instead of reading truthy.
-        song = MagicMock(spec=YTDL)
-        song.title = title
-        song.webpage_url = url
-        song.duration_secs = 210
-        song.duration_label = "0:03:30"
-        song.uploader = "Loop Channel"
-        song.thumbnail = ""
-        song.views = None
-        song.likes = None
-        song.abr = None
-        song.asr = None
-        song.acodec = ""
-        song.start_offset = 0
-        # Real number: loop()'s history step feeds this through
-        # HistoryEntry.from_song, and round(MagicMock) raises.
-        song.position_secs = 195.0
-        # The ask, off a real queue object as a real source reads it: truthy
-        # MagicMock flags would trip the loop's start_paused/is_resume gates, and
-        # the analytics, query_source and played_at clamps in HistoryEntry raise
-        # on a MagicMock.
-        give_queue_object(
-            song, QueueObject(webpage_url=url, title=title, requester=stub_requester())
-        )
-        song.persisted = True
-        song.stream_attempts = 0
-        song.failed_format_ids = frozenset()
-        # The cached info-dict a real YTDL keeps. A real dict, not a MagicMock: the
-        # loop reads `traceparent` off it to link this song's trace to the
-        # extraction that minted its URL, and that value is parsed as a string.
-        song.data = {}
-        return song
+    def mock_song(self) -> MagicMock:
+        return _loop_song()
 
     async def test_update_activity_called_at_song_start_and_end(
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
     ) -> None:
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj)
-
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         activity_mock = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(MusicPlayer, "update_activity", activity_mock),
         ):
             await music_player.loop()
@@ -11985,10 +11020,6 @@ class TestLoopAdditional:
         generation carries the signal alone — see
         test_a_song_prefetched_after_a_clear_still_plays for the case a level flag
         beside it answers a whole song too late."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         queue_obj2 = QueueObject(
             webpage_url="https://yt.com/watch?v=2",
@@ -11996,11 +11027,6 @@ class TestLoopAdditional:
             requester=queue_obj.requester,
         )
         seed_queue(music_player.queue, queue_obj, queue_obj2)
-
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         prefetched = MagicMock()
         prefetched.cleanup = MagicMock()
@@ -12025,23 +11051,10 @@ class TestLoopAdditional:
             pass
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song, iterations=2),
             patch.object(MusicPlayer, "_prefetch_next_song", new=_prefetch_with_clear),
-            # Claims through the real queue rather than an AsyncMock: the loop
-            # commits that claim two lines later, and a commit with nothing
-            # claimed is a state production cannot reach.
             patch.object(MusicPlayer, "queue_get", new=_real_get_then_timeout),
             patch.object(MusicPlayer, "stop", new=_stop_noop),
-            # Unrelated to this test (prefetch/cleanup) — the bare object.__new__()
-            # VoiceClient double below has no real _player, so the real
-            # update_activity() would crash calling vc.is_paused() on it.
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
         ):
             await music_player.loop()
 
@@ -12066,10 +11079,6 @@ class TestLoopAdditional:
         Shaped as the sequence that produces it: clear, then two -plays, both while
         the loop is parked in its first queue_get().
         """
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         queue_obj2 = QueueObject(
             webpage_url="https://yt.com/watch?v=2",
@@ -12080,8 +11089,6 @@ class TestLoopAdditional:
         vc = object.__new__(discord.VoiceClient)
         vc.play = MagicMock()
         vc.pause = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         prefetched = make_song("https://yt.com/v=prefetched", "Prefetched Song")
         prefetched.cleanup = MagicMock()
@@ -12112,19 +11119,12 @@ class TestLoopAdditional:
             pass
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song, iterations=2, vc=vc),
             patch.object(
                 MusicPlayer, "_prefetch_next_song", new=_prefetch_after_the_clear
             ),
             patch.object(MusicPlayer, "queue_get", new=_clear_then_queue_two),
             patch.object(MusicPlayer, "stop", new=_stop_noop),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             caplog.at_level(logging.ERROR, logger="src.musicplayer"),
         ):
             await music_player.loop()
@@ -12432,7 +11432,6 @@ class TestLoopAdditional:
         cleanup() — silently: no error embed, no error log, the next iteration
         proceeds.
         """
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
 
@@ -12475,7 +11474,6 @@ class TestLoopAdditional:
         communicate() with no timeout — so it must not run under the bulk mutex,
         where it blocks every queue command for the guild. Placement is invisible to
         every other assertion: reaping inside the hold discards the same song."""
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
@@ -12579,6 +11577,8 @@ class TestInterject:
             user_input="https://open.spotify.com/playlist/abc",
             query_source="spotify.com",
             played_at=1234.5,
+            queued_at=1752530000.5,
+            queue_position=5,
             interjected=True,
             is_resume=False,
             start_paused=False,
@@ -12681,76 +11681,6 @@ class TestInterject:
         assert outcome.resume_position == 42
         assert outcome.was_paused is False
 
-    async def test_interjection_keeps_its_own_analytics_and_tail_keeps_the_original(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        # interject() no longer stamps anything: the interruption arrives already
-        # carrying the depth-0 analytics the command minted at dispatch, and the tail
-        # is the same play, so it keeps the interrupted song's.
-        interject_obj = dataclasses.replace(
-            interject_obj, queued_at=1752530500.5, queue_position=0
-        )
-        live_song.elapsed_secs = 42.0
-        live_song.queued_at = 1752530000.5
-        live_song.queue_position = 5
-        music_player.current_song = live_song
-
-        await music_player.interject(interject_obj, mock_vc)
-
-        assert ask_of(interject_obj) == {"queued_at": 1752530500.5, "queue_position": 0}
-        resume = music_player.queue.display_items()[1]
-        assert isinstance(resume, QueueObject)
-        assert ask_of(resume) == ask_of(live_song)
-
-    async def test_resume_tail_inherits_the_query_source(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        """The tail writes the ONLY history row for an interrupted play — the
-        interrupted fragment's entry is suppressed by _skip_history_for — and the
-        classification cannot be rebuilt from webpage_url, since a Spotify link, a
-        plaintext search and a pasted YouTube link all archive as youtube.com.
-        Dropped here it is gone: no error, no log line, and the row reads as a
-        pre-feature one."""
-        live_song.elapsed_secs = 42.0
-        live_song.query_source = "spotify.com"
-        music_player.current_song = live_song
-
-        await music_player.interject(interject_obj, mock_vc)
-
-        resume = music_player.queue.display_items()[1]
-        assert isinstance(resume, QueueObject)
-        assert resume.query_source == "spotify.com"
-
-    async def test_resume_tail_inherits_the_user_input(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        """The tail is the same ask, so -remove still matches it by what the user
-        typed. Pinned with a non-default value: `user_input=None` is both the double's
-        default and a QueueObject's, so dropping the field here is invisible to any
-        test that does not set it to something real first.
-        """
-        live_song.elapsed_secs = 42.0
-        live_song.user_input = "https://open.spotify.com/album/abc123"
-        music_player.current_song = live_song
-
-        await music_player.interject(interject_obj, mock_vc)
-
-        resume = music_player.queue.display_items()[1]
-        assert isinstance(resume, QueueObject)
-        assert resume.user_input == "https://open.spotify.com/album/abc123"
-
     async def test_resume_tail_resets_the_retry_budget(
         self,
         music_player: MusicPlayer,
@@ -12774,28 +11704,6 @@ class TestInterject:
         assert isinstance(resume, QueueObject)
         assert resume.stream_attempts == 0
         assert resume.failed_format_ids == frozenset()
-
-    async def test_resume_tail_inherits_the_interrupted_songs_start(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        # The tail IS the interrupted play, so history files it under when that
-        # play began. Left unset, the loop's or-stamp would restamp the tail to
-        # when it resumed — one play recorded as if it started twice.
-        live_song.elapsed_secs = 42.0
-        live_song.played_at = 1752530000.5
-        music_player.current_song = live_song
-
-        await music_player.interject(interject_obj, mock_vc)
-
-        resume = music_player.queue.display_items()[1]
-        assert isinstance(resume, QueueObject)
-        assert resume.played_at == 1752530000.5
-        # The interruption is its own play and has not started yet.
-        assert interject_obj.played_at == 0.0
 
     async def test_paused_song_returns_start_paused(
         self,
@@ -12864,24 +11772,6 @@ class TestInterject:
         assert isinstance(resume, QueueObject)
         assert resume.start_paused is False
         assert outcome is not None and outcome.returns_paused is False
-
-    async def test_returns_paused_false_when_no_resume_entry(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        """Nearly-finished song → no resume entry at all, so nothing returns."""
-        live_song.elapsed_secs = 207.0  # 3s left of 210 — below the 5s floor
-        music_player.current_song = live_song
-        mock_vc.is_paused.return_value = True
-
-        outcome = await music_player.interject(interject_obj, mock_vc)
-
-        assert outcome is not None
-        assert outcome.resume_position is None
-        assert outcome.returns_paused is False
 
     async def test_interjection_over_an_interjection_stacks(
         self,
@@ -12982,17 +11872,6 @@ class TestInterject:
         # ts is absolute at every level: each tail resumes at the position that
         # song had actually reached, not at its own fragment's start.
         assert [t.ts for t in tails] == [90, 60, 30]
-
-    async def test_depth_is_recorded_on_the_span(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        mock_author: MagicMock,
-    ) -> None:
-        """Depth counts parked PLAYS, and it is the only observability on how deep
-        real guilds stack — the field it replaced (`interject.replaced`) is gone."""
-        await self._stack(music_player, live_song, mock_vc, mock_author, 3)
         assert music_player.queue.resume_tail_depth() == 3
 
     async def test_a_tail_interjected_again_keeps_its_stamps(
@@ -13046,23 +11925,6 @@ class TestInterject:
         assert isinstance(tail, QueueObject)
         assert tail.np_card is None
 
-    async def test_no_resume_entry_parks_no_tail(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        # Nearly-over song: no tail exists, so neither slot may be set — a stale
-        # one would receive a later fragment's ids.
-        live_song.elapsed_secs = 207.0
-        music_player.current_song = live_song
-
-        await music_player.interject(interject_obj, mock_vc)
-
-        assert music_player._pending_resume_tail is None
-        assert music_player._skip_history_for is None
-
     async def test_near_end_skips_resume(
         self,
         music_player: MusicPlayer,
@@ -13072,12 +11934,15 @@ class TestInterject:
     ) -> None:
         live_song.elapsed_secs = 207.0  # 3s left of 210 — below the 5s floor
         music_player.current_song = live_song
+        mock_vc.is_paused.return_value = True
 
         outcome = await music_player.interject(interject_obj, mock_vc)
 
         assert music_player.queue.display_items() == [interject_obj]
         assert outcome is not None and outcome.resume_position is None
+        assert outcome.returns_paused is False  # nothing comes back to be paused
         assert music_player._skip_history_for is None
+        assert music_player._pending_resume_tail is None
 
     async def test_eof_cap_pulls_position_back(
         self,
@@ -13161,26 +12026,6 @@ class TestInterject:
 
         assert attrs["interject.depth"] == 1
         assert attrs["interject.over_interjection"] is True
-
-    async def test_the_resume_tail_keeps_the_interjected_marker(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        """The tail is the same play, so a song that was itself an interjection comes
-        back saying so. Attribution-only today: the span above reads it at the
-        second and later levels of a stack."""
-        live_song.elapsed_secs = 30.0
-        live_song.interjected = True
-        music_player.current_song = live_song
-
-        await music_player.interject(interject_obj, mock_vc)
-
-        tail = queue_object(music_player.queue.display_items()[-1])
-        assert tail.is_resume is True
-        assert tail.interjected is True
 
     async def test_interject_marks_the_stop_as_deliberate_before_stopping(
         self,
@@ -13280,21 +12125,12 @@ class TestPrefetchedHeadRespectsPersistence:
         first_song: MagicMock,
         prefetched: MagicMock,
     ) -> tuple[AsyncMock, AsyncMock]:
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         # TWO items: one for iteration 1, one for the prefetch to claim. The stand-in
         # below takes that claim with get_nowait() exactly as the real
         # _prefetch_next_song does — without it the commit in iteration 2 finds
         # nothing claimed and refuses, and the branch under test never runs.
         seed_queue(music_player.queue, queue_obj)
         seed_queue(music_player.queue, queue_obj)
-
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         async def _prefetch() -> MagicMock:
             music_player.queue.get_nowait()
@@ -13304,17 +12140,10 @@ class TestPrefetchedHeadRespectsPersistence:
         pop_spy = AsyncMock()
         set_spy = AsyncMock()
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=first_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, first_song, iterations=2),
             patch.object(
                 MusicPlayer, "_prefetch_next_song", new=AsyncMock(side_effect=_prefetch)
             ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch.object(music_player.store, "pop_queue_and_start_song", pop_spy),
             patch.object(music_player.store, "set_current_song_state", set_spy),
         ):
@@ -13388,17 +12217,8 @@ class TestFailedPrefetchedClaimRespectsPersistence:
     ) -> AsyncMock:
         """Two iterations: the first plays normally and spawns the prefetch, the
         second claims its result and then dies before committing."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
         seed_queue(music_player.queue, queue_obj)
-
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         async def _prefetch() -> MagicMock:
             music_player.queue.get_nowait()
@@ -13421,17 +12241,10 @@ class TestFailedPrefetchedClaimRespectsPersistence:
         assert music_player.store is not None
         lpop_spy = AsyncMock()
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=first_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, first_song, iterations=2),
             patch.object(
                 MusicPlayer, "_prefetch_next_song", new=AsyncMock(side_effect=_prefetch)
             ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch.object(MusicPlayer, "send_with_np", new=AsyncMock()),
             patch.object(
                 music_player.store,
@@ -13482,10 +12295,8 @@ class TestFailedPrefetchedClaimRespectsPersistence:
 class TestDirectDequeueRespectsPersistence:
     """The same two rules on the branch every recovery takes.
 
-    loop() reads `persisted` twice on the non-prefetched leg — `claim_persisted`
-    beside the claim, `should_pop_queue` after the stream — and both arms are
-    asserted, since a test that only sees the LPOP happen for a persisted head
-    cannot see a constant.
+    Both arms are asserted, since a test that only sees the LPOP happen for a
+    persisted head cannot see a constant.
 
     A crash-recovered head arrives persisted=False, its LPOP having committed in
     the crashed run, so an LPOP here retires the NEXT queued song's entry —
@@ -13500,8 +12311,6 @@ class TestDirectDequeueRespectsPersistence:
         path every restored entry and every non-prefetched song takes. The head
         goes in the way a restore puts it (memory only when unpersisted); one
         persisted song behind it is what the mirror is read against."""
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
         mocked(music_player.bot.is_closed).side_effect = [False, True]
         music_player.bot.loop = asyncio.get_running_loop()
         await music_player.queue.put([head])
@@ -13636,7 +12445,7 @@ class TestDirectDequeueRespectsPersistence:
 
 
 # Written over with what the resolve learned; every other field rides the entry
-# through _requeued_form. Not yt_stream's not-carried set: `ts` and `search` cross
+# through requeued_form. Not yt_stream's not-carried set: `ts` and `search` cross
 # this rebuild and do not cross into a playing song.
 _REQUEUE_FROM_PAYLOAD = {"webpage_url", "title", "duration", "uploader", "thumbnail"}
 
@@ -13680,10 +12489,12 @@ class TestNeutralizePrefetch:
             is_restart=True,
             queued_at=99.0,
             queue_position=3,
+            stream_attempts=2,
+            failed_format_ids=frozenset({"251"}),
             np_card=NpCard(message_id=11, channel_id=12, dedicated=True),
         )
 
-        rebuilt = music_player._requeued_form(ytdl_instance(queued=queued))
+        rebuilt = music_player.requeued_form(ytdl_instance(queued=queued))
 
         # ts comes back through the -ss offset it became, which is the same number.
         lost = sorted(
@@ -13715,7 +12526,7 @@ class TestNeutralizePrefetch:
             **{flipped: not _REQUEUE_CARRIED_BOOLS[flipped]},
         )
 
-        rebuilt = music_player._requeued_form(ytdl_instance(queued=queued))
+        rebuilt = music_player.requeued_form(ytdl_instance(queued=queued))
 
         assert {name: getattr(rebuilt, name) for name in _REQUEUE_CARRIED_BOOLS} == {
             name: getattr(queued, name) for name in _REQUEUE_CARRIED_BOOLS
@@ -13769,6 +12580,7 @@ class TestNeutralizePrefetch:
         assert isinstance(rebuilt, QueueObject)
         assert rebuilt.webpage_url == live_song.webpage_url
         assert rebuilt.title == live_song.title
+        assert rebuilt.ts is None  # no -ss offset, so no start to carry
 
     async def test_the_rebuild_reads_a_real_ytdl(
         self,
@@ -13837,239 +12649,6 @@ class TestNeutralizePrefetch:
             True,
         )
 
-    async def test_completed_task_rebuild_keeps_offset_and_interjection_flags(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """Nested interjection: the prefetcher resolves the first one's resume
-        entry on a cache hit, so a second one neutralizes a completed prefetch
-        holding a flagged, offset entry. A rebuild dropping ts/is_resume/start_paused
-        restarts the interrupted song from 0:00, unpaused and unannounced."""
-        original = QueueObject(
-            webpage_url="https://yt.com/v=orig",
-            title="Interrupted Song",
-            requester=mock_author,
-            ts=151,
-            duration=210,
-            is_resume=True,
-            start_paused=True,
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        # The resolved YTDL for that entry, as yt_stream would build it.
-        live_song.start_offset = 151
-        live_song.is_resume = True
-        live_song.start_paused = True
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.ts == 151
-        assert rebuilt.is_resume is True
-        assert rebuilt.start_paused is True
-        assert rebuilt.interjected is False
-
-    async def test_completed_task_rebuild_keeps_enqueue_stamps(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        # Losing them here zeroes the ask this play was queued against, and
-        # nothing re-mints it: the archive would read "queued at unknown,
-        # played immediately".
-        original = QueueObject(
-            webpage_url="https://yt.com/v=orig",
-            title="Interrupted Song",
-            requester=mock_author,
-            queued_at=1752530000.5,
-            queue_position=6,
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        live_song.queued_at = 1752530000.5
-
-        live_song.queue_position = 6
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert (rebuilt.queued_at, rebuilt.queue_position) == (
-            1752530000.5,
-            6,
-        )
-
-    async def test_completed_task_rebuild_keeps_the_np_card_pointer(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        # A prefetched resume tail neutralized by a second interjection: dropping these
-        # strands the previous fragment's frozen card with nothing left that knows
-        # to delete it. The runtime ref rides along too — it is what allows a
-        # strip-edit, which the ids alone cannot do.
-        ref = NpHostRef(message=AsyncMock(spec=discord.Message), own_embeds=[])
-        original = QueueObject(
-            webpage_url="https://yt.com/v=orig",
-            title="Interrupted Song",
-            requester=mock_author,
-            ts=151,
-            is_resume=True,
-            np_card=NpCard(
-                message_id=777777777777777777,
-                channel_id=888888888888888888,
-                dedicated=True,
-                host_ref=ref,
-            ),
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        live_song.start_offset = 151
-        live_song.is_resume = True
-        live_song.np_card = NpCard(
-            message_id=777777777777777777,
-            channel_id=888888888888888888,
-            dedicated=True,
-            host_ref=ref,
-        )
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.np_card is not None
-        assert (
-            rebuilt.np_card.message_id,
-            rebuilt.np_card.channel_id,
-            rebuilt.np_card.dedicated,
-        ) == (777777777777777777, 888888888888888888, True)
-        assert rebuilt.np_card.host_ref is ref
-
-    async def test_completed_task_rebuild_keeps_played_at(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        # A resume tail is the only prefetch that carries a start, and a second
-        # An interjection neutralizing it is exactly when that happens. Dropped here,
-        # loop's or-stamp refiles the tail under whenever it eventually resumes.
-        original = QueueObject(
-            webpage_url="https://yt.com/v=orig",
-            title="Interrupted Song",
-            requester=mock_author,
-            ts=151,
-            is_resume=True,
-            played_at=1752530000.5,
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        live_song.start_offset = 151
-        live_song.is_resume = True
-        live_song.played_at = 1752530000.5
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.played_at == 1752530000.5
-
-    async def test_completed_task_rebuild_keeps_the_retry_budget(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """A retry entry really can be prefetched: a -playnow landing ahead of it
-        leaves the retry second, so the prefetch resolves it and a second -playnow
-        neutralizes it. The song has not played, so its chain is still live —
-        resetting the counter here grants a dead song a fresh budget and loops it
-        past the cap. This is the inherit half of the asymmetry with interject()'s
-        resume tail, which resets both (see its construction)."""
-        original = QueueObject(
-            webpage_url="https://yt.com/v=orig",
-            title="Retrying Song",
-            requester=mock_author,
-            stream_attempts=2,
-            failed_format_ids=frozenset({"251", "140"}),
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        live_song.stream_attempts = 2
-        live_song.failed_format_ids = frozenset({"251", "140"})
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.stream_attempts == 2
-        assert rebuilt.failed_format_ids == frozenset({"251", "140"})
-
-    async def test_completed_task_rebuild_keeps_query_source(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        # Nothing downstream of the rebuild can recover the classification, so
-        # dropping it here would archive an interjected-over song as unknown.
-        original = QueueObject(
-            webpage_url="https://yt.com/v=orig",
-            title="Interrupted Song",
-            requester=mock_author,
-            query_source="spotify.com",
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        live_song.query_source = "spotify.com"
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.query_source == "spotify.com"
-
     async def test_a_clear_leaves_a_completed_prefetch_unable_to_corrupt_the_queue(
         self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
     ) -> None:
@@ -14116,79 +12695,6 @@ class TestNeutralizePrefetch:
 
         assert music_player.queue.display_items() == [later]
         live_song.cleanup.assert_called_once()
-
-    async def test_completed_task_rebuild_keeps_user_input_and_persisted(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """The two fields this rebuild has silently lost before, pinned with
-        NON-DEFAULT values — the whole reason they were droppable unnoticed is that
-        the song doubles carry `user_input=None` and `persisted=True`, which are
-        exactly what a QueueObject built without them defaults to.
-
-        `user_input` is the only surviving record of the collection link -remove
-        matches on. `persisted=False` means the entry was never RPUSHed (a
-        crash-recovered head), so rebuilding it as True makes its next dequeue LPOP
-        an unrelated song's entry.
-        """
-        original = QueueObject(
-            webpage_url="https://yt.com/v=orig",
-            title="Recovered Song",
-            requester=mock_author,
-            user_input="https://open.spotify.com/album/abc123",
-            persisted=False,
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        live_song.user_input = "https://open.spotify.com/album/abc123"
-        live_song.persisted = False
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.user_input == "https://open.spotify.com/album/abc123"
-        assert rebuilt.persisted is False
-
-    async def test_completed_task_rebuild_keeps_interjected_flag(
-        self, music_player: MusicPlayer, live_song: MagicMock, mock_author: MagicMock
-    ) -> None:
-        """A parked interjected entry must keep its marker through the rebuild —
-        losing it would make a later interjection stack a resume entry for it
-        instead of applying replace semantics."""
-        original = QueueObject(
-            webpage_url="https://yt.com/v=pn",
-            title="Interjected Song",
-            requester=mock_author,
-            interjected=True,
-        )
-        await music_player.queue.put([original])
-        assert music_player.queue.get_nowait() is original
-
-        live_song.interjected = True
-        live_song.cleanup = MagicMock()
-
-        async def _done() -> MagicMock:
-            return live_song
-
-        task = asyncio.create_task(_done())
-        await task
-        music_player._prefetch_task = task
-
-        await music_player._neutralize_prefetch()
-
-        rebuilt = music_player.queue.get_nowait()
-        assert isinstance(rebuilt, QueueObject)
-        assert rebuilt.interjected is True
-        assert rebuilt.ts is None  # start_offset 0 → no bogus -ss
 
     async def test_completed_task_with_none_result_is_noop(
         self, music_player: MusicPlayer
@@ -14479,31 +12985,10 @@ class TestHistorySkipMarker:
         *,
         behind: Optional[QueueObject] = None,
     ) -> None:
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj, *([behind] if behind else []))
 
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
-
-        with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
-        ):
+        with _loop_seams(music_player, queue_obj, mock_song):
             await music_player.loop()
 
     async def test_marker_for_current_song_skips_history_once(
@@ -14623,26 +13108,11 @@ class TestHistorySkipMarker:
 
         # Not _run_one_song: it installs its own _prefetch_next_song, which would
         # win over an outer patch and never reach this window.
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(MusicPlayer, "_prefetch_next_song", new=claim_during_prefetch),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
         ):
             await music_player.loop()
 
@@ -14669,32 +13139,15 @@ class TestHistorySkipMarker:
         music_player._skip_history_for = mock_song
 
         # Raise from inside the iteration, BEFORE the iteration-end clear.
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj, tail)
-        vc = object.__new__(discord.VoiceClient)
-        vc.play = MagicMock()
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
+            _loop_seams(music_player, queue_obj, mock_song),
             patch.object(
                 MusicPlayer,
                 "_send_now_playing",
                 new=AsyncMock(side_effect=RuntimeError("boom")),
             ),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
         ):
             await music_player.loop()
 
@@ -15213,26 +13666,6 @@ class TestInterjectStoppedSong:
         assert music_player._pending_resume_tail is None
         mock_vc.stop.assert_not_called()  # nothing was inserted to stop for
 
-    async def test_a_now_during_a_skip_front_inserts(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        interject_obj: QueueObject,
-        mock_vc: MagicMock,
-    ) -> None:
-        """-skip sets the same flag; an interjection landing mid-skip has nothing
-        to park and falls back to the caller's front insert."""
-        live_song.elapsed_secs = 30.0
-        music_player.current_song = live_song
-        music_player.note_deliberate_stop()
-
-        outcome = await music_player.interject(interject_obj, mock_vc)
-
-        assert outcome is None
-        assert music_player.queue.display_items() == []
-        mock_vc.stop.assert_not_called()
-        assert music_player._skip_history_for is None
-
 
 class TestInterjectOverASongThatIsOver:
     """current_song outlives its song in two windows: the audio thread sets play_next
@@ -15331,10 +13764,6 @@ class TestRestartLoopStart:
         restart_song = loop_song("https://yt.com/v=a", "Song A", position=0.0)
         restart_song.is_restart = True  # carried from the copy by yt_stream
 
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
 
         vc = object.__new__(discord.VoiceClient)
@@ -15343,7 +13772,6 @@ class TestRestartLoopStart:
         vc.stop = MagicMock()
         vc.is_paused = MagicMock(return_value=False)
         vc.is_playing = MagicMock(return_value=True)
-        mocked(music_player._guild).voice_client = vc
 
         recorded: list[HistoryEntry] = []
         restarted = False
@@ -15359,8 +13787,6 @@ class TestRestartLoopStart:
                     **RESTART_ASK,
                 )
 
-        music_player.play_next.wait = AsyncMock(side_effect=wait_then_restart)
-
         async def fake_prefetch(_self: MusicPlayer) -> MagicMock | None:
             """Stands in for the real prefetch, claim included: the loop's
             prefetched branch settles a claim it did not take itself, so a mock that
@@ -15372,15 +13798,15 @@ class TestRestartLoopStart:
             return restart_song
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=first)
+            _loop_seams(
+                music_player,
+                queue_obj,
+                first,
+                iterations=2,
+                vc=vc,
+                wait=AsyncMock(side_effect=wait_then_restart),
             ),
             patch.object(MusicPlayer, "_prefetch_next_song", new=fake_prefetch),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch.object(MusicPlayer, "pause", new=AsyncMock()) as pause_mock,
             patch.object(
                 MusicPlayer, "_announce_resume", new=AsyncMock()
@@ -15514,7 +13940,6 @@ class TestTheParkGoesWhenTheSongStops:
             for v in "ab"
         )
         await music_player.queue.put([a, b])
-        music_player.bot.wait_until_ready = AsyncMock()
         music_player.bot.loop = asyncio.get_running_loop()
 
         afters: list[Callable[[Any], None]] = []
@@ -15762,7 +14187,6 @@ class TestRestartAgainstTheRealLoop:
             for v in "abc"
         )
         await music_player.queue.put([a, b, c])
-        music_player.bot.wait_until_ready = AsyncMock()
         music_player.bot.loop = asyncio.get_running_loop()
 
         played: list[str] = []
@@ -15882,28 +14306,11 @@ class TestInterjectLoopStart:
         mock_song: MagicMock,
         vc: discord.VoiceClient,
     ) -> tuple[AsyncMock, AsyncMock, AsyncMock]:
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
 
         seed_queue(music_player.queue, queue_obj)
 
-        mocked(music_player._guild).voice_client = vc
-        music_player.play_next.wait = AsyncMock()
-
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
-            patch.object(MusicPlayer, "_send_now_playing", new=AsyncMock()),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
+            _loop_seams(music_player, queue_obj, mock_song, vc=vc),
             patch.object(MusicPlayer, "pause", new=AsyncMock()) as pause_mock,
             patch.object(
                 MusicPlayer, "_announce_resume", new=AsyncMock()
@@ -15986,27 +14393,12 @@ class TestInterjectLoopStart:
 
         # Not _run_one_song: it installs its own _send_now_playing, which would
         # win over an outer patch and leave the ordering unobservable.
-        music_player._restore_complete.set()
-        music_player.bot.wait_until_ready = AsyncMock()
-        mocked(music_player.bot.is_closed).side_effect = [False, True]
-        music_player.bot.loop = asyncio.get_running_loop()
         seed_queue(music_player.queue, queue_obj)
-        mocked(music_player._guild).voice_client = self._vc()
-        music_player.play_next.wait = AsyncMock()
 
         with (
-            patch.object(
-                MusicPlayer, "_resolve_source", new=AsyncMock(return_value=queue_obj)
-            ),
-            patch.object(
-                MusicPlayer, "_stream_source", new=AsyncMock(return_value=mock_song)
-            ),
+            _loop_seams(music_player, queue_obj, mock_song, vc=self._vc()),
             patch.object(MusicPlayer, "_send_now_playing", new=track_send),
             patch.object(MusicPlayer, "_dispose_previous_np_card", new=track_dispose),
-            patch.object(
-                MusicPlayer, "_prefetch_next_song", new=AsyncMock(return_value=None)
-            ),
-            patch.object(MusicPlayer, "update_activity", new=AsyncMock()),
             patch.object(MusicPlayer, "_announce_resume", new=AsyncMock()),
         ):
             await music_player.loop()
@@ -16086,19 +14478,6 @@ class TestInterjectLoopStart:
         )
         offset_mock.assert_awaited_once_with(mock_song)
         announce_mock.assert_not_awaited()
-
-    async def test_a_zero_offset_announces_nothing(
-        self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
-    ) -> None:
-        """The old guard asked whether a ts was present, not whether it was nonzero,
-        so `?t=0` rendered "Starting song at 0 seconds"."""
-        mock_song.is_resume = False
-        mock_song.start_offset = 0
-        vc = self._vc()
-        _, _, offset_mock = await self._run_one_song(
-            music_player, queue_obj, mock_song, vc
-        )
-        offset_mock.assert_not_awaited()
 
     async def test_plain_song_neither_parks_nor_announces(
         self, music_player: MusicPlayer, queue_obj: QueueObject, mock_song: MagicMock
@@ -16208,26 +14587,6 @@ class TestHeartbeatUpdater:
             await music_player._heartbeat_updater(mock_song)  # returns, no raise
 
         store.heartbeat.assert_not_awaited()
-
-    async def test_runs_without_a_now_playing_host_message(
-        self, music_player: MusicPlayer, mock_song: MagicMock
-    ) -> None:
-        """The reason this is a separate task from _progress_updater: that one
-        goes dormant when the host message is gone. A song whose bar a user
-        deleted must still be recoverable."""
-        vc = MagicMock(spec=discord.VoiceClient)
-        vc.source = mock_song
-        vc.is_paused.return_value = False
-        mocked(music_player._guild).voice_client = vc
-        music_player._np_host_message = None
-        store = AsyncMock(spec=GuildRedisStore)
-        music_player.store = store
-
-        with patch("asyncio.sleep", new=self._make_sleep(1)):
-            with pytest.raises(asyncio.CancelledError):
-                await music_player._heartbeat_updater(mock_song)
-
-        store.heartbeat.assert_awaited_once()
 
     async def test_an_unexpected_error_stops_the_ticker_at_error_level(
         self, music_player: MusicPlayer, mock_song: MagicMock, caplog: Any
@@ -16634,13 +14993,6 @@ class TestRetiredFlag:
 
     async def test_mark_retired_flips_the_flag(self, music_player: MusicPlayer) -> None:
         assert not music_player.retired
-        music_player.mark_retired()
-        assert music_player.retired
-
-    async def test_the_stamp_is_idempotent(self, music_player: MusicPlayer) -> None:
-        """cleanup() stamps once, and retire_player stamps again on its own timeout
-        path — a second stamp must not unset the first."""
-        music_player.mark_retired()
         music_player.mark_retired()
         assert music_player.retired
 

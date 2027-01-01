@@ -234,37 +234,29 @@ def _field_value(value: str) -> str:
 
 
 def _build_now_playing_base_embed(
-    *,
-    title: str,
-    description: str,
-    webpage_url: str,
-    uploader: str,
-    views: str,
-    likes: str,
-    abr: str,
-    asr: str,
-    acodec: str,
-    thumbnail: str,
+    data: NowPlayingData, *, title: str, description: str
 ) -> discord.Embed:
     """Shared field layout for the live (YTDL-backed) and recovered
     (NowPlayingData-backed) now-playing embeds. Duration is not a field (the bar or
     the description carries it), nor is the URL (the title links to it). Any value
     can be blank, hence _field_value on every one."""
-    title = truncate_embed_title(title)
     embed = (
         discord.Embed(
-            title=title,
-            url=webpage_url,
+            title=truncate_embed_title(title),
+            url=data.webpage_url,
             description=description,
             color=discord.Color.green(),
         )
-        .add_field(name="Channel", value=_field_value(uploader))
-        .add_field(name="Views", value=_field_value(views))
-        .add_field(name="Likes", value=_field_value(likes))
-        .set_footer(text=f"Avg Bitrate: {abr} | Avg Sampling: {asr} | Acodec: {acodec}")
+        .add_field(name="Channel", value=_field_value(data.uploader))
+        .add_field(name="Views", value=_field_value(data.view_count))
+        .add_field(name="Likes", value=_field_value(data.like_count))
+        .set_footer(
+            text=f"Avg Bitrate: {data.abr} | Avg Sampling: {data.asr} "
+            f"| Acodec: {data.acodec}"
+        )
     )
-    if thumbnail:
-        embed.set_thumbnail(url=thumbnail)
+    if data.thumbnail:
+        embed.set_thumbnail(url=data.thumbnail)
     return embed
 
 
@@ -815,15 +807,21 @@ class MusicPlayer:
             return None
         # Captured before cleanup()'s retire_np_host_on_stop() disposes of it: the
         # history row names this message.
-        host = self._np_host_message
-        entry = HistoryEntry.from_song(
+        entry = self._history_entry(song, self._np_host_message)
+        self._skip_history_for = song
+        return entry
+
+    def _history_entry(
+        self, song: YTDL, host: Optional[discord.Message]
+    ) -> HistoryEntry:
+        """The play's history row. Both ids come off the message that hosted its
+        card; 0 = nothing hosted it."""
+        return HistoryEntry.from_song(
             song,
             guild_id=self._guild.id,
             message_id=host.id if host is not None else 0,
             channel_id=host.channel.id if host is not None else 0,
         )
-        self._skip_history_for = song
-        return entry
 
     async def stop(self) -> None:
         await self._cog.cleanup(self._guild)
@@ -1295,7 +1293,7 @@ class MusicPlayer:
             return None
         song = self._prefetched_song()
         if song is not None:
-            return needle.tier_of(self._requeued_form(song))
+            return needle.tier_of(self.requeued_form(song))
         task, head = self._prefetch_task, self._prefetched_head
         # The head outlives its prefetch, so it counts only for the live claim.
         if task is None or task.done() or head is None or head[0] is not claimed:
@@ -1381,20 +1379,11 @@ class MusicPlayer:
                 f"  ·  Estimated finish: {discord_time(time.time(), remaining)}"
             )
         lines.append(requester_line)
-        description = "\n".join(lines)
-        fields = NowPlayingData.from_song(song)
         return _build_now_playing_base_embed(
+            NowPlayingData.from_song(song),
             # No markdown: Discord renders embed titles literally.
             title=f"{self._title_prefix_for(song)}{song.title}",
-            description=description,
-            webpage_url=fields.webpage_url,
-            uploader=fields.uploader,
-            views=fields.view_count,
-            likes=fields.like_count,
-            abr=fields.abr,
-            asr=fields.asr,
-            acodec=fields.acodec,
-            thumbnail=fields.thumbnail,
+            description="\n".join(lines),
         )
 
     def _build_paused_embed(self, song: YTDL) -> Optional[discord.Embed]:
@@ -1445,16 +1434,9 @@ class MusicPlayer:
             lines.append("")
         lines.append(f"Requester: [{data.requester_mention}]")
         return _build_now_playing_base_embed(
+            data,
             title=f"{_NOW_PLAYING_TITLE_PREFIX}{data.title}",  # literal, as above
             description="\n".join(lines),
-            webpage_url=data.webpage_url,
-            uploader=data.uploader,
-            views=data.view_count,
-            likes=data.like_count,
-            abr=data.abr,
-            asr=data.asr,
-            acodec=data.acodec,
-            thumbnail=data.thumbnail,
         )
 
     def _queue_entry_description(self, item: QueueObject, index: int) -> str:
@@ -1912,19 +1894,13 @@ class MusicPlayer:
                 await self.store.heartbeat(self.current_song.position_secs, paused_at)
             # Still written this release for a rollback; goes one release after.
             await self.store.on_pause(paused_at)
-        self.mark_paused()
+        self._fire_pause_state_updates()
 
     async def resume(self, vc: discord.VoiceClient) -> None:
         vc.resume()
         self._pause_context = None
         if self.store is not None:
             await self.store.on_resume(time.time())
-        self.mark_resumed()
-
-    def mark_paused(self) -> None:
-        self._fire_pause_state_updates()
-
-    def mark_resumed(self) -> None:
         self._fire_pause_state_updates()
 
     def _fire_pause_state_updates(self) -> None:
@@ -2026,13 +2002,8 @@ class MusicPlayer:
                 # this play, and the classification is not recoverable from
                 # webpage_url) and user_input (what -remove matches on).
                 resume = replace(
-                    current.queued,
-                    webpage_url=current.webpage_url,
-                    title=current.title or "",
+                    self.requeued_form(current),
                     ts=position,
-                    duration=current.duration_secs or None,
-                    uploader=current.uploader,
-                    thumbnail=current.thumbnail,
                     is_resume=True,
                     start_paused=was_paused and resume_paused,
                     # The tail is its own queue entry: it is put_front'd onto the
@@ -2131,15 +2102,16 @@ class MusicPlayer:
             song = None
         if song is None:
             return
-        self.queue.requeue_front(self._requeued_form(song))
+        self.queue.requeue_front(self.requeued_form(song))
         # Handed off, not awaited: cleanup() kills the subprocess and blocks on
         # communicate(), and this runs under the caller's place lock. loop() keeps
         # its twin call off its own mutex for the same reason.
         self._spawn_background(asyncio.to_thread(song.cleanup))
 
-    def _requeued_form(self, song: YTDL) -> QueueObject:
+    def requeued_form(self, song: YTDL) -> QueueObject:
         """The QueueObject a built source came from: what a completed prefetch
-        goes back on the queue as, and what a stream retry re-mints from."""
+        goes back on the queue as, and what a stream retry, a resume tail and
+        -restart re-mint from."""
         # The ask comes back whole off song.queued — the live retry budget with it,
         # so a dead song cannot loop past the cap — and only what the resolve
         # learned is written over it. Dropping one of these restarts a neutralized
@@ -2158,23 +2130,21 @@ class MusicPlayer:
         """One-line notice for a song starting partway in (a `?t=` link). Sent from
         the loop's start path: at YTDL construction a prefetched song would announce
         itself while the previous one is still playing."""
-        try:
-            await self._channel.send(
-                embed=self._notice(
-                    f"Starting song at {fmt_duration(song.start_offset)}",
-                    discord.Color.blue(),
-                )
-            )
-        except Exception as e:
-            log.warning(
-                f"Failed to send start-offset notice in guild {self._guild.id}: {e}"
-            )
+        await self._send_notice(
+            "start-offset",
+            f"Starting song at {fmt_duration(song.start_offset)}",
+            discord.Color.blue(),
+        )
 
-    def _notice(self, text: str, color: discord.Color) -> discord.Embed:
-        """A notice embed carrying debug mode's footer when the guild has it on."""
-        embed = notice_embed(text, color)
-        self._decorate_for_debug([embed], span=trace.get_current_span())
-        return embed
+    async def _send_notice(self, what: str, text: str, color: discord.Color) -> None:
+        """Send a notice carrying debug mode's footer when the guild has it on. A
+        failed send is logged under `what` and never reaches the loop."""
+        try:
+            embed = notice_embed(text, color)
+            self._decorate_for_debug([embed], span=trace.get_current_span())
+            await self._channel.send(embed=embed)
+        except Exception as e:
+            log.warning(f"Failed to send {what} notice in guild {self._guild.id}: {e}")
 
     async def _announce_resume(self, song: YTDL) -> None:
         """One-line notice when an interrupted song returns, sent from the loop's
@@ -2189,10 +2159,7 @@ class MusicPlayer:
             )
         else:
             text = f"⏮ Resuming **{song.title}** at `{position}`"
-        try:
-            await self._channel.send(embed=self._notice(text, discord.Color.blue()))
-        except Exception as e:
-            log.warning(f"Failed to send resume notice in guild {self._guild.id}: {e}")
+        await self._send_notice("resume", text, discord.Color.blue())
 
     # ── Playback pipeline helpers ─────────────────────────────────────────────
 
@@ -2385,7 +2352,7 @@ class MusicPlayer:
         # exception: its offset IS audio someone heard.
         heard_before = song.is_resume and song.start_offset > 0
         retry = replace(
-            self._requeued_form(song),
+            self.requeued_form(song),
             played_at=song.played_at if heard_before else 0.0,
             stream_attempts=attempts_used,
             failed_format_ids=self._blacklist_after(song, attempts_used),
@@ -2400,17 +2367,12 @@ class MusicPlayer:
         # prefetch=False: the entry was just invalidated, and the loop resolves
         # this song in-band on its next iteration.
         await self.queue_put_next(retry, prefetch=False)
-        embed = self._notice(
+        await self._send_notice(
+            "stream-retry",
             f"YouTube refused the audio stream for **{song.title}** — retrying "
             f"(attempt {attempts_used + 1}/{_STREAM_PLAY_ATTEMPTS})…",
             discord.Color.orange(),
         )
-        try:
-            await self._channel.send(embed=embed)
-        except Exception as e:
-            log.warning(
-                f"Failed to send stream-retry notice in guild {self._guild.id}: {e}"
-            )
 
     def note_deliberate_stop(self) -> None:
         """Record that the live song is about to be stopped by us, not by ffmpeg.
@@ -2454,18 +2416,13 @@ class MusicPlayer:
         if self.store is not None and song.webpage_url:
             await invalidate_stream_cache(self.store.redis, song.webpage_url)
         attempts = song.stream_attempts + 1
-        embed = self._notice(
+        await self._send_notice(
+            "playback-failure",
             f"Could not play **{song.title}** — YouTube refused the audio stream "
             f"on {attempts} attempt{'s' if attempts != 1 else ''}. "
             "Queue it again to retry.",
             discord.Color.red(),
         )
-        try:
-            await self._channel.send(embed=embed)
-        except Exception as e:
-            log.warning(
-                f"Failed to send playback-failure notice in guild {self._guild.id}: {e}"
-            )
 
     async def _send_np_host_message(
         self, *, now_playing: Optional[discord.Embed] = None
@@ -2513,8 +2470,8 @@ class MusicPlayer:
 
     async def _send_now_playing(self, song: YTDL) -> None:
         # Release before the send, so a partial send never leaves the host pointing
-        # at the previous song's message, which a later mark_paused()/mark_resumed()
-        # would overwrite.
+        # at the previous song's message, which a later pause()/resume() would
+        # overwrite.
         self._release_np_host()
         try:
             self.play_message = self._build_now_playing_embed(song)
@@ -2566,11 +2523,14 @@ class MusicPlayer:
 
     async def _edit_now_playing_once(self) -> None:
         """One embed edit outside the periodic tick, for the debounced pause/resume
-        refresh. Holds the edit lock and re-reads the host inside it: an edit
-        landing after a retire's strip would resurrect the block."""
-        song = self.current_song
-        if song is None:
-            return
+        refresh."""
+        if self.current_song is not None:
+            await self._edit_np_host(self.current_song)
+
+    async def _edit_np_host(self, song: YTDL) -> None:
+        """Re-render `song`'s block on the host. Holds the edit lock and re-reads the
+        host inside it: an edit landing after a retire's strip would resurrect the
+        block. No host is dormant: the next command response (or -now) re-hosts."""
         async with self._np_edit_lock:
             host = self._np_host_message
             if host is None:
@@ -2643,21 +2603,8 @@ class MusicPlayer:
             if not isinstance(vc, discord.VoiceClient) or vc.source is not song:
                 return  # song changed under us; loop() owns cancellation
             if vc.is_paused():
-                continue  # frozen — mark_resumed() fires a debounced edit
-            async with self._np_edit_lock:
-                # Re-read inside the lock: a host swap during the sleep must not
-                # leave the edit targeting the about-to-be-stripped message.
-                host = self._np_host_message
-                if host is None:
-                    continue  # dormant: no visible NP until re-hosted
-                if not await self._push_np_edit(
-                    song, host, self._np_host_own_embeds, span=self._playback_span
-                ):
-                    # Host deleted by a user — go dormant; the next command
-                    # response (or -now) re-hosts. Adopt is lock-free, so only
-                    # release OUR host.
-                    if self._np_host_message is host:
-                        self._release_np_host()
+                continue  # frozen — resume() fires a debounced edit
+            await self._edit_np_host(song)
 
     async def _heartbeat_updater(self, song: YTDL) -> None:
         """Record the playback position to Redis on a fixed cadence. Separate from
@@ -2757,6 +2704,45 @@ class MusicPlayer:
 
     # ── Main playback loop ────────────────────────────────────────────────────
 
+    async def _write_song_start(
+        self, store: GuildRedisStore, song: YTDL, play_start: float, persisted: bool
+    ) -> bool:
+        """Whether the start transaction landed: one MULTI/EXEC with every state
+        field, the display snapshot, and the list leg. Clean and persisted → LPOP.
+        Stale mirror → the list is REPLACED from memory, since an LPOP would retire
+        the wrong entry. A crash-recovered head was never on the list, so only state
+        is written. Runs inside loop()'s commit hold, hence the timeout."""
+        # The -ss offset twice: backdated into the epoch the legacy fallback
+        # extrapolates from, and passed as the seed the heartbeat has not written yet.
+        backdated_start = play_start - song.start_offset
+        offset = song.start_offset
+        current = SongQueueEntry.from_song(song)
+        shown = NowPlayingData.from_song(song)
+        try:
+            async with asyncio.timeout(_START_WRITE_TIMEOUT):
+                if self.queue.mirror_dirty:
+                    return await store.rebuild_queue_and_start_song(
+                        current,
+                        self.queue.mirror_entries(),
+                        backdated_start,
+                        now_playing=shown,
+                        start_offset=offset,
+                    )
+                start = (
+                    store.pop_queue_and_start_song
+                    if persisted
+                    else store.set_current_song_state
+                )
+                return await start(
+                    current, backdated_start, now_playing=shown, start_offset=offset
+                )
+        except TimeoutError:
+            log.error(
+                f"start transaction timed out after {_START_WRITE_TIMEOUT}s in guild "
+                f"{self._guild.id}; playing without persisting"
+            )
+            return False
+
     async def loop(self) -> None:
         await self.bot.wait_until_ready()
         # Before the first dequeue: an LPOP for the crash-recovered head, which was
@@ -2818,8 +2804,7 @@ class MusicPlayer:
                         # crash-recovered head). Popping for one that was never on
                         # the list deletes the next real entry.
                         claim_persisted = self.current_song.persisted
-                        # `source` stays None because a YTDL is not a QueueObject.
-                        should_pop_queue = claim_persisted
+                        # Stays None because a YTDL is not a QueueObject.
                         source = None
                     else:
                         source = None
@@ -2857,22 +2842,18 @@ class MusicPlayer:
                                 claim_outstanding = False
                             raise
                         self.current_song = await self._stream_source(source)
-                        should_pop_queue = is_persisted(source)
 
                     if self.current_song is None:
                         await self._retire_failed_dequeue(
                             source, context="failed-song pop"
                         )
                         claim_outstanding = False
-                        failure = self._last_stream_error
-                        if failure is not None:
-                            message = (
-                                "Failed to load the next song, skipping.\n"
-                                f"**Reason:** `{failure.detail}`\n"
-                                f"**Trace ID:** `{failure.trace_id}`"
+                        message = "Failed to load the next song, skipping."
+                        if (failure := self._last_stream_error) is not None:
+                            message += (
+                                f"\n**Reason:** `{failure.detail}`"
+                                f"\n**Trace ID:** `{failure.trace_id}`"
                             )
-                        else:
-                            message = "Failed to load the next song, skipping."
                         try:
                             await self.send_with_np(
                                 embed=notice_embed(message, discord.Color.red())
@@ -2970,52 +2951,10 @@ class MusicPlayer:
                                 # persists 0.0 and a crash recovers no start.
                                 song.played_at = song.played_at or play_start
 
-                                # One MULTI/EXEC: every state field, the display
-                                # snapshot, and the list leg. Clean and persisted →
-                                # LPOP. Stale mirror → the list is REPLACED from
-                                # memory, since an LPOP would retire the wrong
-                                # entry. A crash-recovered head was never on the
-                                # list, so only state is written.
                                 if self.store is not None:
-                                    # The -ss offset twice: backdated into the epoch
-                                    # the legacy fallback extrapolates from, and
-                                    # passed as the seed the heartbeat has not
-                                    # written yet.
-                                    backdated_start = play_start - song.start_offset
-                                    current = SongQueueEntry.from_song(song)
-                                    now_playing = NowPlayingData.from_song(song)
-                                    try:
-                                        async with asyncio.timeout(
-                                            _START_WRITE_TIMEOUT
-                                        ):
-                                            if self.queue.mirror_dirty:
-                                                landed = await self.store.rebuild_queue_and_start_song(
-                                                    current,
-                                                    self.queue.mirror_entries(),
-                                                    backdated_start,
-                                                    now_playing=now_playing,
-                                                    start_offset=song.start_offset,
-                                                )
-                                            elif should_pop_queue:
-                                                landed = await self.store.pop_queue_and_start_song(
-                                                    current,
-                                                    backdated_start,
-                                                    now_playing=now_playing,
-                                                    start_offset=song.start_offset,
-                                                )
-                                            else:
-                                                landed = await self.store.set_current_song_state(
-                                                    current,
-                                                    backdated_start,
-                                                    now_playing=now_playing,
-                                                    start_offset=song.start_offset,
-                                                )
-                                    except TimeoutError:
-                                        log.error(
-                                            f"start transaction timed out after "
-                                            f"{_START_WRITE_TIMEOUT}s in guild "
-                                            f"{self._guild.id}; playing without persisting"
-                                        )
+                                    landed = await self._write_song_start(
+                                        self.store, song, play_start, claim_persisted
+                                    )
                                     # In this block because the store is the
                                     # ticker's only writer. After the seed above,
                                     # so the first tick cannot race it; create_task
@@ -3029,7 +2968,7 @@ class MusicPlayer:
                                 # recorded like a write that did not land.
                                 if self.store is not None:
                                     self.queue.note_mirror_write(
-                                        landed=landed, retired=should_pop_queue
+                                        landed=landed, retired=claim_persisted
                                     )
 
                     if discarded is not None:
@@ -3131,16 +3070,16 @@ class MusicPlayer:
                                     finished_host, finished_own, finished_dedicated
                                 )
                             )
-                        elif self.current_song is not None:
+                        else:
                             # A skipped, interjected or dead song finalizes at its
                             # true position, never 100%. The edit fires either way:
                             # the tick would leave the bar frozen a tick before the
                             # interruption.
                             self._fire_finalize_now_playing(
-                                self.current_song,
+                                song,
                                 finished_host,
                                 finished_own,
-                                completed=_reached_end(self.current_song),
+                                completed=_reached_end(song),
                             )
 
                     # Stop advertising this song as current before the prefetch
@@ -3172,10 +3111,8 @@ class MusicPlayer:
                     self._prefetch_task = None
                     prefetched_song = None
                     if prefetch_task is not None:
-                        try:
+                        with contextlib.suppress(asyncio.CancelledError):
                             prefetched_song = await prefetch_task
-                        except asyncio.CancelledError:
-                            prefetched_song = None
 
                     # interject() stopped this song with a resume entry pending —
                     # history records it when the tail ends. Identity match, and
@@ -3197,37 +3134,34 @@ class MusicPlayer:
                     # tail, and that tail IS the re-queue — retrying as well queues
                     # the song twice. The tail is stamped with the spent budget
                     # instead, since interject() built it with a fresh one.
-                    folded_into_tail = (
-                        retrying
-                        and pending_tail is not None
-                        and pending_tail.webpage_url == song.webpage_url
-                    )
-                    stamps: dict[str, Any] = {}
-                    if folded_into_tail and pending_tail is not None:
-                        attempts_used = song.stream_attempts + 1
-                        stamps["stream_attempts"] = attempts_used
-                        stamps["failed_format_ids"] = self._blacklist_after(
-                            song, attempts_used
-                        )
-                    if skip_history and pending_tail is not None:
-                        stamps["np_card"] = (
-                            NpCard(
-                                message_id=finished_host.id,
-                                channel_id=finished_host.channel.id,
-                                dedicated=finished_dedicated,
-                                host_ref=NpHostRef(
-                                    message=finished_host, own_embeds=finished_own
-                                ),
+                    folded_into_tail = False
+                    if pending_tail is not None:
+                        stamps: dict[str, Any] = {}
+                        if retrying and pending_tail.webpage_url == song.webpage_url:
+                            folded_into_tail = True
+                            attempts_used = song.stream_attempts + 1
+                            stamps["stream_attempts"] = attempts_used
+                            stamps["failed_format_ids"] = self._blacklist_after(
+                                song, attempts_used
                             )
-                            if finished_host is not None
-                            else None
-                        )
-                    if stamps and pending_tail is not None:
+                        if skip_history:
+                            stamps["np_card"] = (
+                                NpCard(
+                                    message_id=finished_host.id,
+                                    channel_id=finished_host.channel.id,
+                                    dedicated=finished_dedicated,
+                                    host_ref=NpHostRef(
+                                        message=finished_host, own_embeds=finished_own
+                                    ),
+                                )
+                                if finished_host is not None
+                                else None
+                            )
                         # interject() put the tail on the deque, so the queue swaps
                         # its slot for the stamped copy, which the next rebuild writes.
                         # A refused swap is a -clear/-remove inside the prefetch
                         # await above: the tail is gone and the stamps go with it.
-                        if not self.queue.replace_item(
+                        if stamps and not self.queue.replace_item(
                             pending_tail, replace(pending_tail, **stamps)
                         ):
                             span.set_attribute("song.tail_stamps_lost", True)
@@ -3244,24 +3178,9 @@ class MusicPlayer:
                         and not retrying
                         and (not stream_failed or heard_before)
                     ):
-                        await self.history.add(
-                            HistoryEntry.from_song(
-                                song,
-                                guild_id=self._guild.id,
-                                # The host captured at song end: _np_host_message was
-                                # nulled above, and a retired dedicated host is already
-                                # deleted. Both ids come off that message; 0 = nothing
-                                # hosted it.
-                                message_id=(
-                                    finished_host.id if finished_host is not None else 0
-                                ),
-                                channel_id=(
-                                    finished_host.channel.id
-                                    if finished_host is not None
-                                    else 0
-                                ),
-                            )
-                        )
+                        # The host captured at song end: _np_host_message was nulled
+                        # above, and a retired dedicated host is already deleted.
+                        await self.history.add(self._history_entry(song, finished_host))
 
                     # Written, or declined — either way a teardown from here has
                     # nothing left to claim. One exception: until the retry's put
@@ -3293,11 +3212,7 @@ class MusicPlayer:
                     elif song.produced_audio:
                         # Audio played, so the next failure gets a full budget.
                         self._consecutive_dead_songs = 0
-                    elif (
-                        not song.produced_audio
-                        and not self._stopped_deliberately
-                        and not song.start_paused
-                    ):
+                    elif not self._stopped_deliberately and not song.start_paused:
                         # Zero frames, no error, nobody stopped it. start_paused is
                         # the one other ending that looks identical and says
                         # nothing about the URL.
