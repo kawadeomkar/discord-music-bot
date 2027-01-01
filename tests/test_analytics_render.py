@@ -6,6 +6,7 @@ conftest's autouse use_thread_chart_pool exists as well.
 """
 
 import pickle
+import re
 import struct
 import subprocess
 import sys
@@ -44,8 +45,6 @@ from src.guild_state import (
 
 def _ANALYTICS_PCTS() -> list[float]:
     """The percentile array the SQL actually asks Postgres for."""
-    import re
-
     from src.history_archive import _ANALYTICS_SQL
 
     found = re.search(r"percentile_cont\(ARRAY\[([^\]]+)\]", _ANALYTICS_SQL)
@@ -58,6 +57,8 @@ _DAY = 86400.0
 
 # Every string this module is allowed to draw, minted here rather than found in the
 # data. The domain check below allows these plus anything matching _SLUG_RE.
+# The domain sources.py guarantees a query_source (normalize_query_host).
+_SLUG_RE = re.compile(r"^[a-z0-9.-]{1,64}$")
 _MINTED_WORDS = frozenset(
     """Plays per day week by source When this server listens UTC Listening time
     How much of each song plays livestream excluded of the played Song length mix
@@ -203,9 +204,9 @@ class TestDrawnStringDomain:
                 stripped = word.strip("%,:-/+")
                 if not stripped or stripped.replace(".", "").isdigit():
                     continue
-                assert stripped in _MINTED_WORDS or analytics_render._SLUG_RE.match(
-                    stripped
-                ), f"unminted word on the figure: {stripped!r} (from {text!r})"
+                assert stripped in _MINTED_WORDS or _SLUG_RE.match(stripped), (
+                    f"unminted word on the figure: {stripped!r} (from {text!r})"
+                )
 
     def test_no_archive_authored_name_appears(self, figure: Any) -> None:
         """The three fields the payload carries for the EMBED, asserted absent from
