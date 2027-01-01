@@ -9,6 +9,7 @@ from opentelemetry import trace
 from src.commands._common import await_restore, echo
 from src.guild_queue import RemoveOutcome, as_position, item_label
 from src.musicplayer import MusicPlayer
+from src.play_placement import live_voice_client
 from src.util import (
     ECHO_ROW_MAX,
     EMBED_FIELD_LIMIT,
@@ -73,15 +74,9 @@ async def run(
     if target is None:
         await ctx.send(embed=notice_embed(_USAGE, discord.Color.red()))
         return
-    vc = ctx.voice_client
+    vc = live_voice_client(ctx, mp) if mp is not None else None
     current = mp.current_song if mp is not None else None
-    # is_playing() is False while paused, and a paused song is skipped like -skip's.
-    if (
-        mp is None
-        or current is None
-        or not isinstance(vc, discord.VoiceClient)
-        or not (vc.is_playing() or vc.is_paused())
-    ):
+    if mp is None or vc is None or current is None:
         await ctx.send(
             embed=notice_embed(
                 "Nothing is playing to jump from. `-remove --pos` drops queued "

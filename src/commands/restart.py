@@ -14,6 +14,8 @@ from src.commands._common import NOTHING_PLAYING
 from src.guild_queue import is_restart_of
 from src.queue_item import QueueObject
 from src.musicplayer import MusicPlayer
+from src.play_placement import live_voice_client
+from src.recovery import join_succeeded
 from src.telemetry import get_tracer
 from src.util import (
     ECHO_MAX,
@@ -68,15 +70,7 @@ class RestartOutcome:
 
     title: str
     position: int  # where the live song was when -restart ran
-    result: RestartResult = RestartResult.RESTARTING
-
-    @property
-    def stopped(self) -> bool:
-        return self.result is RestartResult.RESTARTING
-
-    @property
-    def position_str(self) -> str:
-        return fmt_duration(self.position)
+    result: RestartResult
 
 
 @_tracer.start_as_current_span("player.restart")
@@ -204,7 +198,6 @@ def _restart_result(
         return RestartResult.QUEUED_LATER
     failed = (
         resolving.done()
-        and not resolving.cancelled()
         and resolving.exception() is None
         and resolving.result() is None
     )
@@ -267,45 +260,34 @@ async def run(ctx: commands.Context, *, mp: MusicPlayer) -> None:
     # Every exit names itself here, refusals included: player.restart records only
     # the restarts that reached the player.
     span = trace.get_current_span()
+
+    async def refuse(outcome: str, text: str) -> None:
+        span.set_attribute("restart.outcome", outcome)
+        refund_cooldown(ctx)
+        await ctx.send(embed=notice_embed(text, discord.Color.orange()))
+
     async with background_typing(ctx):
-        vc = ctx.voice_client
+        vc = live_voice_client(ctx, mp)
         song = mp.current_song
-        if (
-            song is None
-            or not isinstance(vc, discord.VoiceClient)
-            or not (vc.is_playing() or vc.is_paused())
-        ):
+        if song is None or vc is None:
             # A connected bot with a queue is between songs, not idle. A claimed
             # head counts: the prefetch holds the last song as a claim, not pending.
-            loading = (
-                isinstance(vc, discord.VoiceClient)
-                and vc.is_connected()
-                and (mp.queue.claim_outstanding() or not mp.queue.empty())
-            )
-            span.set_attribute("restart.outcome", "loading" if loading else "idle")
-            refund_cooldown(ctx)
-            await ctx.send(
-                embed=notice_embed(
-                    "The next song is still loading, so there is nothing to restart yet."
-                    if loading
-                    else NOTHING_PLAYING,
-                    discord.Color.orange(),
+            if join_succeeded(ctx) and (
+                mp.queue.claim_outstanding() or not mp.queue.empty()
+            ):
+                return await refuse(
+                    "loading",
+                    "The next song is still loading, so there is nothing to restart yet.",
                 )
-            )
-            return
+            return await refuse("idle", NOTHING_PLAYING)
         if int(song.position_secs) < MIN_RESTART_POSITION_SECS:
             # Nothing to rewind, and a repeat here mints history entries nobody
             # heard.
-            span.set_attribute("restart.outcome", "at_beginning")
-            refund_cooldown(ctx)
-            await ctx.send(
-                embed=notice_embed(
-                    f"**{safe_label(song.title or 'That song', ECHO_MAX)}** is "
-                    "already at the beginning.",
-                    discord.Color.orange(),
-                )
+            return await refuse(
+                "at_beginning",
+                f"**{safe_label(song.title or 'That song', ECHO_MAX)}** is "
+                "already at the beginning.",
             )
-            return
         outcome = await restart_current(
             mp,
             vc,
@@ -318,30 +300,19 @@ async def run(ctx: commands.Context, *, mp: MusicPlayer) -> None:
         if outcome is None:
             # The song stopped being live while the restart resolved — distinct from
             # the guard above, where nothing was playing.
-            span.set_attribute("restart.outcome", "not_live")
-            refund_cooldown(ctx)
-            await ctx.send(
-                embed=notice_embed(
-                    "That song is no longer playing — nothing was restarted.",
-                    discord.Color.orange(),
-                )
+            return await refuse(
+                "not_live", "That song is no longer playing — nothing was restarted."
             )
-            return
-        span.set_attribute("restart.outcome", outcome.result.value)
         title = safe_label(outcome.title, ECHO_MAX)
-        if outcome.result in (RestartResult.FAILED, RestartResult.DROPPED):
+        if outcome.result in _NOT_RESTARTED:
             # Nothing was restarted and nothing is queued, so nothing will be
             # recorded: the cooldown is handed back.
-            refund_cooldown(ctx)
-            await ctx.send(
-                embed=notice_embed(
-                    _NOT_RESTARTED[outcome.result].format(title=title),
-                    discord.Color.orange(),
-                )
+            return await refuse(
+                outcome.result.value, _NOT_RESTARTED[outcome.result].format(title=title)
             )
-            return
+        span.set_attribute("restart.outcome", outcome.result.value)
         text = _RESTARTED[outcome.result].format(
-            title=title, position=outcome.position_str
+            title=title, position=fmt_duration(outcome.position)
         )
 
         async def _react() -> None:

@@ -238,24 +238,6 @@ class TestSkipCommand:
         await command_callback(MusicBot.skip)(music_bot, mock_ctx)
         mock_ctx.send.assert_not_awaited()
 
-    async def test_invoked_as_subcommand_suppresses_reaction(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        """invoked_parents is non-empty when skip runs as part of another
-        command — the reaction belongs to the parent's message, not ours."""
-        vc = object.__new__(discord.VoiceClient)
-        vc.is_playing = MagicMock(return_value=True)
-        vc.is_paused = MagicMock(return_value=False)
-        vc.stop = MagicMock()
-        mock_ctx.invoked_parents = ["parent"]
-        mock_ctx.voice_client = vc
-        mock_ctx.message.add_reaction = AsyncMock()
-
-        await command_callback(MusicBot.skip)(music_bot, mock_ctx)
-
-        vc.stop.assert_called_once()
-        mock_ctx.message.add_reaction.assert_not_awaited()
-
     async def test_reports_error_when_stop_raises(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:

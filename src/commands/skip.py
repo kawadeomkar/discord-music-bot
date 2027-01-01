@@ -41,9 +41,7 @@ async def run(ctx: commands.Context, *, mp: Optional[MusicPlayer]) -> None:
             mp.note_deliberate_stop()
         vc.stop()
 
-    coros: list[Coroutine[Any, Any, Any]] = []
-    if not ctx.invoked_parents:
-        coros.append(ctx.message.add_reaction("⏭"))
+    coros: list[Coroutine[Any, Any, Any]] = [ctx.message.add_reaction("⏭")]
     if skipped_title is not None:
         # A paused song gives no audible cue that it was skipped.
         coros.append(
@@ -55,5 +53,4 @@ async def run(ctx: commands.Context, *, mp: Optional[MusicPlayer]) -> None:
                 )
             )
         )
-    if coros:
-        await asyncio.gather(*coros)
+    await asyncio.gather(*coros)

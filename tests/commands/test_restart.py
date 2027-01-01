@@ -64,7 +64,9 @@ class TestRestartCommand:
         command's refusals and wording. TestRestartCurrent drives the real flow
         against a MusicPlayer."""
         stub = AsyncMock(
-            return_value=RestartOutcome(title="Original Song", position=151)
+            return_value=RestartOutcome(
+                title="Original Song", position=151, result=RestartResult.RESTARTING
+            )
         )
         with patch("src.commands.restart.restart_current", new=stub):
             yield stub
@@ -117,7 +119,9 @@ class TestRestartCommand:
         off."""
         live_vc.is_playing.return_value = False
         live_vc.is_paused.return_value = True
-        restart.return_value = RestartOutcome(title="Original Song", position=151)
+        restart.return_value = RestartOutcome(
+            title="Original Song", position=151, result=RestartResult.RESTARTING
+        )
         music_bot.get_mp = MagicMock(return_value=live_mp)
         mock_ctx.voice_client = live_vc
 
@@ -706,7 +710,6 @@ class TestRestartCurrent:
         assert outcome is not None
         assert outcome.title == live_song.title
         assert outcome.position == 42
-        assert outcome.position_str == "0:42"
 
     async def test_the_restart_starts_with_a_full_retry_budget(
         self,
@@ -833,7 +836,6 @@ class TestRestartCurrent:
 
         assert outcome is not None
         assert outcome.position == 192
-        assert outcome.position_str == "3:12"
 
     async def test_restart_carries_the_query_source_and_user_input(
         self,
@@ -1298,7 +1300,6 @@ class TestRestartCurrent:
 
         assert outcome is not None
         assert outcome.result is RestartResult.FAILED
-        assert outcome.stopped is False
         mock_vc.stop.assert_not_called()
         assert music_player._retire_np_for is None
         assert music_player._stopped_deliberately is False
@@ -1614,7 +1615,7 @@ class TestRestartCurrent:
             )
 
         assert outcome is not None
-        assert outcome.stopped is False
+        assert outcome.result is not RestartResult.RESTARTING
         mock_vc.stop.assert_not_called()
         # The restart is still queued — it plays next, which is what the reply says.
         assert len(music_player.queue.display_items()) == 1
@@ -1687,7 +1688,7 @@ class TestRestartCurrent:
             )
 
         assert outcome is not None
-        assert outcome.stopped is False
+        assert outcome.result is not RestartResult.RESTARTING
         mock_vc.stop.assert_not_called()
         assert music_player._retire_np_for is None
         # The loop has read this slot already; it dequeues the copy on its own.

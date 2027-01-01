@@ -17,7 +17,7 @@ class TestNowCommand:
         vc = object.__new__(discord.VoiceClient)
         vc.is_playing = MagicMock(return_value=True)
         vc.is_paused = MagicMock(return_value=False)
-        mock_guild.voice_client = vc
+        mock_ctx.voice_client = vc
         mock_ctx.guild = mock_guild
 
         mp = MagicMock()
@@ -39,7 +39,7 @@ class TestNowCommand:
         vc = object.__new__(discord.VoiceClient)
         vc.is_playing = MagicMock(return_value=False)
         vc.is_paused = MagicMock(return_value=True)
-        mock_guild.voice_client = vc
+        mock_ctx.voice_client = vc
         mock_ctx.guild = mock_guild
 
         mp = MagicMock()
@@ -60,7 +60,7 @@ class TestNowCommand:
         vc = object.__new__(discord.VoiceClient)
         vc.is_playing = MagicMock(return_value=True)
         vc.is_paused = MagicMock(return_value=False)
-        mock_guild.voice_client = vc
+        mock_ctx.voice_client = vc
         mock_ctx.guild = mock_guild
 
         mp = MagicMock()
@@ -85,7 +85,7 @@ class TestNowCommand:
         vc = object.__new__(discord.VoiceClient)
         vc.is_playing = MagicMock(return_value=True)
         vc.is_paused = MagicMock(return_value=False)
-        mock_guild.voice_client = vc
+        mock_ctx.voice_client = vc
         mock_ctx.guild = mock_guild
 
         mp = MagicMock()
@@ -105,7 +105,7 @@ class TestNowCommand:
     async def test_sends_not_playing_when_no_song(
         self, music_bot: MusicBot, mock_ctx: MagicMock, mock_guild: MagicMock
     ) -> None:
-        mock_guild.voice_client = None
+        mock_ctx.voice_client = None
         mock_ctx.guild = mock_guild
         mp = MagicMock()
         mp.play_message = None
@@ -125,7 +125,7 @@ class TestNowCommand:
         vc = object.__new__(discord.VoiceClient)
         vc.is_playing = MagicMock(return_value=False)
         vc.is_paused = MagicMock(return_value=False)
-        mock_guild.voice_client = vc
+        mock_ctx.voice_client = vc
         mock_ctx.guild = mock_guild
         mp = MagicMock()
         mp.current_song = None
@@ -142,7 +142,7 @@ class TestNowCommand:
     ) -> None:
         """current_song isn't live yet (crash-recovery window), but a
         now-playing snapshot survived the restart via play_message."""
-        mock_guild.voice_client = None
+        mock_ctx.voice_client = None
         mock_ctx.guild = mock_guild
         mp = MagicMock()
         mp.current_song = None

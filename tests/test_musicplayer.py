@@ -15831,7 +15831,8 @@ class TestRestartAgainstTheRealLoop:
             async with asyncio.timeout(5):
                 await loop
 
-        assert outcome is not None and outcome.stopped is False
+        assert outcome is not None
+        assert outcome.result is not restart_cmd.RestartResult.RESTARTING
         assert played == [a.webpage_url, a.webpage_url, b.webpage_url, c.webpage_url]
         assert not music_player.queue.claim_outstanding()
         assert music_player.queue.display_items() == []
