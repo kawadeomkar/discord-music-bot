@@ -209,17 +209,14 @@ async def run_live_dashboard(
             if not await live.tick():
                 return None  # deleted mid-loop; nothing left to edit into
 
-        # Re-check done() first: a probe can finish during the last edit's await.
+        # A probe can finish during the last edit's await.
+        _drain()
         for key in pending:
-            if tasks[key].done():
-                settle(key, outcome_of(tasks[key]))
-            else:
-                tasks[key].cancel()
-                abandon(key)
+            tasks[key].cancel()
+            abandon(key)
         # Unconditional flush: the floor above can hold a settled result back.
         return await live.finish()
     finally:
         # Never leak a probe task; retrieval is _retrieve_exception's job.
         for t in tasks.values():
-            if not t.done():
-                t.cancel()
+            t.cancel()

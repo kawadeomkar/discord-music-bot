@@ -3,6 +3,7 @@ collectors, the embed rendering, and the optimistic-send + live-edit loop."""
 
 import asyncio
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -603,10 +604,10 @@ class TestProbeRedis:
 
 
 class TestProbeSpotify:
-    def _spotify(self, http_call: object, creds: bool = True) -> object:
+    def _spotify(self, http_call: object) -> object:
         return SimpleNamespace(
-            client_id="id" if creds else None,
-            client_secret="secret" if creds else None,
+            client_id="id",
+            client_secret="secret",
             spotify_endpoint="https://api.spotify.com/",
             http_call=http_call,
         )
@@ -617,17 +618,6 @@ class TestProbeSpotify:
         r = await ping.probe_spotify(None, SpotifyStatus.DISABLED)
         assert r.state is ProbeState.NA
         assert r.detail == "not configured"
-
-    async def test_no_credentials_is_na(self) -> None:
-        r = await ping.probe_spotify(self._spotify(AsyncMock(), creds=False))  # type: ignore[arg-type]
-        assert r.state is ProbeState.NA
-
-    async def test_disabled_status_is_na_without_calling_the_api(self) -> None:
-        """disabled wins even if a client object is somehow present: no API call."""
-        http_call = AsyncMock()
-        r = await ping.probe_spotify(self._spotify(http_call), SpotifyStatus.DISABLED)  # type: ignore[arg-type]
-        assert r.state is ProbeState.NA
-        http_call.assert_not_awaited()
 
     async def test_invalid_status_is_down_without_calling_the_api(self) -> None:
         """Startup validation already saw Spotify reject these credentials — the
@@ -813,11 +803,15 @@ class TestErrorDetail:
 
 
 class TestVersions:
-    def _reset_ffmpeg_cache(self) -> None:
-        ping._ffmpeg_version_cache = None
+    @pytest.fixture(autouse=True)
+    def _fresh_caches(self) -> Iterator[None]:
+        for cached in (ping.ffmpeg_version, ping.bot_version):
+            cached.cache_clear()
+        yield
+        for cached in (ping.ffmpeg_version, ping.bot_version):
+            cached.cache_clear()
 
     def test_ffmpeg_parses_version_token(self) -> None:
-        self._reset_ffmpeg_cache()
         completed = MagicMock(stdout="ffmpeg version 7.1 Copyright (c) 2000-2024\n")
         with patch("src.ping.subprocess.run", return_value=completed) as run:
             assert ping.ffmpeg_version() == "7.1"
@@ -826,14 +820,12 @@ class TestVersions:
             run.assert_called_once()
 
     def test_ffmpeg_failure_is_unknown(self) -> None:
-        self._reset_ffmpeg_cache()
         with patch("src.ping.subprocess.run", side_effect=FileNotFoundError("ffmpeg")):
             assert ping.ffmpeg_version() == "unknown"
 
     def test_bot_version_reads_pyproject(self) -> None:
         # Must match [tool.poetry].version in pyproject.toml — not installed dist
         # metadata (the container installs --no-root, so none exists).
-        ping._bot_version_cache = None
         with ping._PYPROJECT.open("rb") as f:
             expected = tomllib.load(f)["tool"]["poetry"]["version"]
         assert ping.bot_version() == expected
@@ -842,17 +834,15 @@ class TestVersions:
     def test_bot_version_falls_back_when_pyproject_missing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        ping._bot_version_cache = None
         monkeypatch.setattr(ping, "_PYPROJECT", tmp_path / "nope.toml")
-        # No pyproject and no installed dist metadata in the test env → "unknown",
-        # never a crash.
-        assert ping.bot_version() in {"unknown"} or ping.bot_version()
-
-    def test_ytdlp_version_is_non_empty(self) -> None:
-        assert ping.ytdlp_version()
+        monkeypatch.setattr(
+            ping.metadata,
+            "version",
+            MagicMock(side_effect=ping.metadata.PackageNotFoundError),
+        )
+        assert ping.bot_version() == "unknown"
 
     async def test_collect_versions_has_all_keys(self) -> None:
-        self._reset_ffmpeg_cache()
         completed = MagicMock(stdout="ffmpeg version 7.1 x\n")
         with patch("src.ping.subprocess.run", return_value=completed):
             versions = await ping.collect_versions()

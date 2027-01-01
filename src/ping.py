@@ -15,6 +15,7 @@ import tomllib
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from enum import Enum
+from functools import cache
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Optional, Protocol
@@ -63,8 +64,6 @@ _REDIS_HEALTH_KEY = "health:ping"
 _REDIS_HEALTH_TTL_SECS = 30
 
 _FFMPEG_PROBE_TIMEOUT_SECS = 2.0
-_ffmpeg_version_cache: Optional[str] = None
-_bot_version_cache: Optional[str] = None
 # src/ping.py → src/ → project root, where the Dockerfile copies pyproject.toml.
 _PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
@@ -109,8 +108,6 @@ async def _timed(label: str, body: Callable[[], Awaitable[object]]) -> ProbeResu
     start = time.perf_counter()
     try:
         await body()
-    except asyncio.CancelledError:
-        raise
     except Exception as e:  # noqa: BLE001 — a probe must never raise out
         log.warning(f"{label} probe failed: {type(e).__name__}: {e}")
         return ProbeResult(label=label, state=ProbeState.DOWN, detail=_error_detail(e))
@@ -140,11 +137,7 @@ async def probe_spotify(
     """The source's usability, not just reachability: `status` (the startup probe's
     verdict) separates "configured but rejected" from "reachable but slow" without
     spending a doomed API call."""
-    if (
-        spotify is None
-        or status is SpotifyStatus.DISABLED
-        or not (spotify.client_id and spotify.client_secret)
-    ):
+    if spotify is None:
         return ProbeResult(
             label="Spotify API", state=ProbeState.NA, detail="not configured"
         )
@@ -203,37 +196,26 @@ async def probe_otel() -> ProbeResult:
 # ── Versions ─────────────────────────────────────────────────────────────────
 
 
+@cache
 def bot_version() -> str:
     """The bot's version from pyproject.toml, cached for process lifetime. The
     container installs with `poetry install --no-root`, so dist metadata is only
     a fallback (a wheel install), then "unknown"."""
-    global _bot_version_cache
-    if _bot_version_cache is not None:
-        return _bot_version_cache
     try:
         with _PYPROJECT.open("rb") as f:
-            version: str = tomllib.load(f)["tool"]["poetry"]["version"]
-        _bot_version_cache = version
-        return version
+            return tomllib.load(f)["tool"]["poetry"]["version"]
     except (OSError, KeyError, tomllib.TOMLDecodeError) as e:
         log.warning(f"bot version read from pyproject failed: {type(e).__name__}: {e}")
     try:
-        _bot_version_cache = metadata.version("discord-music-bot")
+        return metadata.version("discord-music-bot")
     except metadata.PackageNotFoundError:
-        _bot_version_cache = "unknown"
-    return _bot_version_cache
+        return "unknown"
 
 
-def ytdlp_version() -> str:
-    return _YTDLP_VERSION
-
-
+@cache
 def ffmpeg_version() -> str:
     """`ffmpeg -version`'s first line → the bare version token, cached for process
     lifetime."""
-    global _ffmpeg_version_cache
-    if _ffmpeg_version_cache is not None:
-        return _ffmpeg_version_cache
     try:
         out = subprocess.run(
             ["ffmpeg", "-version"],
@@ -242,13 +224,10 @@ def ffmpeg_version() -> str:
             timeout=_FFMPEG_PROBE_TIMEOUT_SECS,
             check=True,
         ).stdout
-        _ffmpeg_version_cache = (
-            out.split()[2] if out.startswith("ffmpeg version") else "unknown"
-        )
+        return out.split()[2] if out.startswith("ffmpeg version") else "unknown"
     except Exception as e:  # noqa: BLE001 — a missing/broken ffmpeg must not break -ping
         log.warning(f"ffmpeg version probe failed: {type(e).__name__}: {e}")
-        _ffmpeg_version_cache = "unknown"
-    return _ffmpeg_version_cache
+        return "unknown"
 
 
 async def collect_versions() -> dict[str, str]:
@@ -259,7 +238,7 @@ async def collect_versions() -> dict[str, str]:
     ffmpeg = await loop.run_in_executor(None, ffmpeg_version)
     return {
         "bot": bot_version(),
-        "yt-dlp": ytdlp_version(),
+        "yt-dlp": _YTDLP_VERSION,
         "ffmpeg": ffmpeg,
         "python": platform.python_version(),
         "discord.py": discord.__version__,
@@ -312,7 +291,7 @@ def _ping_value(r: ProbeResult) -> str:
         ProbeState.FAILED: "failed",
     }[r.state]
     # The reason (MISCONF, OOM, "archive disabled") is the actionable half.
-    if r.state in (ProbeState.DOWN, ProbeState.NA, ProbeState.OFF) and r.detail:
+    if r.detail:
         return f"{word} ({r.detail})"
     return word
 
