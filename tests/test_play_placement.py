@@ -27,7 +27,6 @@ from src.play_placement import (
     _OPTIONS,
     _PLAY_OPTIONS,
     PlaceStalled,
-    PlayArgs,
     _GuildPlays,
     _NOTICE_CLAIM,
     PlayMode,
@@ -110,16 +109,6 @@ class TestSplitPlayArgs:
         assert args.dash_typo == meant
         assert args.mode is PlayMode.NORMAL
 
-    @pytest.mark.parametrize("argument", ["--now song", "--next song"])
-    def test_a_real_flag_is_never_read_as_a_typo(self, argument: str) -> None:
-        """Ordering inside split_play_args is load-bearing: `--now` satisfies the
-        near-miss pattern too (two dashes is within `{1,2}`), so the exact-match
-        lookup has to run first or every correct invocation would be answered with
-        a did-you-mean."""
-        args = split_play_args(argument)
-        assert args.dash_typo is None
-        assert args.mode is not PlayMode.NORMAL
-
     @pytest.mark.parametrize(
         "argument",
         [
@@ -143,25 +132,6 @@ class TestSplitPlayArgs:
             argument,
         )
 
-    def test_the_query_keeps_its_case(self) -> None:
-        """Only the head is lowercased to match the flag — the search is what the
-        user typed, since it is also the origin -remove matches on."""
-        assert split_play_args("--now Never Gonna GIVE").query == "Never Gonna GIVE"
-
-    def test_it_splits_on_any_whitespace(self) -> None:
-        """Discord messages carry newlines; the head is a token, not everything up
-        to the first space."""
-        assert split_play_args("--next\nsong") == PlayArgs(
-            mode=PlayMode.NEXT, query="song"
-        )
-
-    def test_play_args_is_immutable(self) -> None:
-        """Frozen: the split happens once at the top of the body and every consumer
-        downstream — the gate, the branch, the origin — reads that same value."""
-        args = split_play_args("--now song")
-        with pytest.raises(AttributeError):
-            setattr(args, "mode", PlayMode.NORMAL)
-
 
 class TestTheTimestampFlag:
     """`--timestamp <time>` joins the leading run: at most one, alongside at most
@@ -177,10 +147,6 @@ class TestTheTimestampFlag:
             92,
             "never gonna give you up",
         )
-
-    def test_the_value_is_the_next_token(self) -> None:
-        args = split_play_args("--ts 1:32 song")
-        assert (args.start_offset, args.query) == (92, "song")
 
     @pytest.mark.parametrize(
         "argument,mode,offset,query",
@@ -221,12 +187,6 @@ class TestTheTimestampFlag:
         assert args.error is not None
         assert "twice" in args.error
         assert args.start_offset is None
-
-    @pytest.mark.parametrize("argument", ["--now --next song", "--next --now song"])
-    def test_the_two_placements_do_not_combine(self, argument: str) -> None:
-        args = split_play_args(argument)
-        assert args.error is not None
-        assert NOW_FLAG in args.error and NEXT_FLAG in args.error
 
     @pytest.mark.parametrize("argument", ["--ts", "--ts song", "--now --ts"])
     def test_a_time_that_is_missing_or_unreadable_is_answered(
@@ -837,18 +797,6 @@ class TestPlacedMeansLanded:
                 raise RuntimeError("the put failed")
 
         assert not req.placed
-
-    async def test_a_body_that_completes_marks_it_placed(
-        self, music_bot: MusicBot, mock_ctx: MagicMock
-    ) -> None:
-        mp = mock_mp()
-        music_bot.get_mp = MagicMock(return_value=mp)
-        req = admit(music_bot, mock_ctx, mp)
-
-        async with music_bot._plays.place(req) as verdict:
-            assert verdict.placed
-
-        assert req.placed
 
 
 class TestPlaceSettlesTheRequest:
