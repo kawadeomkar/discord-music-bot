@@ -158,15 +158,15 @@ and nothing left for a later restore to find. `repark_crashed_head` writes a
 `persisted=False` display head back into the hash, backdating `play_start_epoch` by its
 resume offset because the hash carries no `ts`. It must run **after** `cleanup()`, whose
 `clear_connection()` HDELs exactly those fields. Its one caller is
-`MusicBot._abandon_cold_start`, the shared teardown for a cold-start command (`-play`,
-`-resume`) whose join never produced a connected voice client.
+`abandon_cold_start` (src/recovery.py), the shared teardown for a cold-start command
+(`-play`, `-resume`) whose join never produced a connected voice client.
 
 That teardown is not optional in the other direction either: `defer_playback` opens the
 gate as it unwinds whether or not the join worked, and a `loop()` released with no voice
 client fails its `vc` assertion once per restored song — draining the in-memory legs
 while Redis keeps every entry (the LPOP lives past the assertion), so the queue
 resurrects on the next restore and does it again. Tearing the player down first makes
-that gate-open land on a cancelled loop, which is inert. `_abandon_cold_start` no-ops
+that gate-open land on a cancelled loop, which is inert. `abandon_cold_start` no-ops
 while `mp.playback_holds > 1`: the other holder is mid-join on the same player and owns
 the decision. Symmetrically, the 300s `_PLAYBACK_GATE_TIMEOUT` re-waits instead of
 tearing down while any hold is outstanding — every hold is released by an `async with`,

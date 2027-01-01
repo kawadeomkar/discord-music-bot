@@ -1479,11 +1479,11 @@ Returns a `QueueObject`.
 
 **A cold start is `FULL` for the same reason an interjection is.** Its song plays immediately, so the stream extraction is on the path to audio either way and flat buys only a faster card; what it costs is the failure boundary. Resolved flat, an unplayable song enqueues, the join lands, the card is sent, and the bot is parked in a channel with an empty queue until the server's idle timeout (5:00 by default).
 
-**Flat for cold starts was weighed and declined, on the failure boundary rather than the clock.** The clock argues for it: a cold search would acknowledge from the flat POST at ~0.65 s instead of ~2.46 s, and time-to-audio is measured materially unchanged (0.65 s + 1.86 s against 2.46 s — see [yt-dlp three-phase pipeline](#yt-dlp-three-phase-pipeline)), so the trade on latency alone is nearly two seconds of acknowledgement for about fifty milliseconds of audio. What it costs is where a failure lands. Two cases separate: a search that resolves to *nothing* raises either way and `_abandon_cold_start` runs unchanged, but a head whose **stream** extraction fails later is the new exposure — under FULL the bot never joins and the user is told the song was not queued, under flat the bot has already joined, already sent the card, and answers with `_handle_dead_stream`'s notice before idling out of a channel it entered for one song. Re-creating the boundary means holding the playback gate across the spawned stream extraction and tearing down on failure, which puts a new await inside the cold-start teardown path — the most delicate sequencing in the repo — to buy back a boundary the current code gets for free. Reopen it with that cost in view, not with the latency number alone.
+**Flat for cold starts was weighed and declined, on the failure boundary rather than the clock.** The clock argues for it: a cold search would acknowledge from the flat POST at ~0.65 s instead of ~2.46 s, and time-to-audio is measured materially unchanged (0.65 s + 1.86 s against 2.46 s — see [yt-dlp three-phase pipeline](#yt-dlp-three-phase-pipeline)), so the trade on latency alone is nearly two seconds of acknowledgement for about fifty milliseconds of audio. What it costs is where a failure lands. Two cases separate: a search that resolves to *nothing* raises either way and `abandon_cold_start` runs unchanged, but a head whose **stream** extraction fails later is the new exposure — under FULL the bot never joins and the user is told the song was not queued, under flat the bot has already joined, already sent the card, and answers with `_handle_dead_stream`'s notice before idling out of a channel it entered for one song. Re-creating the boundary means holding the playback gate across the spawned stream extraction and tearing down on failure, which puts a new await inside the cold-start teardown path — the most delicate sequencing in the repo — to buy back a boundary the current code gets for free. Reopen it with that cost in view, not with the latency number alone.
 
 **`FLAT_OK` is on the time-to-audio path in exactly one case, and it is measured, not assumed.** A `TAIL` onto a connected but idle, empty-queue bot has nothing playing behind it, so its flat POST is additive rather than hidden behind a song. The measurement is in [yt-dlp three-phase pipeline](#yt-dlp-three-phase-pipeline): 0.65 s + 1.86 s against the unified path's 2.46 s — the card lands ~1.8 s sooner and the music starts ~0.05 s later. Every other `TAIL` and every `NEXT` is placed behind something already playing, where the prefetch's stream extraction finishes long before the slot is reached and flat is free outright. So the idle case buys nearly two seconds of acknowledgement for a difference in audio that is inside the noise of a CDN round trip, and it needs no fourth `Placement` to carve out.
 
-**It is a parameter rather than an inference, because the input cannot answer it.** Both the command path and interjection resolve through `MusicBot.queue_source`, so "a search may go flat" would have to carry the exception "unless it is an interjection head" — and `--now <words>` is a search by every test the input itself can offer. `interject()` stops the current song, so its head must be playable before anything is stopped.
+**It is a parameter rather than an inference, because the input cannot answer it.** Both the command path and interjection resolve through `queue_source` (`src/play_pipeline.py`), so "a search may go flat" would have to carry the exception "unless it is an interjection head" — and `--now <words>` is a search by every test the input itself can offer. `interject()` stops the current song, so its head must be playable before anything is stopped.
 
 **Only a search has a cheap mode.** `YoutubeIE._real_extract` fetches the watch page and the player API whatever `process` and `extract_flat` say, so a link's floor is the full extraction; the search's extra work — search client config, results page, playlist bookkeeping — is exactly what `extract_flat` skips. Skipping the watch page (`youtube:player_skip=webpage`) is what YouTube's bot check catches, measured failing on 3 of 4 videos, because the watch page is where visitor data comes from.
 
@@ -2032,7 +2032,7 @@ Applied by the in-app migration runner (`src/db_migrate.py`; files in `migration
 
 `webpage_url` looks like it already encodes where a request came from, and for link-shaped input it does — a SoundCloud link archives with a `soundcloud.com` URL, and any host `sources.py` does not special-case goes straight to yt-dlp and keeps its own. It collapses **three** kinds of request, though, and they are the three an operator most wants to tell apart:
 
-- A **Spotify** link resolves to a *title string* (`MusicBot._resolve_source` calls `Spotify.track`), which `yt_source` runs as a `ytsearch:`. The archived URL is yt-dlp's YouTube result.
+- A **Spotify** link resolves to a *title string* (`queue_source` calls `Spotify.track`), which `yt_source` runs as a `ytsearch:`. The archived URL is yt-dlp's YouTube result.
 - A **plaintext search** reaches `yt_source` the same way and is byte-identical once archived.
 - A **pasted YouTube link** produces the same shape again.
 
@@ -2257,7 +2257,7 @@ which is what it is. What it must NOT do is disconnect: a cold start refused lat
 by the clock or by a verdict — tears its player down so a join that reached an empty
 channel does not sit there, and once the connection is up and the queue is not empty
 that reasoning is inverted, because the songs in it are a sibling's or a restore's
-(`MusicBot._cold_start_left_something_playable`).
+(`cold_start_left_something_playable` in `src/recovery.py`).
 
 A put cancelled mid-flight may have appended in memory with the Redis write unknown,
 which is why the stall notice declines to say the song is absent and points at `-queue`
@@ -2296,7 +2296,7 @@ receive nothing at all. The notice is RETURNED rather than sent, for the no-awai
 below; the drop is stamped `play.dropped_by="join_failed"` and logged before the
 teardown, since `join()` swallowing its own error leaves the span no other record.
 
-`_abandon_cold_start` skips when another participant holds the gate, and the rule that
+`abandon_cold_start` skips when another participant holds the gate, and the rule that
 makes that last-one-out rather than both-skip is that **nothing awaits between the
 decision and the hold's release**: the skipped request leaves its `AsyncExitStack`
 synchronously, so the second failure sees one hold and tears down. `_resolve_and_place`
@@ -3464,7 +3464,7 @@ provisioned ahead of enforcement rather than after it.
 
 **A refusal is not a credential failure.** Spotify limits what a Development Mode app may read and can refuse it another user's playlist tracks while the credentials work. `http_call` raises `SpotifyAuthError` for any 401 or 403 because `validate()` relies on that, so the walk maps a 403 — and a page arriving with no `items` key at all — to `SpotifyPlaylistForbiddenError`, logs the playlist once at ERROR, and leaves `SpotifyStatus` alone. A 401 stays a credential failure. Tokens are refreshed `_TOKEN_EXPIRY_MARGIN_SECS` (60 s) before Spotify's own expiry, since the expiry is checked once before a retry loop that can sleep 30 s.
 
-**An album is the same walk with three differences.** `Spotify.album` returns the playlist's `SpotifyPlaylist` plus the album's artists and cover, and takes the playlist's path from `queue_source` on. Page 1 rides `GET /v1/albums/{id}`, which carries the identity and the first tracks page, so a one-page album is one request and takes no walk slot, exactly as a track link takes none. Pages 2+ follow the `next` cursor inside a `_playlist_slot()` slot: the walk budget restarts once the slot is held, and the cache is read again first, which is the album's single flight — N pastes of one album walk it once, without `_INFLIGHT_PLAYLISTS`. The page cap is the album's own size, `ceil(total / page-1 stride) + 2`, and a cursor naming the page it came from ends the walk; an album is cached only on `walked == total` with at least one title, because an album never changes and a repeating cursor overshoots any `>=`. A 403 maps to the same `SpotifyPlaylistForbiddenError`, worded for an album.
+**An album is the same walk with three differences.** `Spotify.album` returns the playlist's `SpotifyPlaylist` plus the album's artists and cover, and takes the playlist's path from `queue_source` on. Page 1 rides `GET /v1/albums/{id}`, which carries the identity and the first tracks page, so a one-page album is one request and takes no walk slot, exactly as a track link takes none. Pages 2+ follow the `next` cursor inside a `_playlist_slot()` slot: the walk budget restarts once the slot is held, and the cache is read again first, so a walk that finished during the wait answers this one. N pastes of one album walk it once through `_INFLIGHT_PLAYLISTS`, as a playlist's do. The page cap is the album's own size, `ceil(total / page-1 stride) + 2`, and a cursor naming the page it came from ends the walk; an album is cached only on `walked == total` with at least one title, because an album never changes and a repeating cursor overshoots any `>=`. A 403 maps to the same `SpotifyPlaylistForbiddenError`, worded for an album.
 
 **A short walk is never silent.** The walk is meant to end by exhausting `next`; the page cap, a repeating cursor and a refused off-origin cursor all end it early. `walked` is compared against the API's `total` and a shortfall logs and marks the span — silent truncation at 100 tracks is the bug this pager exists to remove, so it must not come back as silent truncation at 10,000. A short walk is also not cached: every later paste would be answered with the partial list, and a hit logs nothing. `walked` counts items, so a playlist holding removed or nameless tracks still completes. The shortfall reaches the channel too: both walks set `SpotifyPlaylist.short`, and the queued card and the `--now` path put a notice above what they send, since the card's count is what was queued and not what the link holds.
 
@@ -3809,12 +3809,13 @@ the failure path a no-op second. See [Queue Operations](#queue-operations) for t
 
 **Why `put_front`'s in-flight branch is not dead code.** `MusicPlayer.interject()`
 neutralizes the prefetch before calling `GuildQueue.put_front()`, which normally means
-no dequeued-but-uncommitted head exists. `MusicBot._interject_flow` reaches it anyway:
-when `interject()` returns no outcome it falls back to `queue_put_front()`, and the
-prefetch's claim is still open there. `put_front` must then rebuild the Redis mirror
-rather than LPUSH, because the in-flight item's entry is still at the list head
-awaiting a commit-time LPOP. Delete the branch as "unreachable" and that path silently
-eats the new head.
+no dequeued-but-uncommitted head exists. `interject_resolved` (`src/play_pipeline.py`)
+reaches it anyway: when the song ended first, `interject()` returns no outcome and it
+falls back to `queue_put_next()`. That gives back a prefetch's claim, but not the loop's
+own on a song it has dequeued and is still opening. `put_front` must then rebuild the
+Redis mirror rather than LPUSH, because the in-flight item's entry is still at the list
+head awaiting a commit-time LPOP. Delete the branch as "unreachable" and that path
+silently eats the new head.
 
 ### One queue item
 
@@ -3982,7 +3983,7 @@ timed something. Adding a segment reaches every embed at once:
 | `MusicContext.send` (main.py) | command responses — their own `embed=`/`embeds=` kwargs; the only seam with elapsed-ms |
 | `MusicPlayer._decorate_for_debug` (musicplayer.py) | the NP block, applied inside `np_embed_block()`, plus the player's own notices |
 | `_decorate` (recovery.py) | the channels-deleted notice and the alone-disconnect countdown card — neither has a player to decorate it. The card passes the span captured at its first send and reuses it for every frame, so its footer names one request instead of a new trace per tick |
-| `MusicBot._debug_suffix` (musicbot.py) | `-ping` and `-debug`, which reply via `channel.send` and then edit, so no decoration seam reaches them. Takes `DebugSettings.footer()` — the string form, which omits the environment and the trace because both cards print those themselves |
+| `MusicBot.debug_suffix` (musicbot.py) | `-ping`, `-debug` and the queue progress card, which reply via `channel.send` and then edit, so no decoration seam reaches them. Takes `DebugSettings.footer()` — the string form, which omits the environment and the trace because both cards print those themselves |
 
 Rules each seam encodes:
 
