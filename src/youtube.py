@@ -1044,10 +1044,11 @@ _PROBE_REUSE_SECS = 10.0
 # the cache and put every song through a fresh extraction. This bounds a wrong entry.
 _UNCONFIRMED_STREAM_TTL = 120  # 2 minutes
 
-# Fresh extractions one resolve may spend. A re-mint returns the same CDN host
-# and format, so it cures a revoked signature and nothing else; yt-dlp already
-# retries the player API internally. The cached-entry drop is not charged here.
-_MAX_STREAM_EXTRACTIONS = 1
+# Fresh extractions one resolve may spend. YouTube refuses every link from about
+# one lookup in four, going by the visitor id it handed out, and each extraction
+# draws a new id. The cached-entry drop is not charged here.
+# See docs/ARCHITECTURE.md#yt-dlp-pipeline.
+_MAX_STREAM_EXTRACTIONS = 3
 
 # Fields persisted in the stream URL cache.
 _STREAM_CACHE_FIELDS = frozenset(
@@ -3316,15 +3317,16 @@ class YTDL(discord.FFmpegOpusAudio):
 
         Sideways before in place: one extraction carries the whole audio ladder,
         so a dead URL costs a probe of the next format rather than a re-extraction
-        that would re-select the same one. Only when every rung is dead is the
-        entry dropped and re-extracted once.
+        that would re-select the same one. Only when every rung is dead is a cached
+        entry dropped and the song extracted again, up to _MAX_STREAM_EXTRACTIONS.
 
         UNCONFIRMED is not DEAD: the URL still plays and is cached only briefly.
         A cached one is dropped and re-extracted for a freshly signed URL on the
         same edge, which cures an early revocation; that drop is never charged
         against _MAX_STREAM_EXTRACTIONS. Two brakes: once the probe path looks
         broken process-wide the cached URL is served untouched, and
-        `allow_reextract=False` (the background prefetch) declines to re-extract.
+        `allow_reextract=False` (the background prefetch) declines to re-extract,
+        and spends one fresh extraction at most.
         `stamp` re-caches a cached URL that probed PLAYABLE with a fresh `probed_at`,
         so a play inside _PROBE_REUSE_SECS reuses this verdict.
         """
@@ -3337,11 +3339,12 @@ class YTDL(discord.FFmpegOpusAudio):
         # a not-freshly-extracted URL must respect (see _cache_stream's max_ttl).
         remaining_ttl = await _entry_ttl(redis, cache_key) if data is not None else None
 
+        budget = _MAX_STREAM_EXTRACTIONS if allow_reextract else 1
         extractions = 0
         while True:
             extracted_fresh = False
             if data is None:
-                if extractions >= _MAX_STREAM_EXTRACTIONS:
+                if extractions >= budget:
                     break
                 # Single-video cast, as in prefetch_stream, and single-flighted with
                 # it. _extract_once pops its key first, so this retry gets a fresh job.
@@ -3431,7 +3434,7 @@ class YTDL(discord.FFmpegOpusAudio):
                     "— dropping the entry and re-extracting"
                 )
                 await cache_del(redis, cache_key)
-            elif extractions < _MAX_STREAM_EXTRACTIONS:
+            elif extractions < budget:
                 log.warning(
                     f"every freshly extracted audio URL for {qo.webpage_url} probed "
                     "dead — re-extracting with the budget that remains"

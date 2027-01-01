@@ -3536,7 +3536,7 @@ class TestRevokedStreamUrl:
     async def test_raises_when_youtube_refuses_even_a_fresh_url(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
     ) -> None:
-        """Both attempts refused — surface it so the player reports a failed song
+        """Every lookup refused — surface it so the player reports a failed song
         instead of handing ffmpeg a URL that will 403 into silence."""
         webpage_url = "https://yt.com/v=always_dead"
         await self._cache(fake_redis, webpage_url)
@@ -3668,15 +3668,16 @@ class TestRevokedStreamUrl:
     async def test_gives_up_once_the_extraction_budget_is_spent(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
     ) -> None:
-        """The budget is extractions, not loop turns, and one dead FRESH url is the
-        ceiling: a re-mint returns the same edge and format, so whatever refused that
-        url is not something an identical call can vary."""
+        """The budget is extractions, not loop turns: a song every lookup is refused
+        for fails after three, and the drop of its cached entry is not one of them."""
         webpage_url = "https://yt.com/v=budget_exhausted"
         await self._cache(fake_redis, webpage_url)
         playable_urls.side_effect = [
             StreamProbe.UNCONFIRMED,  # cached entry: free drop, no budget spent
-            StreamProbe.DEAD,  # the one real extraction
-            StreamProbe.DEAD,  # unused at budget 1; keeps a raised budget failing on
+            StreamProbe.DEAD,
+            StreamProbe.DEAD,
+            StreamProbe.DEAD,
+            StreamProbe.DEAD,  # unused at budget 3; keeps a raised budget failing on
             # the call-count assertion rather than on an exhausted mock
         ]
         qobj = QueueObject(
@@ -3695,34 +3696,30 @@ class TestRevokedStreamUrl:
                 qobj, AsyncMock(spec=discord.TextChannel), redis=fake_redis
             )
 
-        assert mock_extract.call_count == 1
+        assert mock_extract.call_count == 3
 
-    async def test_the_extraction_budget_is_a_dial_not_a_hardcoded_two(
-        self,
-        mock_ctx: MagicMock,
-        fake_redis: aioredis.Redis,
-        playable_urls: AsyncMock,
-        monkeypatch: pytest.MonkeyPatch,
+    async def test_a_song_whose_fresh_links_are_refused_is_looked_up_again(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
     ) -> None:
-        """The loop reads _MAX_STREAM_EXTRACTIONS rather than counting turns, so raising
-        it restores multi-extraction recovery with no other edit. Pinned because the
-        shipped value is 1, which leaves the "budget remains" branch unreachable — and
-        an unreachable branch rots silently, so the one change that would revive it has
-        to be covered."""
-        monkeypatch.setattr("src.youtube._MAX_STREAM_EXTRACTIONS", 2)
-        webpage_url = "https://yt.com/v=dial"
+        """YouTube refuses every link from about one lookup in four, and another
+        lookup usually plays. Two refused in a row still leave a third."""
+        webpage_url = "https://yt.com/v=refused_twice"
         playable_urls.side_effect = [
-            StreamProbe.DEAD,  # first real extraction
-            StreamProbe.PLAYABLE,  # the raised budget buys a second, and it wins
+            StreamProbe.DEAD,
+            StreamProbe.DEAD,
+            StreamProbe.PLAYABLE,
         ]
         qobj = QueueObject(
-            webpage_url=webpage_url, title="Dial", requester=mock_ctx.author
+            webpage_url=webpage_url, title="Refused", requester=mock_ctx.author
         )
 
         with (
             patch(
                 "src.youtube._ytdlp_extract",
-                return_value=_fake_ytdl_data(webpage_url=webpage_url, title="Second"),
+                side_effect=[
+                    _fake_ytdl_data(webpage_url=webpage_url, title=f"Lookup {n}")
+                    for n in (1, 2, 3)
+                ],
             ) as mock_extract,
             patch.object(discord.FFmpegOpusAudio, "__init__", new=noop_ffmpeg_init),
         ):
@@ -3730,8 +3727,80 @@ class TestRevokedStreamUrl:
                 qobj, AsyncMock(spec=discord.TextChannel), redis=fake_redis
             )
 
-        assert song.title == "Second"
-        assert mock_extract.call_count == 2
+        assert song.title == "Lookup 3"
+        assert mock_extract.call_count == 3
+
+    async def test_the_prefetch_spends_one_lookup_on_a_refused_song(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
+    ) -> None:
+        """The loop waits for a running prefetch when a song ends, so the prefetch
+        keeps to one lookup whatever the play-time budget is."""
+        webpage_url = "https://yt.com/v=prefetch_refused"
+        playable_urls.return_value = StreamProbe.DEAD
+        qobj = QueueObject(
+            webpage_url=webpage_url, title="Prefetch", requester=mock_ctx.author
+        )
+
+        with (
+            patch(
+                "src.youtube._ytdlp_extract",
+                return_value=_fake_ytdl_data(webpage_url=webpage_url),
+            ) as mock_extract,
+            patch.object(discord.FFmpegOpusAudio, "__init__", new=noop_ffmpeg_init),
+            pytest.raises(RuntimeError, match="refused the audio stream"),
+        ):
+            await YTDL.yt_stream(
+                qobj,
+                AsyncMock(spec=discord.TextChannel),
+                redis=fake_redis,
+                allow_reextract=False,
+            )
+
+        assert mock_extract.call_count == 1
+
+    async def test_an_unavailable_video_is_looked_up_once(
+        self, mock_ctx: MagicMock, fake_redis: aioredis.Redis
+    ) -> None:
+        """Only refused links are worth another lookup. A video YouTube will not
+        describe fails at once, with the message it always had."""
+        gone = ExtractionError("ERROR: Video unavailable", expected=True)
+        qobj = QueueObject(
+            webpage_url="https://yt.com/v=gone",
+            title="Gone",
+            requester=mock_ctx.author,
+        )
+
+        with (
+            patch("src.youtube._ytdlp_extract", side_effect=gone) as mock_extract,
+            pytest.raises(ExtractionError) as caught,
+        ):
+            await YTDL.yt_stream(
+                qobj, AsyncMock(spec=discord.TextChannel), redis=fake_redis
+            )
+
+        assert caught.value.user_message == "Video unavailable"
+        assert mock_extract.call_count == 1
+
+    def test_each_lookup_starts_without_the_last_one_s_visitor_id(self) -> None:
+        """A refusal follows the visitor id YouTube hands out, so another lookup only
+        helps if it is given another id. yt-dlp keeps the id in its cookie jar and
+        its configuration; neither may outlive one lookup."""
+        seen: list[list[str]] = []
+
+        def visit(ydl: Any, url: str, **_: Any) -> YTDLVideoInfo:
+            seen.append([cookie.name for cookie in ydl.cookiejar])
+            ydl.get_info_extractor("Youtube")._set_cookie(
+                ".youtube.com", "VISITOR_INFO1_LIVE", "an id"
+            )
+            return _fake_ytdl_data(webpage_url=url)
+
+        request = ExtractRequest(url="https://yt.com/v=visitor", opts=_YTDL_STREAM_OPTS)
+        with patch.object(youtube.youtube_dl.YoutubeDL, "extract_info", visit):
+            _ytdlp_extract(request)
+            _ytdlp_extract(request)
+
+        assert seen == [[], []]
+        assert "visitor_data" not in _EXTRACTOR_ARGS["youtube"]
 
     async def test_unhealthy_probe_path_serves_the_cached_url_untouched(
         self, mock_ctx: MagicMock, fake_redis: aioredis.Redis, playable_urls: AsyncMock
