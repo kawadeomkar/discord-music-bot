@@ -182,7 +182,7 @@ class TestDebugInputs:
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=music_bot)
 
         assert inputs.debug_enabled is True
-        assert inputs.debug_overridden is True
+        assert inputs.debug_source == "saved here"
         assert inputs.players == 2
         assert inputs.player is player
         assert inputs.redis is fake_redis
@@ -192,7 +192,7 @@ class TestDebugInputs:
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=music_bot)
-        assert inputs.debug_overridden is False
+        assert inputs.debug_source == "host default"
 
     async def test_operator_follows_is_owner(
         self, music_bot: MusicBot, mock_ctx: MagicMock
@@ -253,7 +253,7 @@ class TestDebugInputs:
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=music_bot)
         assert inputs.player is None
         assert inputs.store is None
-        assert inputs.debug_overridden is False
+        assert inputs.debug_source == "host default"
         assert inputs.settings == ()
 
     async def test_the_settings_rows_are_this_servers_cached_values(

@@ -10,7 +10,7 @@ import re
 import socket
 import time
 from pathlib import Path
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from types import SimpleNamespace
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -416,7 +416,7 @@ class TestGuildBlock:
     def _inputs(self, player: object = None) -> DebugInputs:
         return DebugInputs(
             debug_enabled=True,
-            debug_overridden=True,
+            debug_source="saved here",
             players=1,
             player=cast(Optional[MusicPlayer], player),
         )
@@ -424,7 +424,7 @@ class TestGuildBlock:
     def test_reports_no_player_and_no_voice(self, mock_guild: MagicMock) -> None:
         mock_guild.voice_client = None
         lines = "\n".join(
-            guild_lines(mock_guild, self._inputs(), source="saved here"),
+            guild_lines(mock_guild, self._inputs()),
         )
         assert "player       no" in lines
         assert "voice        not connected" in lines
@@ -435,11 +435,7 @@ class TestGuildBlock:
     ) -> None:
         mock_guild.voice_client = None
         music_player.volume = 0.5
-        lines = "\n".join(
-            guild_lines(
-                mock_guild, self._inputs(player=music_player), source="saved here"
-            )
-        )
+        lines = "\n".join(guild_lines(mock_guild, self._inputs(player=music_player)))
         assert "player       yes" in lines
         assert "queue        0 queued" in lines
         assert "volume       50%" in lines
@@ -452,7 +448,7 @@ class TestGuildBlock:
             GuildConfig(volume=0.5), debug_default=False, unsaved=frozenset()
         )
         inputs = dataclasses.replace(self._inputs(), settings=tuple(rows))
-        lines = guild_lines(mock_guild, inputs, source="saved here")
+        lines = guild_lines(mock_guild, inputs)
         assert "volume       50% (setting; no player)" in lines
         assert "settings     volume 50% (1 changed)" in lines
 
@@ -461,7 +457,7 @@ class TestGuildBlock:
     ) -> None:
         mock_guild.voice_client = None
         monkeypatch.setattr(debug, "DEFAULT_VOLUME", 0.8)
-        lines = guild_lines(mock_guild, self._inputs(), source="saved here")
+        lines = guild_lines(mock_guild, self._inputs())
         assert "volume       80% (setting; no player)" in lines
 
     async def test_a_claimed_song_still_counts_as_queued(
@@ -486,11 +482,7 @@ class TestGuildBlock:
         await music_player.queue.get()
         assert music_player.queue.qsize() == 0
 
-        lines = "\n".join(
-            guild_lines(
-                mock_guild, self._inputs(player=music_player), source="saved here"
-            )
-        )
+        lines = "\n".join(guild_lines(mock_guild, self._inputs(player=music_player)))
         assert "queue        1 queued" in lines
 
     @pytest.mark.parametrize(
@@ -517,7 +509,7 @@ class TestGuildBlock:
         vc.average_latency = 0.02
         mock_guild.voice_client = vc
 
-        rendered = "\n".join(guild_lines(mock_guild, self._inputs(), source="x"))
+        rendered = "\n".join(guild_lines(mock_guild, self._inputs()))
 
         assert "`" not in rendered
         # The cap is half the control: an unbounded name pushes the rest of the
@@ -540,7 +532,7 @@ class TestGuildBlock:
             lambda _: (_ for _ in ()).throw(ZeroDivisionError())
         )
         mock_guild.voice_client = vc
-        lines = "\n".join(guild_lines(mock_guild, self._inputs(), source="saved here"))
+        lines = "\n".join(guild_lines(mock_guild, self._inputs()))
         assert "voice ws     warming up" in lines
 
     def test_missing_voice_permissions_are_flagged(self, mock_guild: MagicMock) -> None:
@@ -556,7 +548,7 @@ class TestGuildBlock:
         perms.speak = False
         vc.channel.permissions_for.return_value = perms
         mock_guild.voice_client = vc
-        lines = "\n".join(guild_lines(mock_guild, self._inputs(), source="saved here"))
+        lines = "\n".join(guild_lines(mock_guild, self._inputs()))
         assert "voice        General · playing" in lines
         assert "voice ws     21 ms (avg 23 ms)" in lines
         assert "connect ✅" in lines
@@ -616,11 +608,10 @@ class TestTheSettingsLine:
         mock_guild.voice_client = None
         inputs = DebugInputs(
             debug_enabled=False,
-            debug_overridden=False,
             players=0,
             settings=tuple(_rows(GuildConfig(alone_timeout_secs=30.0))),
         )
-        lines = guild_lines(mock_guild, inputs, source="host default")
+        lines = guild_lines(mock_guild, inputs)
         assert "settings     leave-when-alone 0:30 (1 changed)" in lines
 
     def test_every_setting_changed_and_unsaved_still_fits_its_field(
@@ -639,7 +630,7 @@ class TestTheSettingsLine:
         rows = _rows(stored, unsaved=frozenset(stored.to_redis()))
         inputs = DebugInputs(
             debug_enabled=True,
-            debug_overridden=True,
+            debug_source="saved here",
             players=0,
             settings=tuple(rows),
             settings_read=False,
@@ -648,8 +639,7 @@ class TestTheSettingsLine:
         embed = debug.render_snapshot_embed(
             mock_ctx,
             inputs,
-            blocks=debug.instant_blocks(mock_ctx, inputs, source="saved here"),
-            source="saved here",
+            blocks=debug.instant_blocks(mock_ctx, inputs),
         )
         server = [f for f in embed.fields if (f.name or "").startswith("This server")]
         assert len(server) == 1 and len(server[0].value or "") <= 1024
@@ -731,7 +721,7 @@ class TestTheSettingsLine:
         await bot_settings.write(heartbeat, 5.0)
 
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=cog)
-        blocks = debug.instant_blocks(mock_ctx, inputs, source="x")
+        blocks = debug.instant_blocks(mock_ctx, inputs)
 
         row = next(line for line in blocks["Config"] if "HEARTBEAT_INTERVAL" in line)
         assert row.endswith("5s (not saved)")
@@ -752,7 +742,7 @@ class TestTheSettingsLine:
 
         mock_ctx.bot.is_owner = AsyncMock(return_value=True)
         operator = debug.instant_blocks(
-            mock_ctx, await debug_cmd.build_inputs(mock_ctx, cog=cog), source="x"
+            mock_ctx, await debug_cmd.build_inputs(mock_ctx, cog=cog)
         )
         assert "bot owner;" in "\n".join(operator["Config"])
 
@@ -780,7 +770,6 @@ class TestSafeBlock:
                 mock_ctx,
                 DebugInputs(
                     debug_enabled=False,
-                    debug_overridden=False,
                     players=0,
                     operator=True,
                 ),
@@ -796,9 +785,7 @@ class TestTheSnapshotDoesNotWaitForItsIO:
 
     @staticmethod
     def _operator(**kw: Any) -> DebugInputs:
-        return DebugInputs(
-            debug_enabled=False, debug_overridden=False, players=0, operator=True, **kw
-        )
+        return DebugInputs(debug_enabled=False, players=0, operator=True, **kw)
 
     async def test_the_tick_and_deadline_come_from_the_bot_settings(
         self, mock_ctx: MagicMock
@@ -954,7 +941,7 @@ class TestTheSnapshotDoesNotWaitForItsIO:
         mock_ctx.channel.send = AsyncMock(return_value=message)
         await run_debug_dashboard(
             mock_ctx,
-            DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+            DebugInputs(debug_enabled=False, players=0),
         )
         mock_ctx.channel.send.assert_awaited_once()
         message.edit.assert_not_awaited()
@@ -1029,20 +1016,13 @@ class TestTraceIdInTheFooter:
         debug.decorate_embeds([embed], span=self._span(), elapsed_ms=5.0)
         assert (embed.footer.text or "").count(self.HEX) == 1
 
-    def test_skip_trace_is_what_suppresses_it(self) -> None:
-        """Pins the guard itself, not just its effect: flipping skip_trace has to
-        be the thing that changes the output."""
-        span = self._span()
-        assert self.HEX in debug.debug_footer(span=span, skip_trace=False)
-        assert self.HEX not in debug.debug_footer(span=span, skip_trace=True)
-
     async def test_the_snapshot_footer_carries_it_too(
         self, mock_ctx: MagicMock
     ) -> None:
         with patch.object(trace_api, "get_current_span", return_value=self._span()):
             embed = await _snapshot(
                 mock_ctx,
-                DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+                DebugInputs(debug_enabled=False, players=0),
             )
         assert self.HEX in (embed.footer.text or "")
 
@@ -1083,7 +1063,7 @@ class TestDecorationIsIdempotent:
         assert (embed.footer.text or "").count(TestTraceIdInTheFooter.HEX) == 1
 
     def test_an_error_embeds_own_trace_still_wins(self) -> None:
-        """skip_trace is decided from the pre-suffix footer: _command_error's
+        """Whether to add a trace is decided from the pre-suffix footer: _command_error's
         `trace:` line keeps suppressing ours across any number of decorations."""
         embed = discord.Embed(title="x")
         embed.set_footer(text=f"trace: {TestTraceIdInTheFooter.HEX}")
@@ -1307,7 +1287,7 @@ class TestOperatorGate:
         mock_ctx.guild.voice_client = None
         embed = await _snapshot(
             mock_ctx,
-            DebugInputs(debug_enabled=False, debug_overridden=False, players=3),
+            DebugInputs(debug_enabled=False, players=3),
         )
         assert [f.name for f in embed.fields] == ["Versions", "This server"]
 
@@ -1326,7 +1306,7 @@ class TestOperatorGate:
         ):
             await _snapshot(
                 mock_ctx,
-                DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+                DebugInputs(debug_enabled=False, players=0),
             )
         for collector in (config, runtime, redis_block, build, checks):
             collector.assert_not_called()
@@ -1342,7 +1322,7 @@ class TestOperatorGate:
         ):
             embed = await _snapshot(
                 mock_ctx,
-                DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+                DebugInputs(debug_enabled=False, players=0),
             )
         assert "sentinel" not in str(embed.to_dict())
 
@@ -1351,7 +1331,7 @@ class TestOperatorGate:
     ) -> None:
         embed = await _snapshot(
             mock_ctx,
-            DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+            DebugInputs(debug_enabled=False, players=0),
         )
         assert embed.description is not None
         assert "bot owner" in embed.description
@@ -1364,7 +1344,6 @@ class TestOperatorGate:
             mock_ctx,
             DebugInputs(
                 debug_enabled=False,
-                debug_overridden=False,
                 players=0,
                 operator=True,
             ),
@@ -1382,7 +1361,7 @@ class TestOperatorGate:
         mock_ctx.guild.voice_client = None
         public = await _snapshot(
             mock_ctx,
-            DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+            DebugInputs(debug_enabled=False, players=0),
         )
         assert block not in [f.name for f in public.fields]
 
@@ -1393,7 +1372,7 @@ class TestSnapshotEmbed:
         embed = await _snapshot(
             mock_ctx,
             DebugInputs(
-                debug_enabled=True, debug_overridden=True, players=3, operator=True
+                debug_enabled=True, debug_source="saved here", players=3, operator=True
             ),
         )
         names = [f.name for f in embed.fields]
@@ -1420,7 +1399,7 @@ class TestSnapshotEmbed:
         mock_ctx.guild = None
         embed = await _snapshot(
             mock_ctx,
-            DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+            DebugInputs(debug_enabled=False, players=0),
         )
         assert "This server" not in [f.name for f in embed.fields]
         assert embed.description is not None
@@ -1447,9 +1426,7 @@ class TestSnapshotEmbed:
         monkeypatch.setenv("REDIS_URL", "redis://cacheuser:cachepw@cache:6379")
         embed = await _snapshot(
             mock_ctx,
-            DebugInputs(
-                debug_enabled=False, debug_overridden=False, players=0, operator=True
-            ),
+            DebugInputs(debug_enabled=False, players=0, operator=True),
         )
         names = [f.name for f in embed.fields]
         assert "Config" in names and "This server" in names
@@ -1463,7 +1440,7 @@ class TestSnapshotEmbed:
         mock_ctx.guild = None
         embed = await _snapshot(
             mock_ctx,
-            DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+            DebugInputs(debug_enabled=False, players=0),
         )
         assert embed.footer.text is not None
         assert embed.footer.text.startswith("environment: ")
@@ -1478,7 +1455,6 @@ class TestSnapshotEmbed:
             mock_ctx,
             DebugInputs(
                 debug_enabled=True,
-                debug_overridden=False,
                 players=0,
                 debug_suffix="🐞 shard 0 · cpu 9%",
             ),
@@ -1492,7 +1468,7 @@ class TestSnapshotEmbed:
         mock_ctx.guild = None
         embed = await _snapshot(
             mock_ctx,
-            DebugInputs(debug_enabled=False, debug_overridden=False, players=0),
+            DebugInputs(debug_enabled=False, players=0),
         )
         assert "🐞" not in (embed.footer.text or "")
 
@@ -1571,9 +1547,8 @@ class TestDebugSuffixBuilder:
     def test_carries_shard_and_runtime_but_never_a_trace(
         self, music_bot: MusicBotCog, mock_ctx: MagicMock
     ) -> None:
-        """No trace because no span is passed; the `skip_trace=True` alongside is
-        for a future caller that does. Asserted either way — both cards already
-        print `trace: <id>` themselves."""
+        """No trace because no span is passed: both cards already print
+        `trace: <id>` themselves."""
         music_bot.debug_settings._overrides[mock_ctx.guild.id] = True
         mock_ctx.guild.shard_id = 4
         music_bot.debug_settings._sampler._snapshot = debug.RuntimeSnapshot(
@@ -1823,6 +1798,16 @@ class TestCpuPercent:
         assert debug._CPU_WINDOW_SECS > 0
 
 
+def _runtime_lines(tasks: int = 1) -> list[str]:
+    sample = debug.CpuSample(seconds=1.0, monotonic=0.0, scope="process", cores=4.0)
+    memory = debug.MemoryReading(
+        used_bytes=1, limit_bytes=None, scope="process", label="rss"
+    )
+    return debug.runtime_lines(
+        cpu=None, sample=sample, memory=memory, lag_ms=0.0, tasks=tasks
+    )
+
+
 class TestRuntimeBlock:
     async def test_uptime_is_a_plain_duration_not_discord_markup(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1831,7 +1816,7 @@ class TestRuntimeBlock:
         markup there as its literal source: the row read `uptime <t:1785881580:R>` to
         every operator who ran it, rather than "2 hours ago"."""
         monkeypatch.setattr(debug, "_PROCESS_START", time.time() - 3725)
-        line = next(line for line in debug.runtime_lines() if line.startswith("uptime"))
+        line = next(line for line in _runtime_lines() if line.startswith("uptime"))
         assert "<t:" not in line
         assert line == "uptime       1:02:05"
 
@@ -1839,7 +1824,7 @@ class TestRuntimeBlock:
         """The chart pool is reported even when it has never spawned, which is the
         common case: "not spawned" is the answer to "why is this bot not holding
         173MB of matplotlib", and an absent row reads as a missing feature."""
-        lines = debug.runtime_lines(tasks=3)
+        lines = _runtime_lines(tasks=3)
         chart = next(line for line in lines if line.startswith("chart pool"))
         assert "1 worker" in chart
         assert "not spawned" in chart
@@ -1855,13 +1840,15 @@ class TestRuntimeBlock:
 
         with patch.object(chart_pool_mod, "chart_pool", YtdlpPool(max_workers=9)):
             assert debug.chart_pool_state().max_workers == 9
-            assert "9 worker" in "".join(debug.runtime_lines(tasks=1))
+            assert "9 worker" in "".join(_runtime_lines())
 
 
 class TestGitSha:
     @pytest.fixture(autouse=True)
-    def _clear_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(debug, "_git_sha_cache", None)
+    def _clear_cache(self) -> Iterator[None]:
+        debug.git_sha.cache_clear()
+        yield
+        debug.git_sha.cache_clear()
 
     def test_baked_env_wins(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The deployed case: GIT_SHA is an ENV in the runtime image, because an
@@ -2897,14 +2884,13 @@ class TestPostgresBlockWithContainerMetrics:
 
 
 class TestPostgresProbeOrchestration:
-    """The two-sample bracket in _postgres_probe, mirroring the Redis probe's
+    """The two-sample bracket in _postgres_blocks, mirroring the Redis probe's
     shape: first sample → window sleep → second sample gathered with Prometheus,
     all inside one outer timeout."""
 
     def _inputs(self, archive: Any, **overrides: Any) -> DebugInputs:
         kwargs: dict[str, Any] = dict(
             debug_enabled=False,
-            debug_overridden=False,
             players=0,
             archive=archive,
             archive_enabled=True,
@@ -2923,7 +2909,9 @@ class TestPostgresProbeOrchestration:
                 _pg_stats(xacts_total=1_082, monotonic=102.0),
             ]
         )
-        lines = "\n".join(await debug._postgres_probe(self._inputs(archive)))
+        lines = "\n".join(
+            (await debug._postgres_blocks(self._inputs(archive)))["Postgres"]
+        )
         assert archive.stats.await_count == 2
         assert "41 tx/s" in lines
 
@@ -2935,25 +2923,29 @@ class TestPostgresProbeOrchestration:
         archive = MagicMock()
         archive.stats = AsyncMock(side_effect=[RuntimeError("boom"), _pg_stats()])
         async with asyncio.timeout(1):
-            lines = "\n".join(await debug._postgres_probe(self._inputs(archive)))
+            lines = "\n".join(
+                (await debug._postgres_blocks(self._inputs(archive)))["Postgres"]
+            )
         assert "busy unknown" in lines
         assert "throughput   unknown" in lines
         assert "db 128 MB" in lines
         assert "unavailable" not in lines
 
     async def test_second_sample_failure_degrades_the_block(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, mock_ctx: MagicMock
     ) -> None:
         """The other half of the asymmetry: `after` carries the instant fields, so
         its failure leaves nothing to render — the block degrades whole."""
         monkeypatch.setattr(debug, "_PG_WINDOW_SECS", 0.0)
         archive = MagicMock()
         archive.stats = AsyncMock(side_effect=[_pg_stats(), RuntimeError("boom")])
-        blocks = await debug._postgres_blocks(self._inputs(archive))
-        assert blocks["Postgres"] == ["unavailable (RuntimeError)"]
+        embed = await _snapshot(mock_ctx, self._inputs(archive, operator=True))
+        assert "unavailable (RuntimeError)" in str(
+            {f.name: f.value for f in embed.fields}["Postgres"]
+        )
 
     async def test_the_probe_timeout_degrades_the_block(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, mock_ctx: MagicMock
     ) -> None:
         """The outer bound exists to release the archive's read slots: a hung
         Postgres must cost this block, not ~32s of held read capacity."""
@@ -2964,8 +2956,10 @@ class TestPostgresProbeOrchestration:
 
         archive = MagicMock()
         archive.stats = never
-        blocks = await debug._postgres_blocks(self._inputs(archive))
-        assert blocks["Postgres"] == ["unavailable (TimeoutError)"]
+        embed = await _snapshot(mock_ctx, self._inputs(archive, operator=True))
+        assert "unavailable (TimeoutError)" in str(
+            {f.name: f.value for f in embed.fields}["Postgres"]
+        )
 
     async def test_prometheus_rides_the_second_sample(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2975,7 +2969,7 @@ class TestPostgresProbeOrchestration:
         monkeypatch.setattr(debug, "read_container_metrics", fetch)
         archive = MagicMock()
         archive.stats = AsyncMock(side_effect=[_pg_stats(), _pg_stats()])
-        await debug._postgres_probe(
+        await debug._postgres_blocks(
             self._inputs(archive, prometheus_url="http://localhost:9090")
         )
         fetch.assert_awaited_once_with(
@@ -3023,7 +3017,6 @@ class TestGuardsMutationTestingFound:
                 mock_ctx,
                 DebugInputs(
                     debug_enabled=False,
-                    debug_overridden=False,
                     players=0,
                     operator=True,
                 ),
@@ -3579,7 +3572,7 @@ class TestDebugModeIsPerGuildAndDurable:
         self, music_bot_with_redis: MusicBotCog, mock_ctx: MagicMock
     ) -> None:
         """The toggle warns "it could not be saved"; -debug used to render "saved
-        here" one message later, because debug_overridden is just cache membership
+        here" one message later, because an override is just cache membership
         and the cache is written whether or not Redis took it. The one command whose
         job is to report reality contradicted the one that just changed it."""
         mock_ctx.guild.id = 42
@@ -3594,8 +3587,7 @@ class TestDebugModeIsPerGuildAndDurable:
 
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=music_bot_with_redis)
 
-        assert inputs.debug_overridden is True
-        assert inputs.debug_persisted is False
+        assert inputs.debug_source == "this session only"
         assert debug.mode_source(True, persisted=False) == "this session only"
 
     async def test_a_server_following_the_operators_session_default_says_so(
@@ -3604,7 +3596,7 @@ class TestDebugModeIsPerGuildAndDurable:
         mock_ctx.guild.id = 42
         music_bot_with_redis.debug_settings.set_default_override(True)
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=music_bot_with_redis)
-        assert inputs.debug_default_overridden is True
+        assert inputs.debug_source == "bot owner default, until restart"
         assert (
             debug.mode_source(False, default_overridden=True)
             == "bot owner default, until restart"
@@ -3619,7 +3611,7 @@ class TestDebugModeIsPerGuildAndDurable:
             mock_ctx, debug.DebugAction.ENABLE, cog=music_bot_with_redis
         )
         inputs = await debug_cmd.build_inputs(mock_ctx, cog=music_bot_with_redis)
-        assert inputs.debug_persisted is True
+        assert inputs.debug_source == "saved here"
 
     async def test_a_successful_write_says_it_is_saved(
         self, music_bot_with_redis: MusicBotCog, mock_ctx: MagicMock
