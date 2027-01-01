@@ -2860,27 +2860,6 @@ class TestGetRecoveryGate:
         assert gate.pending_count == 0
         assert not gate.has_restorable_playback
 
-    async def test_does_not_transfer_queue_contents(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        """The gate reads LLEN, never LRANGE, so the queue payload never rides
-        the wire on the recovery path."""
-        real_lrange = fake_redis.lrange
-        lrange_keys = []
-
-        async def spy_lrange(key: str, *args: Any, **kwargs: Any) -> Any:
-            lrange_keys.append(key)
-            return await real_lrange(key, *args, **kwargs)
-
-        await fake_redis.rpush(store.queue_key(), _entry(1).to_redis())
-        mocked(fake_redis).lrange = spy_lrange
-        try:
-            gate = await store.get_recovery_gate()
-        finally:
-            fake_redis.lrange = real_lrange
-        assert gate is not None and gate.pending_count == 1
-        assert store.queue_key() not in lrange_keys
-
     async def test_an_entry_the_snapshot_cannot_read_still_counts(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
@@ -2913,30 +2892,28 @@ class TestGetRecoveryGate:
     async def test_returns_none_on_error(self, broken_store: GuildRedisStore) -> None:
         assert await broken_store.get_recovery_gate() is None
 
-    async def test_single_pipeline_round_trip(self, fake_redis: aioredis.Redis) -> None:
-        """State HGETALL and queue LLEN ride one pipeline execute()."""
-        store = GuildRedisStore(fake_redis, guild_id=42)
+    async def test_reads_the_queue_length_and_never_its_contents(
+        self, store: GuildRedisStore, fake_redis: aioredis.Redis
+    ) -> None:
+        """One pipeline: HGETALL for the state, LLEN and not LRANGE for the queue."""
         real_pipeline = fake_redis.pipeline
-        execute_counts = []
+        executed: list[list[Any]] = []
 
-        def counting_pipeline(*args: Any, **kwargs: Any) -> Any:
+        def recording_pipeline(*args: Any, **kwargs: Any) -> Any:
             pipe = real_pipeline(*args, **kwargs)
             original_execute = pipe.execute
 
-            async def counted_execute(**kwargs: Any) -> Any:
-                execute_counts.append(1)
+            async def recorded_execute(**kwargs: Any) -> Any:
+                executed.append([command[0][0] for command in pipe.command_stack])
                 return await original_execute(**kwargs)
 
-            mocked(pipe).execute = counted_execute
+            mocked(pipe).execute = recorded_execute
             return pipe
 
-        fake_redis.pipeline = counting_pipeline
-        try:
+        with patch.object(fake_redis, "pipeline", recording_pipeline):
             gate = await store.get_recovery_gate()
-        finally:
-            fake_redis.pipeline = real_pipeline
         assert gate is not None
-        assert len(execute_counts) == 1
+        assert executed == [["HGETALL", "LLEN"]]
 
 
 # ── TTL management ────────────────────────────────────────────────────────────
