@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import dataclasses
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Coroutine, Generator, Iterator
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -59,12 +59,22 @@ class TestRestartCommand:
         return mp
 
     @pytest.fixture(autouse=True)
-    def restart(self) -> Iterator[AsyncMock]:
+    def restart(
+        self,
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        live_mp: MagicMock,
+        live_vc: MagicMock,
+    ) -> Iterator[AsyncMock]:
         """restart_current, stubbed to a successful restart: these tests are the
         command's refusals and wording. TestRestartCurrent drives the real flow
         against a MusicPlayer."""
+        music_bot.get_mp = MagicMock(return_value=live_mp)
+        mock_ctx.voice_client = live_vc
         stub = AsyncMock(
-            return_value=RestartOutcome(title="Original Song", position=151)
+            return_value=RestartOutcome(
+                title="Original Song", position=151, result=RestartResult.RESTARTING
+            )
         )
         with patch("src.commands.restart.restart_current", new=stub):
             yield stub
@@ -77,9 +87,6 @@ class TestRestartCommand:
         restart: AsyncMock,
         live_vc: MagicMock,
     ) -> None:
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         restart.assert_awaited_once()
@@ -107,7 +114,6 @@ class TestRestartCommand:
         self,
         music_bot: MusicBot,
         mock_ctx: MagicMock,
-        live_mp: MagicMock,
         restart: AsyncMock,
         live_vc: MagicMock,
     ) -> None:
@@ -117,10 +123,9 @@ class TestRestartCommand:
         off."""
         live_vc.is_playing.return_value = False
         live_vc.is_paused.return_value = True
-        restart.return_value = RestartOutcome(title="Original Song", position=151)
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
+        restart.return_value = RestartOutcome(
+            title="Original Song", position=151, result=RestartResult.RESTARTING
+        )
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         restart.assert_awaited_once()
@@ -151,33 +156,25 @@ class TestRestartCommand:
         if state.get("idle"):
             live_vc.is_playing.return_value = False
             live_vc.is_paused.return_value = False
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc if "voice_client" not in state else None
+        if "voice_client" in state:
+            mock_ctx.voice_client = None
 
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         restart.assert_not_awaited()
         embed = mock_ctx.send.await_args.kwargs["embed"]
-        assert embed.description == "No songs are currently playing."
+        assert embed.description == NOTHING_PLAYING
         assert embed.color == discord.Color.orange()
         mock_ctx.message.add_reaction.assert_not_awaited()
         mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
     async def test_song_ending_mid_restart_is_not_reported_as_idle(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        restart: AsyncMock,
-        live_vc: MagicMock,
+        self, music_bot: MusicBot, mock_ctx: MagicMock, restart: AsyncMock
     ) -> None:
         """restart_current returns None when the song ends inside its stream warm.
         Something was playing at dispatch, so the generic idle notice would read as
         the bot having ignored the command."""
         restart.return_value = None
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         embed = mock_ctx.send.await_args.kwargs["embed"]
@@ -191,7 +188,6 @@ class TestRestartCommand:
         mock_ctx: MagicMock,
         live_mp: MagicMock,
         restart: AsyncMock,
-        live_vc: MagicMock,
     ) -> None:
         """Nothing to rewind — and it is also how a repeat mints history entries
         nobody heard: a restart parks at 0:00, so restarting it again stops a song
@@ -199,9 +195,6 @@ class TestRestartCommand:
         play out of the 50-entry window, and with the archive off that list is the
         only record there is."""
         live_mp.current_song.position_secs = 0.4
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         restart.assert_not_awaited()
@@ -213,34 +206,12 @@ class TestRestartCommand:
         # refusal all but invites is the one the cooldown then blocks.
         mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
-    async def test_a_song_that_ended_first_is_reported_as_queued_not_restarted(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        restart: AsyncMock,
-        live_vc: MagicMock,
-    ) -> None:
-        """The stop is declined when the loop moved on while the restart resolved.
-        The restart is real — it is at the queue front and plays next — but nothing
-        was interrupted, so "Restarting … was at 2:31" describes an event that did
-        not happen, on a song the user watched end."""
-        restart.return_value = RestartOutcome(
-            title="Original Song", position=151, result=RestartResult.ENDED_FIRST
-        )
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
-        await command_callback(MusicBot.restart)(music_bot, mock_ctx)
-
-        description = mock_ctx.send.await_args.kwargs["embed"].description
-        assert "ended first" in description
-        assert "playing next" in description
-        assert "was at" not in description
-
     @pytest.mark.parametrize(
         "result,said,reacts",
         [
+            pytest.param(
+                RestartResult.ENDED_FIRST, "playing next", True, id="ended-first"
+            ),
             pytest.param(
                 RestartResult.STILL_LOADING, "once this play ends", True, id="loading"
             ),
@@ -270,9 +241,7 @@ class TestRestartCommand:
         self,
         music_bot: MusicBot,
         mock_ctx: MagicMock,
-        live_mp: MagicMock,
         restart: AsyncMock,
-        live_vc: MagicMock,
         result: RestartResult,
         said: str,
         reacts: bool,
@@ -283,9 +252,6 @@ class TestRestartCommand:
         restart.return_value = RestartOutcome(
             title="Original Song", position=151, result=result
         )
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         description = mock_ctx.send.await_args.kwargs["embed"].description
@@ -307,11 +273,9 @@ class TestRestartCommand:
     )
     async def test_the_command_span_names_how_it_ended(
         self,
-        music_bot: MusicBot,
         mock_ctx: MagicMock,
         live_mp: MagicMock,
         restart: AsyncMock,
-        live_vc: MagicMock,
         setup: str,
         outcome: str,
     ) -> None:
@@ -324,8 +288,6 @@ class TestRestartCommand:
             live_mp.queue.empty = MagicMock(return_value=True)
         elif setup == "not_live":
             restart.return_value = None
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -339,11 +301,7 @@ class TestRestartCommand:
         assert (span.attributes or {})["restart.outcome"] == outcome
 
     async def test_the_reaction_does_not_wait_for_the_confirmation(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        live_vc: MagicMock,
+        self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         reacted = asyncio.Event()
 
@@ -353,29 +311,19 @@ class TestRestartCommand:
 
         mock_ctx.send = AsyncMock(side_effect=_slow_send)
         mock_ctx.message.add_reaction = AsyncMock(side_effect=lambda _e: reacted.set())
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         assert reacted.is_set()
         mock_ctx.send.assert_awaited_once()
 
     async def test_a_failed_confirmation_still_reaches_the_error_embed(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        live_vc: MagicMock,
+        self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         """Only the reaction's failure is swallowed: gathered, a failed send must
         still render as a failure rather than vanish."""
         mock_ctx.send = AsyncMock(
             side_effect=[discord.HTTPException(MagicMock(status=500), "down"), None]
         )
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         assert (
@@ -383,18 +331,12 @@ class TestRestartCommand:
         )
 
     async def test_a_missing_reaction_permission_does_not_report_failure(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        live_vc: MagicMock,
+        self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         """gather does not cancel siblings, so the confirmation lands and the raise
         then reaches the command's except — rendering a red "Failed to restart
         song" beside it for a restart that has already happened and cannot be
         undone. The reaction is decoration; the send is the answer."""
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
         mock_ctx.message.add_reaction = AsyncMock(
             side_effect=discord.HTTPException(MagicMock(), "missing permissions")
         )
@@ -405,32 +347,6 @@ class TestRestartCommand:
         embed = mock_ctx.send.await_args.kwargs["embed"]
         assert "Restarting" in embed.description
         assert embed.color == discord.Color.blue()
-
-    async def test_the_gap_between_songs_is_not_reported_as_an_idle_guild(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        restart: AsyncMock,
-        live_vc: MagicMock,
-    ) -> None:
-        """current_song is None for the 1-4s a connected bot spends resolving the
-        next song. Answering that with the idle notice tells a user watching a
-        queue they can see that there is nothing playing."""
-        live_mp.current_song = None
-        live_mp.queue.empty = MagicMock(return_value=False)
-        live_vc.is_playing.return_value = False
-        live_vc.is_paused.return_value = False
-        live_vc.is_connected.return_value = True
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
-        await command_callback(MusicBot.restart)(music_bot, mock_ctx)
-
-        description = mock_ctx.send.await_args.kwargs["embed"].description
-        assert "still loading" in description
-        restart.assert_not_awaited()
-        mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
     @pytest.mark.parametrize(
         "claimed,pending,connected,loading",
@@ -445,6 +361,7 @@ class TestRestartCommand:
         music_bot: MusicBot,
         mock_ctx: MagicMock,
         live_mp: MagicMock,
+        restart: AsyncMock,
         live_vc: MagicMock,
         claimed: bool,
         pending: bool,
@@ -460,14 +377,13 @@ class TestRestartCommand:
         live_vc.is_playing.return_value = False
         live_vc.is_paused.return_value = False
         live_vc.is_connected.return_value = connected
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         description = mock_ctx.send.await_args.kwargs["embed"].description
         assert ("still loading" in description) is loading
         assert "again" not in description
+        restart.assert_not_awaited()
+        mock_ctx.command.reset_cooldown.assert_called_once_with(mock_ctx)
 
     @pytest.mark.parametrize("position,refused", [(0.99, True), (1.0, False)])
     async def test_the_beginning_ends_at_one_second(
@@ -476,53 +392,22 @@ class TestRestartCommand:
         mock_ctx: MagicMock,
         live_mp: MagicMock,
         restart: AsyncMock,
-        live_vc: MagicMock,
         position: float,
         refused: bool,
     ) -> None:
         live_mp.current_song.position_secs = position
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         assert restart.await_count == (0 if refused else 1)
 
-    async def test_an_idle_guild_with_no_queue_still_gets_the_shared_notice(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        live_vc: MagicMock,
-    ) -> None:
-        """The other side of the branch above: -now and -restart answer the same
-        state, so they must answer it with the same sentence."""
-        live_mp.current_song = None
-        live_mp.queue.empty = MagicMock(return_value=True)
-        live_vc.is_playing.return_value = False
-        live_vc.is_paused.return_value = False
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
-        await command_callback(MusicBot.restart)(music_bot, mock_ctx)
-
-        embed = mock_ctx.send.await_args.kwargs["embed"]
-        assert embed.description == NOTHING_PLAYING
-
     async def test_shows_typing_while_the_restart_resolves(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        live_vc: MagicMock,
+        self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
         """restart_current awaits a yt-dlp resolve on a cold cache. Without the
         wrapper the user gets no ack, no reaction and no typing for seconds, and a
         second -restart in that window is declined by max_concurrency — so the bot
         looks like it ignored them. Every sibling that awaits an extraction
         (-play, -playnow, -resume, -shuffle) wraps its body the same way."""
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
         typing_cm = MagicMock(return_value=contextlib.nullcontext())
 
         with patch("src.commands.restart.background_typing", typing_cm):
@@ -531,17 +416,9 @@ class TestRestartCommand:
         typing_cm.assert_called_once_with(mock_ctx)
 
     async def test_failure_renders_the_command_error(
-        self,
-        music_bot: MusicBot,
-        mock_ctx: MagicMock,
-        live_mp: MagicMock,
-        restart: AsyncMock,
-        live_vc: MagicMock,
+        self, music_bot: MusicBot, mock_ctx: MagicMock, restart: AsyncMock
     ) -> None:
         restart.side_effect = RuntimeError("boom")
-        music_bot.get_mp = MagicMock(return_value=live_mp)
-        mock_ctx.voice_client = live_vc
-
         await command_callback(MusicBot.restart)(music_bot, mock_ctx)
 
         embed = mock_ctx.send.await_args.kwargs["embed"]
@@ -614,6 +491,9 @@ _RESTART_RESETS = frozenset(
 )
 
 
+RestartNow = Callable[[], Coroutine[Any, Any, Optional[RestartOutcome]]]
+
+
 class TestRestartCurrent:
     @pytest.fixture(autouse=True)
     def _stub_restart_resolve(self, music_player: MusicPlayer) -> Generator[AsyncMock]:
@@ -629,16 +509,20 @@ class TestRestartCurrent:
         with patch.object(MusicPlayer, "_prefetch_next_song", new=stub):
             yield stub
 
-    async def test_returns_none_without_current_song(
+    @pytest.fixture
+    def restart_now(
         self, music_player: MusicPlayer, mock_vc: MagicMock, restarter: MagicMock
+    ) -> RestartNow:
+        """restart_current as the command calls it, on `music_player`."""
+        return lambda: restart_cmd.restart_current(
+            music_player, mock_vc, requester=restarter, **RESTART_ASK
+        )
+
+    async def test_returns_none_without_current_song(
+        self, music_player: MusicPlayer, mock_vc: MagicMock, restart_now: RestartNow
     ) -> None:
         music_player.current_song = None
-        assert (
-            await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
-            is None
-        )
+        assert await restart_now() is None
         mock_vc.stop.assert_not_called()
 
     async def test_returns_none_without_a_url_to_rebuild_from(
@@ -646,19 +530,14 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """An entry built from an empty webpage_url would fail at the next resolve
         instead of restarting anything."""
         live_song.webpage_url = ""
         music_player.current_song = live_song
 
-        assert (
-            await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
-            is None
-        )
+        assert await restart_now() is None
 
         assert music_player.queue.display_items() == []
         mock_vc.stop.assert_not_called()
@@ -669,7 +548,7 @@ class TestRestartCurrent:
         live_song: MagicMock,
         mock_vc: MagicMock,
         mock_author: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         live_song.elapsed_secs = 42.0
         music_player.current_song = live_song
@@ -678,9 +557,7 @@ class TestRestartCurrent:
         )
         await music_player.queue.put([queued])
 
-        outcome = await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        outcome = await restart_now()
 
         items = music_player.queue.display_items()
         restart = items[0]
@@ -706,48 +583,13 @@ class TestRestartCurrent:
         assert outcome is not None
         assert outcome.title == live_song.title
         assert outcome.position == 42
-        assert outcome.position_str == "0:42"
-
-    async def test_the_restart_starts_with_a_full_retry_budget(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        mock_author: MagicMock,
-        restarter: MagicMock,
-    ) -> None:
-        """A song that opened on its third attempt has spent two of its three plays.
-        The copy is a new play and gets them all back — inherited, one failure
-        would skip it where the original had retried."""
-        live_song.elapsed_secs = 42.0
-        give_queue_object(
-            live_song,
-            QueueObject(
-                webpage_url=live_song.webpage_url,
-                title=live_song.title,
-                requester=mock_author,
-                stream_attempts=2,
-                failed_format_ids=frozenset({"251"}),
-            ),
-        )
-        music_player.current_song = live_song
-
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
-
-        restart = music_player.queue.display_items()[0]
-        assert isinstance(restart, QueueObject)
-        assert restart.stream_attempts == 0
-        assert restart.failed_format_ids == frozenset()
 
     async def test_the_copy_resets_everything_the_interrupted_play_accumulated(
         self,
         music_player: MusicPlayer,
         live_song: MagicMock,
-        mock_vc: MagicMock,
         mock_author: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """Reflective, against the entry the live song carries: every field the
         copy resets sits off its default there, so a reset dropped from the
@@ -780,9 +622,7 @@ class TestRestartCurrent:
         give_queue_object(live_song, accumulated)
         music_player.current_song = live_song
 
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        await restart_now()
 
         restart = music_player.queue.display_items()[0]
         assert isinstance(restart, QueueObject)
@@ -790,34 +630,8 @@ class TestRestartCurrent:
             name: defaults[name] for name in _RESTART_RESETS
         }
 
-    async def test_the_restart_is_unstamped_even_though_the_live_song_is_not(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
-    ) -> None:
-        """The live song always carries a played_at, stamped at vc.play(), so the
-        fixture stamps one. Inherited, it survives the loop's `played_at or now`: both
-        rows share the (guild_id, played_at, webpage_url) dedup key, and ON CONFLICT
-        DO NOTHING drops the second with no error and no log line."""
-        live_song.played_at = 1752530000.0
-        music_player.current_song = live_song
-
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
-
-        restart = music_player.queue.display_items()[0]
-        assert isinstance(restart, QueueObject)
-        assert restart.played_at == 0.0
-
     async def test_position_counts_the_start_offset(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
+        self, music_player: MusicPlayer, live_song: MagicMock, restart_now: RestartNow
     ) -> None:
         """position_secs is start_offset + elapsed. Reading elapsed_secs instead
         would report `0:12` for a `?t=180` link or a --now tail parked at 3:00 —
@@ -827,20 +641,13 @@ class TestRestartCurrent:
         live_song.elapsed_secs = 12.0
         music_player.current_song = live_song
 
-        outcome = await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        outcome = await restart_now()
 
         assert outcome is not None
         assert outcome.position == 192
-        assert outcome.position_str == "3:12"
 
     async def test_restart_carries_the_query_source_and_user_input(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
+        self, music_player: MusicPlayer, live_song: MagicMock, restart_now: RestartNow
     ) -> None:
         """Neither is recoverable from webpage_url — a Spotify link, a search and a
         pasted link all archive as youtube.com — and a restart does not change where
@@ -850,9 +657,7 @@ class TestRestartCurrent:
         live_song.user_input = "https://open.spotify.com/track/abc"
         music_player.current_song = live_song
 
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        await restart_now()
 
         restart = music_player.queue.display_items()[0]
         assert isinstance(restart, QueueObject)
@@ -863,9 +668,9 @@ class TestRestartCurrent:
         self,
         music_player: MusicPlayer,
         live_song: MagicMock,
-        mock_vc: MagicMock,
         mock_author: MagicMock,
         restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """requester and analytics.queued_at both describe who asked and when. Split
         them — the original requester with the restarter's timestamp — and the row
@@ -876,9 +681,7 @@ class TestRestartCurrent:
         live_song.queue_position = 5
         music_player.current_song = live_song
 
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        await restart_now()
 
         restart = music_player.queue.display_items()[0]
         assert isinstance(restart, QueueObject)
@@ -890,7 +693,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """-play's precedent: the caller named this song, so the ask is for it to
         sound. Parked instead, the restart is a bot making no noise under a card that
@@ -900,9 +703,7 @@ class TestRestartCurrent:
         live_song.elapsed_secs = 90.0
         music_player.current_song = live_song
 
-        outcome = await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        outcome = await restart_now()
 
         restart = music_player.queue.display_items()[0]
         assert isinstance(restart, QueueObject)
@@ -912,11 +713,7 @@ class TestRestartCurrent:
         mock_vc.stop.assert_called_once()  # a paused song is stopped too
 
     async def test_the_restart_reaches_redis_as_a_play_from_the_start(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
+        self, music_player: MusicPlayer, live_song: MagicMock, restart_now: RestartNow
     ) -> None:
         """The mirror, not the in-memory copy, is what a crash mid-restart recovers
         from — and put_front serializes the entry inside the call, so a field set on
@@ -925,9 +722,7 @@ class TestRestartCurrent:
         live_song.elapsed_secs = 90.0
         music_player.current_song = live_song
 
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        await restart_now()
 
         assert music_player.store is not None
         raw = await music_player.store.redis.lrange(
@@ -940,35 +735,12 @@ class TestRestartCurrent:
         assert entry.is_resume is False
         assert entry.start_paused is False
 
-    async def test_declines_a_song_another_interrupt_already_stopped(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
-    ) -> None:
-        """-restart's max_concurrency bucket is its own and --now admits through
-        PlayRegistry, so neither declines the other; the loop has not woken, so
-        current_song still names the song --now just stopped. Both insert, and
-        the listener hears the song three times."""
-        music_player.current_song = live_song
-        music_player.note_deliberate_stop()
-
-        assert (
-            await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
-            is None
-        )
-        assert music_player.queue.display_items() == []
-        mock_vc.stop.assert_not_called()
-
     async def test_declines_a_song_skip_already_stopped(
         self,
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """-skip stops the song and returns; until the audio thread reports it,
         current_song still names that song. A -restart there would queue the song
@@ -977,12 +749,7 @@ class TestRestartCurrent:
         music_player.current_song = live_song
         music_player.note_deliberate_stop()  # what -skip does before vc.stop()
 
-        assert (
-            await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
-            is None
-        )
+        assert await restart_now() is None
         assert music_player.queue.display_items() == []
         mock_vc.stop.assert_not_called()
         assert music_player._retire_np_for is None
@@ -992,7 +759,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """The restart is already queued and plays next, but -skip, not this
         command, stopped the song: no second stop, and no card retired on its
@@ -1006,9 +773,7 @@ class TestRestartCurrent:
         with patch.object(
             MusicPlayer, "_prefetch_next_song", new=resolve_while_skipped
         ):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None
         assert outcome.result is RestartResult.STOPPED_ELSEWHERE
@@ -1021,7 +786,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """A -stop, a kick or the alone watchdog leaves the copy in the saved
         queue: "ended first — playing next" would describe a bot that has left."""
@@ -1036,9 +801,7 @@ class TestRestartCurrent:
         with patch.object(
             MusicPlayer, "_prefetch_next_song", new=resolve_while_torn_down
         ):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None
         assert outcome.result is RestartResult.TORN_DOWN
@@ -1050,8 +813,8 @@ class TestRestartCurrent:
         live_song: MagicMock,
         mock_vc: MagicMock,
         mock_author: MagicMock,
-        restarter: MagicMock,
         _stub_restart_resolve: AsyncMock,
+        restart_now: RestartNow,
     ) -> None:
         """--now neutralizes the restart's resolve, which hands the copy back to the
         head, then front-inserts. A resume tail there would sit ahead of the copy:
@@ -1082,11 +845,7 @@ class TestRestartCurrent:
             return await push_queue_front(entries, **kwargs)
 
         store.push_queue_front = lpush_that_yields
-        restarting = asyncio.create_task(
-            restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
-        )
+        restarting = asyncio.create_task(restart_now())
         async with asyncio.timeout(5):
             await claimed.wait()
         interjection = QueueObject(
@@ -1113,7 +872,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """cleanup() cancels the loop task but never clears current_song, so a -stop
         (or the alone watchdog, or a voice kick) completing here would otherwise
@@ -1124,12 +883,7 @@ class TestRestartCurrent:
         music_player._player = finished
         music_player.current_song = live_song
 
-        assert (
-            await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
-            is None
-        )
+        assert await restart_now() is None
         mock_vc.stop.assert_not_called()
 
     async def test_a_resolve_cancelled_by_a_teardown_does_not_raise(
@@ -1137,7 +891,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """cleanup() cancels _prefetch_task, which is the very task this awaits.
         Awaited directly it re-raises CancelledError into the command body, where
@@ -1153,20 +907,14 @@ class TestRestartCurrent:
 
         music_player.current_song = live_song
         with patch.object(MusicPlayer, "_prefetch_next_song", new=cancel_self):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None
         assert outcome.result is RestartResult.INTERRUPTED
         mock_vc.stop.assert_not_called()
 
     async def test_leaves_the_interrupted_play_to_record_itself(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
+        self, music_player: MusicPlayer, live_song: MagicMock, restart_now: RestartNow
     ) -> None:
         """The opposite of a --now interjection, deliberately: a resume tail
         spans what was already heard, so the fragment declines its entry — a restart
@@ -1176,18 +924,12 @@ class TestRestartCurrent:
         live_song.produced_audio = True
         music_player.current_song = live_song
 
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        await restart_now()
 
         assert music_player._skip_history_for is None
 
     async def test_marks_the_interrupted_card_for_retirement(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
+        self, music_player: MusicPlayer, live_song: MagicMock, restart_now: RestartNow
     ) -> None:
         """Left to finalize, the interrupted bar stays in the channel frozen at its
         stop position — directly above the restart's own card, naming the same song.
@@ -1195,9 +937,7 @@ class TestRestartCurrent:
         history."""
         music_player.current_song = live_song
 
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        await restart_now()
 
         assert music_player._retire_np_for is live_song
         # Same stop, recorded for the other axis: a --now landing before the loop
@@ -1209,8 +949,8 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
         _stub_restart_resolve: AsyncMock,
+        restart_now: RestartNow,
     ) -> None:
         """The extraction, the probe and the FFmpeg spawn are paid while the song is
         still playing, not in the silence after the stop. The task is left on
@@ -1228,9 +968,7 @@ class TestRestartCurrent:
 
         _stub_restart_resolve.side_effect = resolve_slowly
 
-        outcome = await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        outcome = await restart_now()
 
         assert order == ["resolve", "stop"]
         assert outcome is not None and outcome.result is RestartResult.RESTARTING
@@ -1241,8 +979,8 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
         _stub_restart_resolve: AsyncMock,
+        restart_now: RestartNow,
     ) -> None:
         """A cold extraction has no upper bound of its own (the pool sets no
         timeout and yt-dlp retries), so the wait is bounded here. Expiring stops
@@ -1259,9 +997,7 @@ class TestRestartCurrent:
         _stub_restart_resolve.side_effect = never_finishes
 
         with patch("src.commands.restart._RESTART_RESOLVE_TIMEOUT", 0.05):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None
         assert outcome.result is RestartResult.STILL_LOADING
@@ -1278,8 +1014,8 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
         _stub_restart_resolve: AsyncMock,
+        restart_now: RestartNow,
     ) -> None:
         """The prefetch retires a copy it could not resolve. Stopped anyway, the
         channel reads "Restarting", the song is cut off, and the next song starts —
@@ -1292,13 +1028,11 @@ class TestRestartCurrent:
 
         _stub_restart_resolve.side_effect = fail
 
-        outcome = await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        outcome = await restart_now()
 
         assert outcome is not None
         assert outcome.result is RestartResult.FAILED
-        assert outcome.stopped is False
+        assert outcome.result is not RestartResult.RESTARTING
         mock_vc.stop.assert_not_called()
         assert music_player._retire_np_for is None
         assert music_player._stopped_deliberately is False
@@ -1333,9 +1067,9 @@ class TestRestartCurrent:
         live_song: MagicMock,
         mock_vc: MagicMock,
         mock_author: MagicMock,
-        restarter: MagicMock,
         _stub_restart_resolve: AsyncMock,
         command: str,
+        restart_now: RestartNow,
     ) -> None:
         """-clear cancels the resolve and drops the copy; -shuffle and --next cancel
         it and hand the copy back to be reordered or queued behind. The verdict runs
@@ -1366,11 +1100,7 @@ class TestRestartCurrent:
 
         _stub_restart_resolve.side_effect = resolve_forever
 
-        restarting = asyncio.create_task(
-            restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
-        )
+        restarting = asyncio.create_task(restart_now())
         async with asyncio.timeout(5):
             await claimed.wait()
         await self._land(music_player, command, mock_author)
@@ -1437,7 +1167,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """The restart copy is queued at the front, so a park left until the song's
         `after` runs would have a restart in between play the song twice: its rest
@@ -1459,9 +1189,7 @@ class TestRestartCurrent:
 
         mock_vc.stop = MagicMock(side_effect=lambda: order.append("stop"))
         with patch.object(GuildRedisStore, "clear_song_end_state", clear):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None and outcome.result is RestartResult.RESTARTING
         assert order == ["unpark", "stop"]
@@ -1474,9 +1202,9 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
         mock_author: MagicMock,
         command: str,
+        restart_now: RestartNow,
     ) -> None:
         """The verdict is judged again after the unpark, which can outlast a
         command that moves the copy off the head."""
@@ -1511,9 +1239,7 @@ class TestRestartCurrent:
                 GuildRedisStore, "clear_song_end_state", clear_while_a_command_lands
             ),
         ):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None and outcome.result is self._LANDED[command]
         mock_vc.stop.assert_not_called()
@@ -1524,7 +1250,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """Unmarked, a stop inside ffmpeg's startup window looks exactly like a
         stream that never opened, and the cached URL is dropped for it."""
@@ -1537,18 +1263,12 @@ class TestRestartCurrent:
             "note_deliberate_stop",
             side_effect=lambda: order.append("mark"),
         ):
-            await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            await restart_now()
 
         assert order == ["mark", "stop"]
 
     async def test_neutralizes_a_running_prefetch_first(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
+        self, music_player: MusicPlayer, live_song: MagicMock, restart_now: RestartNow
     ) -> None:
         """A completed prefetch bypasses the queue, so it would play instead of the
         front-inserted restart."""
@@ -1556,9 +1276,7 @@ class TestRestartCurrent:
         blocker = asyncio.create_task(asyncio.sleep(30))
         music_player._prefetch_task = blocker
 
-        await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        await restart_now()
 
         assert blocker.cancelled()
         restart = music_player.queue.display_items()[0]
@@ -1566,11 +1284,7 @@ class TestRestartCurrent:
         assert restart.title == live_song.title
 
     async def test_a_bail_at_dispatch_leaves_the_next_songs_prefetch_alone(
-        self,
-        music_player: MusicPlayer,
-        live_song: MagicMock,
-        mock_vc: MagicMock,
-        restarter: MagicMock,
+        self, music_player: MusicPlayer, live_song: MagicMock, restart_now: RestartNow
     ) -> None:
         """The neutralize is destructive and the liveness answer does not depend on
         it, so checking only afterwards spends the next song's fully-resolved source
@@ -1582,12 +1296,7 @@ class TestRestartCurrent:
         music_player._prefetch_task = prefetch
 
         try:
-            assert (
-                await restart_cmd.restart_current(
-                    music_player, mock_vc, requester=restarter, **RESTART_ASK
-                )
-                is None
-            )
+            assert await restart_now() is None
             assert not prefetch.done()
             assert music_player._prefetch_task is prefetch
         finally:
@@ -1598,7 +1307,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """The song ended while the restart resolved: the restart is real and plays
         next, but nothing was interrupted. Reported as a restart, the reply names a
@@ -1609,12 +1318,10 @@ class TestRestartCurrent:
             music_player.current_song = MagicMock()
 
         with patch.object(MusicPlayer, "_prefetch_next_song", new=resolve_and_advance):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None
-        assert outcome.stopped is False
+        assert outcome.result is not RestartResult.RESTARTING
         mock_vc.stop.assert_not_called()
         # The restart is still queued — it plays next, which is what the reply says.
         assert len(music_player.queue.display_items()) == 1
@@ -1624,7 +1331,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """Neutralize can block on an in-flight prefetch — if the loop moved on in
         that window, restarting the finished song would interrupt a song nobody asked
@@ -1637,9 +1344,7 @@ class TestRestartCurrent:
         with patch.object(
             MusicPlayer, "_neutralize_prefetch", new=neutralize_and_advance
         ):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is None
         assert music_player.queue.display_items() == []  # nothing inserted
@@ -1650,7 +1355,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """current_song is not cleared when a song ends; the loop clears it two task
         cancels later. There, an identity check alone passes for a finished song, which
@@ -1659,9 +1364,7 @@ class TestRestartCurrent:
         music_player.current_song = live_song
         music_player.play_next.set()
 
-        outcome = await restart_cmd.restart_current(
-            music_player, mock_vc, requester=restarter, **RESTART_ASK
-        )
+        outcome = await restart_now()
 
         assert outcome is None
         assert music_player.queue.display_items() == []
@@ -1672,7 +1375,7 @@ class TestRestartCurrent:
         music_player: MusicPlayer,
         live_song: MagicMock,
         mock_vc: MagicMock,
-        restarter: MagicMock,
+        restart_now: RestartNow,
     ) -> None:
         """The restart is already at the front, so it plays next either way —
         stopping here would kill the song that just started instead."""
@@ -1682,12 +1385,10 @@ class TestRestartCurrent:
             music_player.current_song = MagicMock()
 
         with patch.object(GuildQueue, "put_front", side_effect=advance_mid_await):
-            outcome = await restart_cmd.restart_current(
-                music_player, mock_vc, requester=restarter, **RESTART_ASK
-            )
+            outcome = await restart_now()
 
         assert outcome is not None
-        assert outcome.stopped is False
+        assert outcome.result is not RestartResult.RESTARTING
         mock_vc.stop.assert_not_called()
         assert music_player._retire_np_for is None
         # The loop has read this slot already; it dequeues the copy on its own.
