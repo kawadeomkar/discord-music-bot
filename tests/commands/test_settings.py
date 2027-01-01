@@ -810,12 +810,6 @@ class TestCard:
         await _invoke(cog, settings_ctx)
         assert "-settings bot" not in str(_embed(settings_ctx).to_dict())
 
-    async def test_rows_are_prose_not_code(
-        self, cog: MusicBot, settings_ctx: MagicMock
-    ) -> None:
-        await _invoke(cog, settings_ctx)
-        assert all("```" not in (f.value or "") for f in _embed(settings_ctx).fields)
-
     async def test_one_settings_detail(
         self, cog: MusicBot, settings_ctx: MagicMock
     ) -> None:

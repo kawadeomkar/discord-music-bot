@@ -3224,12 +3224,11 @@ class TestTheOperatorsSessionDefault:
 
     async def test_a_cog_reload_keeps_it(self, music_bot: MusicBotCog) -> None:
         """cog_load hands the new cog's DebugSettings what BotSettings holds."""
-        from src.settings import SETTINGS, BotSettings
+        from src.settings import BotSettings
 
-        spec = next(s for s in SETTINGS if s.key == "debug-default")
         bot_settings = BotSettings(music_bot.bot, redis=None, ignore_stored=False)
         cast(Any, music_bot.bot).bot_settings = bot_settings
-        bot_settings.apply(spec, True)
+        bot_settings.set_debug_default(True)
         music_bot.debug_settings = debug.DebugSettings()
         music_bot.debug_settings._default = False
 

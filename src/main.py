@@ -294,18 +294,6 @@ class MusicBotApp(commands.AutoShardedBot):
         log.info(f"Environment: {config.ENVIRONMENT}")
         log.info(f"Bot cogs: {list(self.cogs.keys())}")
         log.info(f"Bot guilds: {len(self.guilds)} | latency: {self.latency:.2f}s")
-        # The startup read retries on its own; one that returned unread (no
-        # application id then) starts again here.
-        bot_settings = self.bot_settings
-        hydration = self._bot_settings_hydration
-        if (
-            bot_settings is not None
-            and not bot_settings.hydrated
-            and (hydration is None or hydration.done())
-        ):
-            self._bot_settings_hydration = asyncio.create_task(
-                bot_settings.hydrate_until_read()
-            )
         # FIXME: labelled "Bot commands:" but logs the `voice_states` intent flag.
         # Drop it, or log `sorted(c.qualified_name for c in self.walk_commands())`.
         log.info(f"Bot commands: {self.intents.voice_states}")
@@ -358,23 +346,17 @@ class MusicBotApp(commands.AutoShardedBot):
         from src.short_links import close_session as close_short_link_session
         from src.youtube import close_probe_session, ytdlp_pool
 
-        try:
-            await ytdlp_pool.aclose()
-        except Exception as e:
-            log.warning(f"yt-dlp pool shutdown failed: {e}")
-        try:
+        for name, aclose in (
+            ("yt-dlp pool", ytdlp_pool.aclose),
             # Only flips the closed flag on a bot that never ran -analytics.
-            await chart_pool.aclose()
-        except Exception as e:
-            log.warning(f"chart pool shutdown failed: {e}")
-        try:
-            await close_probe_session()
-        except Exception as e:
-            log.warning(f"stream-probe session shutdown failed: {e}")
-        try:
-            await close_short_link_session()
-        except Exception as e:
-            log.warning(f"short-link session shutdown failed: {e}")
+            ("chart pool", chart_pool.aclose),
+            ("stream-probe session", close_probe_session),
+            ("short-link session", close_short_link_session),
+        ):
+            try:
+                await aclose()
+            except Exception as e:
+                log.warning(f"{name} shutdown failed: {e}")
         # Exception, not BaseException, above: a second Ctrl-C abandons the rest,
         # which is what it asks for. shutdown_telemetry blocks up to 30s.
         from src.telemetry import shutdown_telemetry

@@ -232,10 +232,7 @@ async def _change_debug_default(
     spec = request.spec
     assert spec is not None
     value = request.value if isinstance(request.value, bool) else None
-    if request.action is SettingsAction.SET and value is not None:
-        bot_settings.apply(spec, value)
-    else:
-        bot_settings.reset(spec)
+    bot_settings.set_debug_default(value)
     debug_settings = cog.debug_settings
     guilds = cog.bot.guilds
     following = sum(1 for guild in guilds if not debug_settings.has_override(guild.id))

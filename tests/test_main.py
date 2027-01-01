@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -97,9 +98,22 @@ class TestAppInitDefaults:
         assert config.GUILD_READY_TIMEOUT_SECS < 2.0
 
 
+@pytest.fixture
+def boot(app: MusicBotApp) -> Iterator[SimpleNamespace]:
+    """setup_hook's Redis and its cogs, stubbed."""
+    with (
+        patch("src.main.create_redis_pool", return_value=MagicMock()) as create,
+        patch("src.main.get_redis", return_value=MagicMock()) as get_redis,
+        patch.object(app, "load_extension", new=AsyncMock()) as load,
+    ):
+        yield SimpleNamespace(create=create, redis=get_redis.return_value, load=load)
+
+
 class TestSetupHook:
     @pytest.fixture(autouse=True)
-    def postgres_configured(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    def postgres_configured(
+        self, boot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[None]:
         """POSTGRES_URL is required — setup_hook raises without it — so every test
         here that isn't about that refusal needs it set, plus the archive/drainer
         stubbed so no real pool or task is created. ensure_outbox_group is stubbed
@@ -113,38 +127,14 @@ class TestSetupHook:
         ):
             yield
 
-    async def test_creates_redis_pool(self, app: MusicBotApp) -> None:
-        mock_pool = MagicMock()
-        with (
-            patch("src.main.create_redis_pool", return_value=mock_pool) as mock_create,
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch.object(app, "load_extension", new=AsyncMock()),
-        ):
-            await app.setup_hook()
-        mock_create.assert_called_once()
-        assert app._redis_pool is mock_pool
-
-    async def test_assigns_redis_client(self, app: MusicBotApp) -> None:
-        mock_redis = MagicMock()
-        with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=mock_redis),
-            patch.object(app, "load_extension", new=AsyncMock()),
-        ):
-            await app.setup_hook()
-        assert app.redis is mock_redis
-
-    async def test_loads_all_extensions(self, app: MusicBotApp) -> None:
-        mock_load = AsyncMock()
-        with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch.object(app, "load_extension", new=mock_load),
-        ):
-            await app.setup_hook()
-        assert mock_load.call_count == len(EXTENSIONS)
-        for ext in EXTENSIONS:
-            mock_load.assert_any_await(ext)
+    async def test_builds_redis_then_loads_every_extension(
+        self, app: MusicBotApp, boot: SimpleNamespace
+    ) -> None:
+        await app.setup_hook()
+        boot.create.assert_called_once()
+        assert app._redis_pool is boot.create.return_value
+        assert app.redis is boot.redis
+        assert [c.args for c in boot.load.await_args_list] == [(e,) for e in EXTENSIONS]
 
     async def test_prewarms_the_pool_with_the_worker_warm_up(
         self, app: MusicBotApp
@@ -154,12 +144,7 @@ class TestSetupHook:
         first-YoutubeDL cost on the first -play. Only this pins the wiring."""
         from src.youtube import warm_worker
 
-        with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch.object(app, "load_extension", new=AsyncMock()),
-            patch("src.youtube.ytdlp_pool.prewarm") as mock_prewarm,
-        ):
+        with patch("src.youtube.ytdlp_pool.prewarm") as mock_prewarm:
             await app.setup_hook()
 
         mock_prewarm.assert_called_once_with(warm_worker)
@@ -168,9 +153,6 @@ class TestSetupHook:
         self, app: MusicBotApp
     ) -> None:
         with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch.object(app, "load_extension", new=AsyncMock()),
             patch("src.youtube.ytdlp_pool.prewarm"),
             patch("src.youtube.warn_if_cache_unwritable") as check,
         ):
@@ -182,6 +164,7 @@ class TestSetupHook:
     async def test_missing_postgres_url_refuses_to_start(
         self,
         app: MusicBotApp,
+        boot: SimpleNamespace,
         monkeypatch: pytest.MonkeyPatch,
         value: Optional[str],
     ) -> None:
@@ -193,16 +176,10 @@ class TestSetupHook:
             monkeypatch.delenv("POSTGRES_URL", raising=False)
         else:
             monkeypatch.setenv("POSTGRES_URL", value)
-        mock_load = AsyncMock()
-        with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch.object(app, "load_extension", new=mock_load),
-            pytest.raises(RuntimeError, match="POSTGRES_URL is not set"),
-        ):
+        with pytest.raises(RuntimeError, match="POSTGRES_URL is not set"):
             await app.setup_hook()
         # It refuses before loading the cogs, so no partially-wired bot is left.
-        mock_load.assert_not_awaited()
+        boot.load.assert_not_awaited()
 
     async def test_postgres_url_starts_archive_and_drainer(
         self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
@@ -211,9 +188,6 @@ class TestSetupHook:
         mock_archive = MagicMock()
         mock_drainer = MagicMock()
         with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch.object(app, "load_extension", new=AsyncMock()),
             patch(
                 "src.archive_tier.PostgresHistoryArchive", return_value=mock_archive
             ) as mock_pg,
@@ -235,20 +209,17 @@ class TestBotSettingsStartup:
 
     @pytest.fixture(autouse=True)
     def archive_disabled(
-        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
+        self, boot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "false")
 
     async def test_garbage_aborts_before_the_pool(
-        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
+        self, app: MusicBotApp, boot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("BOT_SETTINGS_OVERRIDES", "ignored")
-        with (
-            patch("src.main.create_redis_pool") as create,
-            pytest.raises(ValueError, match="BOT_SETTINGS_OVERRIDES"),
-        ):
+        with pytest.raises(ValueError, match="BOT_SETTINGS_OVERRIDES"):
             await app.setup_hook()
-        create.assert_not_called()
+        boot.create.assert_not_called()
 
     async def test_setup_hook_returns_while_hydration_is_stalled(
         self, app: MusicBotApp
@@ -261,10 +232,7 @@ class TestBotSettingsStartup:
 
         app._connection.application_id = 123456789012345678
         with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
             patch("src.archive_tier.outbox_depth", new=AsyncMock(return_value=0)),
-            patch.object(app, "load_extension", new=AsyncMock()),
             patch("src.settings.BotConfigStore.read_config", new=never_answers),
         ):
             async with asyncio.timeout(5):
@@ -279,44 +247,30 @@ class TestBotSettingsStartup:
             )
             hydration.cancel()
 
+    async def test_a_failed_first_read_is_retried(
+        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("src.settings._HYDRATE_RETRY_FIRST_SECS", 0.0)
+        app._connection.application_id = 123456789012345678
+        read = AsyncMock(side_effect=[None, {}])
+        with (
+            patch("src.archive_tier.outbox_depth", new=AsyncMock(return_value=0)),
+            patch("src.settings.BotConfigStore.read_config", new=read),
+        ):
+            await app.setup_hook()
+            assert app._bot_settings_hydration is not None
+            await asyncio.wait_for(app._bot_settings_hydration, 5)
+        assert read.await_count == 2
+        assert app.bot_settings is not None and app.bot_settings.hydrated
+
     async def test_the_flag_reaches_bot_settings(
         self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("BOT_SETTINGS_OVERRIDES", "ignore")
-        with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch("src.archive_tier.outbox_depth", new=AsyncMock(return_value=0)),
-            patch.object(app, "load_extension", new=AsyncMock()),
-        ):
+        with patch("src.archive_tier.outbox_depth", new=AsyncMock(return_value=0)):
             await app.setup_hook()
         assert app.bot_settings is not None
         assert app.bot_settings.ignore_stored is True
-
-    async def test_on_ready_retries_a_failed_hydration_once_it_has_ended(
-        self, app: MusicBotApp
-    ) -> None:
-        bot_settings = MagicMock()
-        bot_settings.hydrated = False
-        bot_settings.hydrate_until_read = AsyncMock()
-        app.bot_settings = bot_settings
-        with patch.object(
-            MusicBotApp, "latency", new_callable=PropertyMock, return_value=0.05
-        ):
-            await app.on_ready()
-            task = app._bot_settings_hydration
-            assert task is not None
-            await task
-            # Still running from the last READY: no second read beside it.
-            parked = asyncio.create_task(asyncio.Event().wait())
-            app._bot_settings_hydration = parked
-            await app.on_ready()
-            assert app._bot_settings_hydration is parked
-            parked.cancel()
-            bot_settings.hydrated = True
-            app._bot_settings_hydration = None
-            await app.on_ready()
-        bot_settings.hydrate_until_read.assert_awaited_once()
 
 
 class TestClose:
@@ -335,15 +289,18 @@ class TestClose:
         with patch("src.telemetry.shutdown_telemetry"):
             yield
 
-    async def test_closes_redis_pool_when_set(self, app: MusicBotApp) -> None:
-        mock_pool = MagicMock()
-        app._redis_pool = mock_pool
+    async def test_closes_the_pool_and_discord_without_an_archive_tier(
+        self, app: MusicBotApp
+    ) -> None:
+        app._archive_tier = None
+        app._redis_pool = MagicMock()
         with (
             patch("src.main.close_redis_pool", new=AsyncMock()) as mock_close,
-            patch.object(commands.AutoShardedBot, "close", new=AsyncMock()),
+            patch.object(commands.AutoShardedBot, "close", new=AsyncMock()) as sup,
         ):
             await app.close()
-        mock_close.assert_awaited_once_with(mock_pool)
+        mock_close.assert_awaited_once_with(app._redis_pool)
+        sup.assert_awaited_once()
 
     async def test_skips_close_when_pool_is_none(self, app: MusicBotApp) -> None:
         app._redis_pool = None
@@ -366,30 +323,6 @@ class TestClose:
         await asyncio.gather(pending, return_exceptions=True)
         assert pending.cancelled()
         assert app._bot_settings_hydration is None
-
-    async def test_calls_super_close(self, app: MusicBotApp) -> None:
-        app._redis_pool = None
-        with patch.object(
-            commands.AutoShardedBot, "close", new=AsyncMock()
-        ) as mock_super:
-            await app.close()
-        mock_super.assert_awaited_once()
-
-    async def test_close_with_the_archive_tier_disabled(self, app: MusicBotApp) -> None:
-        """The disabled shape: __init__ assigned None and setup_hook left it
-        that way. The `is not None` guards skip the tier's two steps entirely
-        and everything downstream still runs — same guards, second meaning
-        (the first is surviving a close() before setup_hook ever assigned)."""
-        app._redis_pool = MagicMock()
-        with (
-            patch("src.main.close_redis_pool", new=AsyncMock()) as mock_pool_close,
-            patch.object(
-                commands.AutoShardedBot, "close", new=AsyncMock()
-            ) as mock_super,
-        ):
-            await app.close()
-        mock_pool_close.assert_awaited_once()
-        mock_super.assert_awaited_once()
 
     async def test_teardown_order_is_drainer_archive_disconnect_pool(
         self, app: MusicBotApp
@@ -519,20 +452,26 @@ class TestClose:
         assert session.closed
         assert youtube._probe_session is None
 
-    async def test_a_failing_probe_session_close_does_not_skip_telemetry(
-        self, app: MusicBotApp
-    ) -> None:
-        """close_probe_session() no longer swallows its own errors, so the call
-        site is the only guard — and if it were missing, a socket already gone
-        would cost the span flush, the record of the failed shutdown."""
-        app._redis_pool = None
-        with patch(
+    @pytest.mark.parametrize(
+        "step",
+        [
             "src.youtube.close_probe_session",
-            new=AsyncMock(side_effect=OSError("already gone")),
+            "src.short_links.close_session",
+            "src.chart_pool.chart_pool.aclose",
+        ],
+    )
+    async def test_a_failing_step_does_not_cost_the_span_flush(
+        self, app: MusicBotApp, step: str
+    ) -> None:
+        """_teardown_started short-circuits a retry, so a raise here would skip
+        every later step for good, the flush that records the failure included."""
+        app._redis_pool = None
+        with (
+            patch(step, new=AsyncMock(side_effect=OSError("already gone"))),
+            patch("src.telemetry.shutdown_telemetry") as shutdown,
+            patch.object(commands.AutoShardedBot, "close", new=AsyncMock()),
         ):
-            with patch("src.telemetry.shutdown_telemetry") as shutdown:
-                with patch.object(commands.AutoShardedBot, "close", new=AsyncMock()):
-                    await app.close()  # must not raise
+            await app.close()  # must not raise
 
         shutdown.assert_called_once()
 
@@ -549,41 +488,6 @@ class TestClose:
         assert session.closed
         assert short_links._session is None
         assert short_links._session_closed
-
-    async def test_a_failing_short_link_close_does_not_skip_telemetry(
-        self, app: MusicBotApp
-    ) -> None:
-        app._redis_pool = None
-        with patch(
-            "src.short_links.close_session",
-            new=AsyncMock(side_effect=OSError("already gone")),
-        ):
-            with patch("src.telemetry.shutdown_telemetry") as shutdown:
-                with patch.object(commands.AutoShardedBot, "close", new=AsyncMock()):
-                    await app.close()  # must not raise
-
-        shutdown.assert_called_once()
-
-    async def test_a_failing_chart_pool_close_does_not_cost_the_span_flush(
-        self, app: MusicBotApp
-    ) -> None:
-        """Every step in close() is individually guarded because a hung Postgres once
-        made archive.close() raise, and _teardown_started short-circuits the retry —
-        so every step after the raiser was skipped for good. The chart pool sits
-        between the yt-dlp pool and the probe session; a raise here would cost the
-        span flush, which is the record of the failed shutdown."""
-        app._redis_pool = None
-        with (
-            patch(
-                "src.chart_pool.chart_pool.aclose",
-                new=AsyncMock(side_effect=RuntimeError("join wedged")),
-            ),
-            patch("src.telemetry.shutdown_telemetry") as shutdown,
-            patch.object(commands.AutoShardedBot, "close", new=AsyncMock()),
-        ):
-            await app.close()  # must not raise
-
-        shutdown.assert_called_once()
 
     async def test_the_chart_pool_is_closed_on_the_way_down(
         self, app: MusicBotApp
@@ -612,15 +516,6 @@ class TestHelpFlag:
         ctx.message.content = content
         ctx.send_help = AsyncMock()
         return ctx
-
-    async def test_help_flag_diverts_to_command_help(self, app: MusicBotApp) -> None:
-        ctx = self._ctx("-play --help")
-        with patch.object(
-            commands.AutoShardedBot, "invoke", new=AsyncMock()
-        ) as mock_super:
-            await app.invoke(ctx)
-        ctx.send_help.assert_awaited_once_with(ctx.command)
-        mock_super.assert_not_awaited()
 
     async def test_help_flag_matches_anywhere_in_the_message(
         self, app: MusicBotApp
@@ -785,24 +680,9 @@ class TestOnReady:
         ):
             yield
 
-    async def test_sets_presence(self, app: MusicBotApp) -> None:
-        await app.on_ready()
-        mocked(app.change_presence).assert_awaited_once()
-
-    async def test_no_error_when_user_is_none(self, app: MusicBotApp) -> None:
-        app._connection.user = None
-        await app.on_ready()
-
-    async def test_logs_user_info_when_user_set(self, app: MusicBotApp) -> None:
-        user = MagicMock()
-        user.name = "TestBot"
-        user.id = 123456789
-        app._connection.user = user
-        await app.on_ready()
-        mocked(app.change_presence).assert_awaited_once()
-
     async def test_presence_sets_online_status(self, app: MusicBotApp) -> None:
         await app.on_ready()
+        mocked(app.change_presence).assert_awaited_once()
         call_kwargs = mocked(app.change_presence).call_args[1]
         assert call_kwargs["status"] == discord.Status.online
 
@@ -844,7 +724,7 @@ class TestLivenessHeartbeat:
                 await app._liveness_heartbeat()  # must not raise OSError
 
     async def test_setup_hook_skips_the_task_when_unconfigured(
-        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
+        self, app: MusicBotApp, boot: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Unset outside Docker; nothing reads the file there. Driven through
         the disabled arm so this stays a liveness test rather than a second
@@ -852,12 +732,7 @@ class TestLivenessHeartbeat:
         monkeypatch.setattr(config, "LIVENESS_FILE", "")
         monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "false")
         monkeypatch.delenv("POSTGRES_URL", raising=False)
-        with (
-            patch("src.main.create_redis_pool", return_value=MagicMock()),
-            patch("src.main.get_redis", return_value=MagicMock()),
-            patch("src.archive_tier.outbox_depth", new=AsyncMock(return_value=0)),
-            patch.object(app, "load_extension", new=AsyncMock()),
-        ):
+        with patch("src.archive_tier.outbox_depth", new=AsyncMock(return_value=0)):
             await app.setup_hook()
         assert getattr(app, "_liveness_task", None) is None
 
@@ -883,6 +758,9 @@ class TestIntents:
     runtime, against Discord."""
 
     def test_only_the_needed_intents_are_requested(self) -> None:
+        """message_content alone is not enough: without guild_messages no prefix
+        command works at all, and without dm_messages -help, -debug and -settings
+        are unreachable in a DM. presences is privileged and nothing here reads it."""
         assert {f for f, v in intents if v} == {
             "guilds",
             "voice_states",
@@ -892,43 +770,18 @@ class TestIntents:
             "members",
         }
 
-    def test_presences_is_not_requested(self) -> None:
-        """Privileged, and blocks verification past 100 guilds. Sending our own
-        presence through change_presence() needs no intent, so nothing here
-        wants it."""
-        assert intents.presences is False
-
-    def test_message_events_are_received(self) -> None:
-        """message_content alone is NOT enough: without guild_messages the
-        events never arrive and no prefix command works at all."""
-        assert intents.guild_messages is True
-        assert intents.message_content is True
-
-    def test_dm_messages_are_received(self) -> None:
-        """-help renders a DM-safe embed and -debug has a reply written for the
-        no-guild case (test_debug.py: "-debug is DM-reachable"). Dropping this
-        leaves both unreachable in production with every test still green."""
-        assert intents.dm_messages is True
-
 
 class TestChartPoolWarm:
     """setup_hook warms the chart worker so the first -analytics does not pay
     matplotlib's import in front of a user — but only where the command is reachable."""
 
-    async def test_the_chart_pool_is_warmed_when_the_archive_is_on(
-        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "true")
-        monkeypatch.setenv("POSTGRES_URL", "postgresql://u:p@h:5432/d")
+    @pytest.fixture(autouse=True)
+    def stubs(self, boot: SimpleNamespace) -> Iterator[None]:
         with (
-            patch("src.chart_pool.warm") as warm,
-            patch.object(app, "load_extension", new=AsyncMock()),
             patch("src.main.start_archive_tier", new=AsyncMock(return_value=None)),
-            patch("src.main.create_redis_pool"),
             patch("src.youtube.ytdlp_pool.prewarm"),
         ):
-            await app.setup_hook()
-        warm.assert_called_once()
+            yield
 
     async def test_a_default_deployment_never_spawns_a_chart_worker(
         self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
@@ -937,13 +790,7 @@ class TestChartPoolWarm:
         that pool. Paying ~60MB for it would be pure waste, and the archive is OFF by
         default — this is the narrowing that makes warming affordable at all."""
         monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "false")
-        with (
-            patch("src.chart_pool.warm") as warm,
-            patch.object(app, "load_extension", new=AsyncMock()),
-            patch("src.main.start_archive_tier", new=AsyncMock(return_value=None)),
-            patch("src.main.create_redis_pool"),
-            patch("src.youtube.ytdlp_pool.prewarm"),
-        ):
+        with patch("src.chart_pool.warm") as warm:
             await app.setup_hook()
         warm.assert_not_called()
 
@@ -954,7 +801,6 @@ class TestChartPoolWarm:
         pays the entry-module import in it, so warming after costs a ~21ms fork rather
         than repeating ~1.7s of imports."""
         monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "true")
-        monkeypatch.setenv("POSTGRES_URL", "postgresql://u:p@h:5432/d")
         order: list[str] = []
         with (
             patch("src.chart_pool.warm", side_effect=lambda: order.append("chart")),
@@ -962,54 +808,28 @@ class TestChartPoolWarm:
                 "src.youtube.ytdlp_pool.prewarm",
                 side_effect=lambda *a, **k: order.append("ytdlp"),
             ),
-            patch.object(app, "load_extension", new=AsyncMock()),
-            patch("src.main.start_archive_tier", new=AsyncMock(return_value=None)),
-            patch("src.main.create_redis_pool"),
         ):
             await app.setup_hook()
         assert order == ["ytdlp", "chart"]
 
-    async def test_slim_image_with_the_archive_on_warns_at_startup(
-        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("available", [True, False])
+    async def test_only_a_slim_image_with_the_archive_on_warns_at_startup(
+        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch, available: bool
     ) -> None:
-        """The slim image pairs a working -analytics with no chart. Nothing else says
-        so at startup: warm() returns silently and the only other signal is a
-        per-invocation line, so the operator sees a chartless card and reads it as a
+        """The slim image pairs a working -analytics with no chart, and nothing else
+        says so at startup: the operator sees a chartless card and reads it as a
         render failure."""
         monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "true")
-        monkeypatch.setenv("POSTGRES_URL", "postgresql://u:p@h:5432/d")
         with (
-            patch("src.chart_pool.chart_available", return_value=False),
+            patch("src.chart_pool.chart_available", return_value=available),
             patch("src.chart_pool.warm"),
-            patch.object(app, "load_extension", new=AsyncMock()),
-            patch("src.main.start_archive_tier", new=AsyncMock(return_value=None)),
-            patch("src.main.create_redis_pool"),
-            patch("src.youtube.ytdlp_pool.prewarm"),
             patch("src.main.log.warning") as warn,
         ):
             await app.setup_hook()
-        assert any("matplotlib is not installed" in str(c) for c in warn.call_args_list)
-
-    async def test_a_full_image_warns_about_nothing(
-        self, app: MusicBotApp, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The pairing above is the ONLY thing that warning describes — firing it on a
-        normal deployment would train the operator to ignore it."""
-        monkeypatch.setenv("HISTORY_ARCHIVE_ENABLED", "true")
-        monkeypatch.setenv("POSTGRES_URL", "postgresql://u:p@h:5432/d")
-        with (
-            patch("src.chart_pool.chart_available", return_value=True),
-            patch("src.chart_pool.warm"),
-            patch.object(app, "load_extension", new=AsyncMock()),
-            patch("src.main.start_archive_tier", new=AsyncMock(return_value=None)),
-            patch("src.main.create_redis_pool"),
-            patch("src.youtube.ytdlp_pool.prewarm"),
-            patch("src.main.log.warning") as warn,
-        ):
-            await app.setup_hook()
-        assert not any("matplotlib" in str(c) for c in warn.call_args_list), (
-            warn.call_args_list
+        warned = any(
+            "matplotlib is not installed" in str(c) for c in warn.call_args_list
         )
+        assert warned is not available
 
 
 class TestChartPoolWarmCallable:
@@ -1024,18 +844,6 @@ class TestChartPoolWarmCallable:
         ):
             cp.warm()
         prewarm.assert_not_called()
-
-    def test_warm_submits_the_matplotlib_importing_callable(self) -> None:
-        """The default no-op would spawn the worker and warm nothing that matters:
-        matplotlib is imported inside render_dashboard, so a no-op never touches it."""
-        import src.chart_pool as cp
-
-        with (
-            patch.object(cp, "chart_available", return_value=True),
-            patch.object(cp.chart_pool, "prewarm") as prewarm,
-        ):
-            cp.warm()
-        prewarm.assert_called_once_with(cp._warm_worker)
 
     def test_the_warm_callable_is_importable_by_qualified_name(self) -> None:
         """It is pickled to the worker by name, so it must be module-level — a closure

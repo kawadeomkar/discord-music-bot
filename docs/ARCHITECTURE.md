@@ -4405,8 +4405,7 @@ it. Until the read lands, every knob runs on its environment value.
 
 - The read runs under `CONFIG_IO_TIMEOUT_SECS` (2s). A failed or timed-out read logs one
   WARNING, leaves `hydrated` False and is retried with the guild retry's backoff (1s to
-  60s) until one lands; `on_ready` starts it again only when none is running, which is
-  when the first ran before discord.py set `application_id`. While `unread`, the
+  60s) until one lands. While `unread`, the
   `-settings bot` card and a bot setting's detail open with a warning, a bot write's reply
   names nothing as the value it replaced, and `-debug`'s `BOT_SETTINGS_OVERRIDES` row
   says the stored values are not read yet, since every knob shows its environment value.
@@ -4415,7 +4414,7 @@ it. Until the read lands, every knob runs on its environment value.
 - One INFO lists every override applied, and each override that shadows a **set**
   environment variable draws a WARNING naming all three ways back: `-settings bot <key>
   reset`, `just bot-settings reset <application_id>` and `BOT_SETTINGS_OVERRIDES=ignore`.
-- A knob that `apply` or `reset` changed while the read was in flight keeps that value,
+- A knob that `write` or `write_reset` changed while the read was in flight keeps that value,
   and so does a knob whose last write or reset did not reach Redis: a read after a
   failed one would otherwise put the older stored value back.
 
@@ -4432,7 +4431,7 @@ and the operator's reply names the bot form.
   before `setup_hook`, so only a bot that never logged in (a unit test) lacks one.
 
 **`debug-default` is session-only.** It is the debug mode a server that never chose
-follows. `BotSettings.apply` keeps it in memory and passes it to
+follows. `BotSettings.set_debug_default` keeps it in memory and passes it to
 `DebugSettings.set_default_override`; `DebugSettings._default` stays the `DEBUG_MODE`
 parse, and `default` returns the override when one is set. `cog_load` hands a reloaded
 cog's new `DebugSettings` the value `BotSettings` holds, and a restart builds a new
@@ -4446,8 +4445,8 @@ deleted.
 - **`BOT_SETTINGS_OVERRIDES=ignore`.** `setup_hook` reads it immediately after
   `HISTORY_ARCHIVE_ENABLED`, before the Redis pool, so a garbage value refuses startup
   (`apply`, empty or unset apply what is stored). With `ignore`, hydration never reads
-  the key and logs one WARNING naming it, and `BotSettings.apply` and `reset` refuse
-  every stored setting; `debug-default` is never stored, so it stays settable. The key is
+  the key and logs one WARNING naming it, and `BotSettings.write` and `write_reset`
+  refuse every stored setting; `debug-default` is never stored, so it stays settable. The key is
   left in place: removing the variable and restarting brings its values back.
 - **`just bot-settings`** lists every `bot:*:config` hash on the compose Redis, and
   `just bot-settings reset <application_id>` deletes one. The running bot keeps its
