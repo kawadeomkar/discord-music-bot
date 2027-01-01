@@ -1056,9 +1056,9 @@ class TestRejectionIsolation:
         self, fake_redis: Redis
     ) -> None:
         """An unforeseen error type must keep redelivering rather than drop the
-        batch: with the schema lock a data-caused refusal is a CHECK or a
-        DataError, and the one schema-caused refusal the build can name is an
-        UndefinedColumnError — all three are in _POISON, so anything else
+        batch: with the schema lock a data-caused refusal is a CHECK, a DataError
+        or an index row too large, and the one schema-caused refusal the build can
+        name is an UndefinedColumnError — all four are in _POISON, so anything else
         genuinely is transient and dropping would be data loss. The growing
         outbox is the symptom, and HISTORY_OUTBOX_MAX plus the depth gauge are
         what page on it."""
@@ -2458,10 +2458,10 @@ class TestRecordRejection:
 
 
 class TestPoisonClassification:
-    """What _POISON must and must not catch. Since the schema lock this tuple is
-    expected to be unreachable, but it is still the difference between one bad
-    row costing one row and a permanent wedge, so membership is asserted directly
-    rather than inferred from drainer behaviour."""
+    """What _POISON must and must not catch: the difference between one bad row
+    costing one row and a permanent wedge. The schema lock makes most of it
+    unreachable, so membership is asserted directly rather than inferred from
+    drainer behaviour."""
 
     def test_check_violation_is_poison(self) -> None:
         # SQLSTATE 23514, and not a DataError: it inherits from
@@ -2478,6 +2478,11 @@ class TestPoisonClassification:
 
     def test_data_error_is_poison(self) -> None:
         assert isinstance(asyncpg.exceptions.DataError("x"), _POISON)
+
+    def test_an_index_row_too_large_is_poison(self) -> None:
+        # SQLSTATE 54000: a webpage_url past what play_history_dedup can index.
+        # __post_init__ bounds no text length, so an ordinary long link gets here.
+        assert isinstance(asyncpg.exceptions.ProgramLimitExceededError("x"), _POISON)
 
     def test_unique_violation_is_not_poison(self) -> None:
         # play_history_dedup is the ON CONFLICT target, so this cannot surface.

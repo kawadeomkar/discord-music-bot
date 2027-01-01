@@ -2026,7 +2026,7 @@ Applied by the in-app migration runner (`src/db_migrate.py`; files in `migration
 
 - **`play_history`** — one row per played song: `id` (identity PK), `guild_id`, `title`, `webpage_url`, `duration_secs`, `played_secs`, `requester_id`, `requester_name`, `thumbnail`, `uploader`, `played_at timestamptz` (when the audio started — stamped once per play, so an interrupted song files under the moment it first began, not the moment its resume tail ended), `inserted_at timestamptz` (server default; not on the wire), `message_id` and `channel_id` (the NP host at song end and the channel it was in — resolvable only as a pair, via `channel.get_partial_message(message_id)`, and both captured off the same message so they are both real or both `0`. They identify the host and do not promise it still exists: a dedicated card the bot retires is deleted after its id is recorded — at a `-restart`, a teardown, a stream that never opened, and a parked tail leaving the queue by `-clear`, by `-remove`, or by a dequeue that failed before it could play. A reader that fetches the message must expect a 404), `queued_at timestamptz` (read at **ask** time — when the user's command message was sent) and `queue_position` (read at the **insert** — how many songs were ahead of it when it took its slot, counting the one playing; 0 = played immediately, and also what a row predating the fields carries. Rows written before the insert-time mint carry the dispatch-time depth, which differs only when two requests resolved together. `queued_at` comes from the message snowflake, so it counts the 1–4s yt-dlp resolve and gateway delivery as the wait they are — but it is Discord's clock while `played_at` is the host's, so under host drift `played_at − queued_at` can come out slightly negative: that is skew, not corruption.), and `query_source` (how the song was asked for: the literal `search`, or the host of the pasted link — `''` = unknown). **No NULLs** — the wire format's zero-value convention carries over (epoch-0 `played_at`/`queued_at` = unknown), because NULLs would break dedup-index semantics. Named `CHECK` constraints are the schema lock, held up by `HistoryEntry.__post_init__` clamping every value into the column domain before an insert is attempted.
 - **`play_history_dedup`** — unique on `(guild_id, played_at, webpage_url)`: the at-least-once drain's dedup key. Uniqueness only; `play_history_recent` `(guild_id, played_at DESC, id DESC)` serves the reads. It bounds row *selection* for both `-leaderboard` aggregates via its `guild_id` prefix, and their `LATERAL` legs seek on it directly; it cannot bound the aggregation itself, which visits every matching row for that guild by definition.
-- **`play_history_rejected`** — rows the server refused, payload preserved verbatim as `bytea`. Expected to stay empty forever; inspect with `just db-rejects`.
+- **`play_history_rejected`** — rows the server refused, payload preserved verbatim as `bytea`. Expected to stay empty but for a link too long to index (past about 2,700 bytes); inspect with `just db-rejects`.
 
 #### Why `query_source` is stored rather than derived
 
@@ -3093,9 +3093,11 @@ since two statements on one connection are otherwise bounded only by
 2 × `command_timeout` — longer than the drainer's entire `DRAIN_DEADLINE_SECS`.
 
 There is **no quarantine counter**. With the schema lock, a data-caused refusal is a
-CHECK violation or a `DataError`, both named in `_POISON`; anything else is genuinely
-transient and redelivers forever rather than being dropped. A growing outbox is the
-visible symptom, and `HISTORY_OUTBOX_MAX` plus the depth gauge are what page on it.
+CHECK violation, a `DataError` or a `webpage_url` past the 2,704 bytes a
+`play_history_dedup` index row can hold (`ProgramLimitExceededError`), all named in
+`_POISON`; anything else is genuinely transient and redelivers forever rather than being
+dropped. A growing outbox is the visible symptom, and `HISTORY_OUTBOX_MAX` plus the depth
+gauge are what page on it.
 
 Two operational hazards the stream transport introduces. `DEL history:outbox` — the
 remedy the upgrade note asks operators to perform — also destroys the consumer group,
@@ -3109,8 +3111,8 @@ Exactly-once `play_history_rejected` recording used to come free from the draine
 lease, since only one process could hold a poisoned batch. Under a stable consumer name
 two drainers can replay the same pending entry and both fail it, so exactness moved into
 `_REJECT_SQL`'s `ON CONFLICT ON CONSTRAINT play_history_rejected_dedup` — it matters
-because that table is expected to stay empty forever and `just db-rejects` reports its
-contents, so two rows must mean two poisoned entries, never one seen twice.
+because `just db-rejects` reports that table's contents, so two rows must mean two
+poisoned entries, never one seen twice.
 
 **Disabling the archive does not erase anything.** `push_history` still PERSISTs
 `guild:{id}:history` in both modes, so an operator who reads "nothing is written to

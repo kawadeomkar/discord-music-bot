@@ -889,8 +889,8 @@ class PostgresHistoryArchive:
 
 
 # Errors meaning "this data will never be accepted", not "try again later".
-# Expected unreachable since HistoryEntry.__post_init__ clamps into the column
-# domain; the backstop for a validator regression or an unexpected schema.
+# HistoryEntry.__post_init__ clamps into the column domain, so all but the last
+# are the backstop for a validator regression or an unexpected schema.
 #
 #   DataError             SQLSTATE 22xxx server-side data rejections
 #   CheckViolationError   23514 — not a DataError, and without it a CHECK
@@ -898,6 +898,9 @@ class PostgresHistoryArchive:
 #   UndefinedColumnError  42703 — the database is older than this build, which
 #                         migrate() cannot see. Treated as transient it would
 #                         redeliver forever onto the non-evictable outbox
+#   ProgramLimitExceededError
+#                         54000 — a webpage_url past the 2,704 bytes an index
+#                         row of play_history_dedup can hold
 #
 # Not here, each would break the drain: UndefinedTableError (the rejection
 # insert cannot land either), UniqueViolationError (the ON CONFLICT target;
@@ -909,6 +912,7 @@ _POISON = (
     asyncpg.exceptions.CheckViolationError,
     asyncpg.exceptions.NotNullViolationError,
     asyncpg.exceptions.UndefinedColumnError,
+    asyncpg.exceptions.ProgramLimitExceededError,
 )
 
 
@@ -1150,9 +1154,9 @@ class HistoryOutboxDrainer:
 
     async def _drain_batch(self) -> int:
         """Read a batch, insert it, settle it by ID. Every entry was produced by
-        HistoryEntry.__post_init__, so a refusal is a validator regression,
-        schema drift or an unstamped guild_id (0, which __post_init__ declines
-        to fix up): recorded to play_history_rejected, dropped, batch continues.
+        HistoryEntry.__post_init__, so a refusal is a link too long to index, a
+        validator regression, schema drift or an unstamped guild_id (0, which
+        __post_init__ declines to fix up): recorded to play_history_rejected, dropped, batch continues.
         Corrupt bytes are dropped and still settled, or they wedge the queue
         head forever. Tombstones are separated out first: no bytes to parse."""
         batch = await self._read_batch()
@@ -1221,9 +1225,9 @@ class HistoryOutboxDrainer:
                     await self._archive.record_rejection(entry, e, trace_id, wire)
                     rejected += 1
                     log.error(
-                        f"play_history refused a row ({type(e).__name__}) — the "
-                        f"HistoryEntry validator regressed or the schema "
-                        f"drifted: {entry.title[:60]!r} / "
+                        f"play_history refused a row ({type(e).__name__}) — its "
+                        f"link is too long to index, the HistoryEntry validator "
+                        f"regressed or the schema drifted: {entry.title[:60]!r} / "
                         f"{entry.webpage_url[:80]}"
                     )
             # else: corrupt, dropped — but still settled below.

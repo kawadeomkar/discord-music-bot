@@ -52,9 +52,10 @@ to `dict[bytes, bytes]` and decode in `from_redis()`; do not "simplify" this.
 | `lock:guild:{id}:recovery` | string | 60s | SET NX EX recovery lock, one restore per guild at a time. The value is a per-acquisition random token, and release is a WATCH/MULTI compare-and-delete — an unconditional DEL would let a holder whose lock expired mid-recovery delete its successor's |
 
 Postgres holds two tables — `play_history`, and `play_history_rejected` (rows the server
-refused; expected to stay empty forever, since `HistoryEntry.__post_init__` clamps every
-entry into the column domain, so a row there means that validator regressed or the build
-is talking to a schema it was not written for — inspect with `just db-rejects`) — plus
+refused; expected to stay empty but for a `webpage_url` too long for the dedup index,
+since `HistoryEntry.__post_init__` clamps everything else into the column domain, so any
+other row means that validator regressed or the build is talking to a schema it was not
+written for — inspect with `just db-rejects`) — plus
 the `schema_migrations` ledger. The app
 NEVER applies DDL — it verifies `max(version) >= EXPECTED_SCHEMA_VERSION` and raises
 `SchemaVersionError` naming `just db-migrate` otherwise. A database NEWER than the build
