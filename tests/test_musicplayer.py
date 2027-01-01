@@ -6132,15 +6132,27 @@ class TestRestoreCompleteLoopGuard:
         mocked(music_player.bot.is_closed).return_value = False
         music_player.bot.loop = asyncio.get_running_loop()
 
-        loop_task = asyncio.create_task(music_player.loop())
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert not loop_task.done()
-        assert music_player.queue.qsize() == 0  # loop() hasn't dequeued anything yet
+        # A song to take, or the loop blocks on the empty queue whether it waits or not.
+        await music_player.queue_put(
+            QueueObject(
+                webpage_url="https://yt.com/v=waiting",
+                title="Waiting",
+                requester=mock_author,
+            ),
+            prefetch=False,
+        )
 
-        loop_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await loop_task
+        with patch.object(MusicPlayer, "_stream_source", AsyncMock(return_value=None)):
+            loop_task = asyncio.create_task(music_player.loop())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not loop_task.done()
+            # loop() hasn't dequeued anything yet
+            assert music_player.queue.qsize() == 1
+
+            loop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await loop_task
 
     async def test_pop_queue_not_called_for_crash_recovered_song_before_restore_reads_queue(
         self,

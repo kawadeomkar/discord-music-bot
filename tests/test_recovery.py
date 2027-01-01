@@ -52,7 +52,7 @@ class TestEagerRestore:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
         """restore_guild exits early when no connection was persisted."""
         await restore_guild(music_bot_with_redis, mock_guild)
@@ -62,11 +62,11 @@ class TestEagerRestore:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
         """No queue items + no crashed song → skip restore even if channel IDs exist."""
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(888000000000000001, 888000000000000002)
         # No queue items, no parked song in state
 
@@ -77,7 +77,7 @@ class TestEagerRestore:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
     ) -> None:
         """NIT-7: a -stop'ped guild keeps its (possibly long) queue list, so the
         recovery gate must never pull the full playback aggregate just to
@@ -85,7 +85,7 @@ class TestEagerRestore:
         not get_playback_snapshot."""
         from src.guild_state import SongQueueEntry
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         # Connection cleared (stopped) but a leftover queue survives by design.
         for i in range(3):
             await store.push_queue(
@@ -252,13 +252,13 @@ class TestRestoreGuildLock:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(100, 200)
         # Pre-hold the lock so acquire fails
-        await fake_redis_bot.set(
+        await fake_redis.set(
             f"lock:guild:{mock_guild.id}:recovery", "1", nx=True, ex=60
         )
         await restore_guild(music_bot_with_redis, mock_guild)
@@ -268,12 +268,12 @@ class TestRestoreGuildLock:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """A Redis error skips the restore with a WARNING naming the failure, and
         no channel or player work."""
-        await GuildRedisStore(fake_redis_bot, mock_guild.id).set_connection(100, 200)
+        await GuildRedisStore(fake_redis, mock_guild.id).set_connection(100, 200)
 
         with patch.object(
             GuildRedisStore,
@@ -293,12 +293,12 @@ class TestRestoreGuildLock:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(100, 200)
-        await fake_redis_bot.rpush(
+        await fake_redis.rpush(
             store.queue_key(),
             wire.dumps(
                 {
@@ -341,7 +341,7 @@ class TestRestoreGuildStateReadFailed:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """get_recovery_gate() returning None (Redis unavailable) must not read as
@@ -362,7 +362,7 @@ class TestRestoreGuildStateReadFailed:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Empty state hash (zero-value snapshot, no connection) skips recovery
@@ -383,12 +383,12 @@ class TestRestoreGuildChannelDeleted:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
     ) -> None:
         """When both stored channels are gone, Redis state is cleared so the
         guild is not retried on the next on_ready."""
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(888000000000000001, 888000000000000002)
 
         mock_guild.get_channel.return_value = None  # both resolved to None
@@ -409,11 +409,11 @@ class TestRestoreGuildChannelDeleted:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
     ) -> None:
         """Notification is sent via system_channel when both stored channels are deleted."""
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(888000000000000001, 888000000000000002)
 
         mock_guild.get_channel.return_value = None
@@ -435,11 +435,11 @@ class TestRestoreGuildChannelDeleted:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
     ) -> None:
         """No player exists on this path, so the cog decorates directly."""
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(888000000000000001, 888000000000000002)
         music_bot_with_redis.debug_settings._overrides[mock_guild.id] = True
 
@@ -458,11 +458,11 @@ class TestRestoreGuildChannelDeleted:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
     ) -> None:
         """When system_channel denies send_messages, falls back to guild.text_channels."""
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(888000000000000001, 888000000000000002)
 
         mock_guild.get_channel.return_value = None
@@ -486,11 +486,11 @@ class TestRestoreGuildChannelDeleted:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
     ) -> None:
         """When only the voice channel is gone, notify via the still-valid text channel."""
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(888000000000000001, 888000000000000002)
 
         text_channel = MagicMock(spec=discord.TextChannel)
@@ -514,11 +514,11 @@ class TestRestoreGuildChannelDeleted:
         self,
         music_bot_with_redis: MusicBot,
         mock_guild: MagicMock,
-        fake_redis_bot: aioredis.Redis,
+        fake_redis: aioredis.Redis,
     ) -> None:
         """A failure sending the notification must not propagate out of restore_guild."""
 
-        store = GuildRedisStore(fake_redis_bot, mock_guild.id)
+        store = GuildRedisStore(fake_redis, mock_guild.id)
         await store.set_connection(888000000000000001, 888000000000000002)
 
         mock_guild.get_channel.return_value = None

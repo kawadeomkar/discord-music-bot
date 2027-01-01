@@ -48,14 +48,14 @@ def cog(music_bot_with_redis: MusicBot) -> MusicBot:
 
 
 @pytest.fixture
-async def bot_settings(cog: MusicBot, fake_redis_bot: Redis) -> BotSettings:
+async def bot_settings(cog: MusicBot, fake_redis: Redis) -> BotSettings:
     """What setup_hook builds on MusicBotApp, on the cog's fake Redis, once its
     stored settings have been read."""
     bot = cast(Any, cog.bot)
     bot.application_id = APP_ID
     # debug-default reaches the cog's DebugSettings the way production finds it.
     bot.get_cog = MagicMock(return_value=cog)
-    bot.bot_settings = BotSettings(bot, redis=fake_redis_bot, ignore_stored=False)
+    bot.bot_settings = BotSettings(bot, redis=fake_redis, ignore_stored=False)
     await bot.bot_settings.hydrate()
     return bot.bot_settings
 
@@ -121,25 +121,25 @@ async def _stored(redis: Redis) -> GuildConfig | None:
 
 class TestWhoMayChangeAServerSetting:
     async def test_a_member_is_refused(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         await _invoke(cog, settings_ctx, "loudness peak")
         assert _text(settings_ctx) == card.NO_PERMISSION
         _denied_by_the_operator_check(settings_ctx)
-        assert await _stored(fake_redis_bot) == GuildConfig()
+        assert await _stored(fake_redis) == GuildConfig()
 
     async def test_manage_server_changes_it_without_asking_the_operator(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         await _invoke(cog, _with_manage_server(settings_ctx), "loudness peak")
-        assert await _stored(fake_redis_bot) == GuildConfig(loudness="peak")
+        assert await _stored(fake_redis) == GuildConfig(loudness="peak")
         settings_ctx.bot.is_owner.assert_not_awaited()
 
     async def test_the_operator_changes_it(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         await _invoke(cog, _as_operator(settings_ctx), "debug on")
-        assert await _stored(fake_redis_bot) == GuildConfig(debug_mode=True)
+        assert await _stored(fake_redis) == GuildConfig(debug_mode=True)
         assert cog.debug_settings.enabled(GUILD) is True
 
     async def test_a_failed_operator_check_denies_and_is_not_repeated(
@@ -161,27 +161,27 @@ class TestVolumeTakesTheVoiceGateToo:
     level is otherwise one -volume away from being overwritten anyway."""
 
     async def test_a_listener_in_the_bots_channel_sets_and_resets_it(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         _in_voice(settings_ctx, bot_channel=True)
         await _invoke(cog, settings_ctx, "volume 50")
-        assert await _stored(fake_redis_bot) == GuildConfig(volume=0.5)
+        assert await _stored(fake_redis) == GuildConfig(volume=0.5)
         await _invoke(cog, settings_ctx, "volume reset")
-        assert await _stored(fake_redis_bot) == GuildConfig()
+        assert await _stored(fake_redis) == GuildConfig()
         settings_ctx.bot.is_owner.assert_not_awaited()
 
     @pytest.mark.parametrize("arg", ["loudness peak", "idle-timeout 10m"])
     async def test_that_listener_may_not_change_anything_else(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis, arg: str
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis, arg: str
     ) -> None:
         _in_voice(settings_ctx, bot_channel=True)
         await _invoke(cog, settings_ctx, arg)
         assert _text(settings_ctx) == card.NO_PERMISSION
         _denied_by_the_operator_check(settings_ctx)
-        assert await _stored(fake_redis_bot) == GuildConfig()
+        assert await _stored(fake_redis) == GuildConfig()
 
     async def test_a_listener_in_another_channel_is_told_the_voice_route(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         _in_voice(settings_ctx, bot_channel=False)
         await _invoke(cog, settings_ctx, "volume 50")
@@ -189,7 +189,7 @@ class TestVolumeTakesTheVoiceGateToo:
         # -volume runs the same voice gate, so pointing at it cannot help.
         assert "-volume" not in _text(settings_ctx)
         _denied_by_the_operator_check(settings_ctx)
-        assert await _stored(fake_redis_bot) == GuildConfig()
+        assert await _stored(fake_redis) == GuildConfig()
 
     async def test_out_of_voice_the_listener_is_refused(
         self, cog: MusicBot, settings_ctx: MagicMock
@@ -199,11 +199,11 @@ class TestVolumeTakesTheVoiceGateToo:
         _denied_by_the_operator_check(settings_ctx)
 
     async def test_with_the_bot_out_of_voice_any_channel_will_do(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         _in_voice(settings_ctx, bot_channel=None)
         await _invoke(cog, settings_ctx, "volume 50")
-        assert await _stored(fake_redis_bot) == GuildConfig(volume=0.5)
+        assert await _stored(fake_redis) == GuildConfig(volume=0.5)
         settings_ctx.bot.is_owner.assert_not_awaited()
 
 
@@ -234,7 +234,7 @@ class TestDirectMessages:
         cog: MusicBot,
         dm: MagicMock,
         bot_settings: BotSettings,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
         await _invoke(cog, _as_operator(dm), "bot heartbeat 5s")
         assert _text(dm) == (
@@ -243,7 +243,7 @@ class TestDirectMessages:
             f"environment until it is reset. Changed by {MENTION}."
         )
         assert config.heartbeat_interval_secs() == 5.0
-        stored = await _stored_bot(fake_redis_bot)
+        stored = await _stored_bot(fake_redis)
         assert stored is not None and stored["heartbeat_interval_secs"] == 5.0
 
     async def test_a_bot_detail_is_shown(self, cog: MusicBot, dm: MagicMock) -> None:
@@ -332,7 +332,7 @@ class TestScopes:
         cog: MusicBot,
         settings_ctx: MagicMock,
         bot_settings: BotSettings,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setenv("HEARTBEAT_INTERVAL_SECS", "4")
@@ -348,7 +348,7 @@ class TestScopes:
             f"saved. Changed by {MENTION}."
         )
         assert config.heartbeat_interval_secs.override() is None
-        stored = await _stored_bot(fake_redis_bot)
+        stored = await _stored_bot(fake_redis)
         assert stored is not None and "heartbeat_interval_secs" not in stored
 
     async def test_a_count_is_written_as_a_whole_number(
@@ -356,11 +356,11 @@ class TestScopes:
         cog: MusicBot,
         settings_ctx: MagicMock,
         bot_settings: BotSettings,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
         await _invoke(cog, _as_operator(settings_ctx), "bot play-inflight-max 8")
         assert config.play_inflight_max() == 8
-        stored = await _stored_bot(fake_redis_bot)
+        stored = await _stored_bot(fake_redis)
         assert stored is not None and stored["play_inflight_max"] == 8
 
     async def test_an_unsaved_bot_write_applies_and_says_so(
@@ -400,12 +400,12 @@ class TestScopes:
         cog: MusicBot,
         settings_ctx: MagicMock,
         bot_settings: BotSettings,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         """A stored 5s no read has applied: the detail must say its 3s may not be
         the value, and a write must not name 3s as what it replaced."""
-        await BotConfigStore(fake_redis_bot, APP_ID).update_config(
+        await BotConfigStore(fake_redis, APP_ID).update_config(
             {"heartbeat_interval_secs": 5.0}
         )
         bot_settings.hydrated = False
@@ -542,11 +542,11 @@ class TestDebugDefault:
         cog: MusicBot,
         settings_ctx: MagicMock,
         bot_settings: BotSettings,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
         servers: list[MagicMock],
     ) -> None:
         await _invoke(cog, _as_operator(settings_ctx), "bot debug-default on")
-        assert await fake_redis_bot.keys("bot:*") == []
+        assert await fake_redis.keys("bot:*") == []
 
 
 class TestReplies:
@@ -714,9 +714,9 @@ class TestReplies:
         assert "**Loudness** · peak · not saved" in str(_embed(ctx).fields)
 
     async def test_what_it_replaced_is_left_out_when_the_stored_values_are_unread(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
-        await GuildRedisStore(fake_redis_bot, GUILD).set_volume(0.8, writer=None)
+        await GuildRedisStore(fake_redis, GUILD).set_volume(0.8, writer=None)
         ctx = _with_manage_server(settings_ctx)
         with patch.object(
             GuildRedisStore, "read_config", new=AsyncMock(return_value=None)
@@ -773,16 +773,16 @@ class TestCard:
         assert sum(value.count("`-settings ") for value in values) == len(states)
 
     async def test_stored_values_are_read_before_rendering(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
-        await GuildRedisStore(fake_redis_bot, GUILD).set_volume(0.8, writer=None)
+        await GuildRedisStore(fake_redis, GUILD).set_volume(0.8, writer=None)
         await _invoke(cog, settings_ctx)
         assert "**Volume** · 80% · set here" in str(_embed(settings_ctx).fields)
 
     async def test_an_unreadable_store_says_so_and_shows_defaults(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
-        await GuildRedisStore(fake_redis_bot, GUILD).set_volume(0.8, writer=None)
+        await GuildRedisStore(fake_redis, GUILD).set_volume(0.8, writer=None)
         with patch.object(
             GuildRedisStore, "read_config", new=AsyncMock(return_value=None)
         ):
@@ -921,14 +921,14 @@ class TestTooMuch:
 
 class TestOneLine:
     async def test_a_line_break_after_the_command_word_is_too_much(
-        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis_bot: Redis
+        self, cog: MusicBot, settings_ctx: MagicMock, fake_redis: Redis
     ) -> None:
         """discord.py strips the break between `-settings` and its argument, so
         `arg` alone reads as the one-line `volume 50`; the tail keeps the break."""
         ctx = _with_manage_server(settings_ctx)
         await _invoke(cog, ctx, "volume 50", tail="settings\nvolume 50")
         assert "That's more than `-settings` understands" in _text(ctx)
-        assert await _stored(fake_redis_bot) == GuildConfig()
+        assert await _stored(fake_redis) == GuildConfig()
 
 
 class TestBulletShapedMessages:

@@ -20,7 +20,7 @@ class TestJoinChannelPersistence:
         music_bot_with_redis: MusicBot,
         mock_ctx: MagicMock,
         mock_guild: MagicMock,
-        fake_redis_bot: Redis,
+        fake_redis: Redis,
     ) -> None:
         """Calling join should persist voice and text channel IDs to Redis."""
         voice_channel = MagicMock(spec=discord.VoiceChannel)

@@ -12,7 +12,7 @@ import pickle
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import (
     BrokenExecutor,
     Executor,
@@ -1210,21 +1210,30 @@ class TestProgressTransport:
         assert not thread.is_alive()
         assert pool._progress_queue is None
 
-    def test_the_worker_initializer_binds_the_queue_and_drops_its_join(self) -> None:
+    @pytest.fixture
+    def worker_init(self) -> Iterator[Callable[..., None]]:
+        """The real initializer, minus the logging setup: in the test process that
+        reconfigures structlog for every test after it."""
+        with patch("src.ytdlp_pool.configure_worker_logging"):
+            yield _worker_init
+            _worker_init(None, None)
+
+    def test_the_worker_initializer_binds_the_queue_and_drops_its_join(
+        self, worker_init: Callable[..., None]
+    ) -> None:
         """cancel_join_thread, because at worker exit Queue._finalize_join JOINS
         the feeder thread — blocked in send_bytes once the parent stops reading —
         so the worker cannot exit and shutdown burns its full 10s timeout."""
         queue = MagicMock()
-        try:
-            _worker_init(None, queue)
+        worker_init(None, queue)
 
-            assert worker_progress_queue() is queue
-            queue.cancel_join_thread.assert_called_once()
-        finally:
-            _worker_init(None, None)
+        assert worker_progress_queue() is queue
+        queue.cancel_join_thread.assert_called_once()
 
-    def test_no_queue_leaves_the_worker_global_unset(self) -> None:
-        _worker_init(None, None)
+    def test_no_queue_leaves_the_worker_global_unset(
+        self, worker_init: Callable[..., None]
+    ) -> None:
+        worker_init(None, None)
         assert worker_progress_queue() is None
 
     def test_the_progress_queue_is_bounded(self) -> None:
