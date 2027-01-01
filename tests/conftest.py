@@ -350,7 +350,11 @@ def configure_structlog_for_tests() -> None:
         processors=[
             structlog.contextvars.merge_contextvars,
             structlog.stdlib.add_log_level,
-            structlog.dev.ConsoleRenderer(),
+            # The mutation group installs rich, and highlighting every logged
+            # traceback with it costs more than the tests do.
+            structlog.dev.ConsoleRenderer(
+                exception_formatter=structlog.dev.plain_traceback
+            ),
         ],
         wrapper_class=structlog.stdlib.BoundLogger,
         context_class=dict,
