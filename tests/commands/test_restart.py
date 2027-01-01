@@ -19,13 +19,14 @@ from src.queue_item import NpCard, NpHostRef, QueueObject
 from src.commands import restart as restart_cmd
 from src.commands.restart import RestartOutcome, RestartResult
 from src.guild_queue import GuildQueue
-from src.guild_state import SongQueueEntry, parse_queue_entry
+from src.guild_state import SongQueueEntry, read_queue_entry
 from src.musicbot import MusicBot
 from src.musicplayer import MusicPlayer
 from src.redis_client import GuildRedisStore
 from src.util import cancel_task
 from src.youtube import YTDL
 from tests.helpers import (
+    stored_state,
     ask_of,
     RESTART_ASK,
     command_callback,
@@ -933,7 +934,7 @@ class TestRestartCurrent:
             f"guild:{music_player._guild.id}:queue", 0, -1
         )
         assert raw
-        entry = parse_queue_entry(raw[0])
+        entry = read_queue_entry(raw[0])[0]
         assert isinstance(entry, SongQueueEntry)
         assert not entry.ts
         assert entry.is_resume is False
@@ -1464,7 +1465,7 @@ class TestRestartCurrent:
 
         assert outcome is not None and outcome.result is RestartResult.RESTARTING
         assert order == ["unpark", "stop"]
-        state = await music_player.store.get_guild_state()
+        state = await stored_state(music_player.store)
         assert state is not None and state.current_song is None
 
     @pytest.mark.parametrize("command", ["clear", "shuffle", "next"])

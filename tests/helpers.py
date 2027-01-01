@@ -18,7 +18,7 @@ from discord.ext import commands
 from discord.utils import MISSING as _DISCORD_MISSING
 
 from src.guild_queue import GuildQueue, RemoveMode, RemoveOutcome, remove_matcher
-from src.guild_state import GuildConfig, SongQueueEntry
+from src.guild_state import GuildConfig, GuildStateData, SongQueueEntry
 from src.queue_item import QueueObject
 from src.redis_client import GuildRedisStore, iter_guild_configs
 from src.settings import GuildSettings
@@ -563,3 +563,10 @@ def full_entry(**overrides: Any) -> SongQueueEntry:
     ]
     assert not unset, "a new entry field needs a value here"
     return replace(entry, **overrides)
+
+
+async def stored_state(store: GuildRedisStore) -> GuildStateData:
+    """The guild's state hash, read the way recovery reads it."""
+    gate = await store.get_recovery_gate()
+    assert gate is not None
+    return gate.state

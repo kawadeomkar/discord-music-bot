@@ -67,7 +67,6 @@ from src.guild_state import (
     TopListener,
     TopSong,
     parse_history_entry,
-    serialize_history_entry,
 )
 from src.redis_client import (
     HISTORY_OUTBOX_KEY,
@@ -465,31 +464,10 @@ def _row_to_metrics(
             for e in _json(row, "source_completion")
         ),
         wait_pcts=pcts,
-        top_listeners=tuple(
-            TopListener(
-                requester_id=r["requester_id"],
-                requester_name=r["requester_name"],
-                plays=r["plays"],
-                played_secs=r["played_secs"],
-            )
-            for r in listener_rows
-        ),
-        top_artists=tuple(
-            TopArtist(
-                uploader=r["uploader"], plays=r["plays"], played_secs=r["played_secs"]
-            )
-            for r in artist_rows
-        ),
-        top_songs=tuple(
-            TopSong(
-                title=r["title"],
-                webpage_url=r["webpage_url"],
-                query_source=r["query_source"],
-                plays=r["plays"],
-                played_secs=r["played_secs"],
-            )
-            for r in song_rows
-        ),
+        # Each top-N SELECT names its columns after the dataclass's fields.
+        top_listeners=tuple(TopListener(**r) for r in listener_rows),
+        top_artists=tuple(TopArtist(**r) for r in artist_rows),
+        top_songs=tuple(TopSong(**r) for r in song_rows),
     )
 
 
@@ -639,20 +617,16 @@ class ArchiveReader(Protocol):
 
 
 class HistoryArchive(Protocol):
-    """The write surface the drainer and the backfill tool program against.
-    recent() reads the durable record; -history does not use it (see
-    docs/ARCHITECTURE.md#history-read-path)."""
+    """The write surface the drainer and the backfill tool program against."""
 
     async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None: ...
-
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]: ...
 
     async def record_rejection(
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None: ...
 
 
@@ -789,26 +763,8 @@ class PostgresHistoryArchive:
                 )
                 song_rows = await conn.fetch(_TOP_SONGS_SQL, guild_id, limit, cutoff)
         return Leaderboard(
-            requesters=tuple(
-                TopListener(
-                    requester_id=r["requester_id"],
-                    requester_name=r["requester_name"],
-                    plays=r["plays"],
-                    played_secs=r["played_secs"],
-                )
-                for r in requester_rows
-            ),
-            songs=tuple(
-                TopSong(
-                    title=r["title"],
-                    webpage_url=r["webpage_url"],
-                    duration_secs=r["duration_secs"],
-                    query_source=r["query_source"],
-                    plays=r["plays"],
-                    played_secs=r["played_secs"],
-                )
-                for r in song_rows
-            ),
+            requesters=tuple(TopListener(**r) for r in requester_rows),
+            songs=tuple(TopSong(**r) for r in song_rows),
         )
 
     async def analytics(
@@ -858,8 +814,8 @@ class PostgresHistoryArchive:
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None:
         """Park one refused play in play_history_rejected. Best-effort and
         terminal: never retries, a failed insert goes to the log. Reachable
@@ -869,9 +825,6 @@ class PostgresHistoryArchive:
         this parser would be lossy, and the dedup identity is an md5 of payload,
         so one entry seen by two builds would count as two failures."""
         detail = str(error).replace("\x00", "")[:_REJECT_DETAIL_MAX]
-        # serialize_history_entry cannot raise on a number: __post_init__ already
-        # clamped every one into the range the encoder accepts.
-        payload = wire if wire is not None else serialize_history_entry(entry)
         try:
             pool = await self._ensure()
             async with pool.acquire(timeout=_ACQUIRE_TIMEOUT_SECS) as conn:
@@ -881,12 +834,12 @@ class PostgresHistoryArchive:
                     type(error).__name__,
                     detail,
                     trace_id,
-                    payload,
+                    wire,
                 )
         except Exception as e:
             log.error(
                 f"play rejected AND unrecordable ({type(e).__name__}: {e}); "
-                f"payload={payload!r}"
+                f"payload={wire!r}"
             )
 
     async def stats(self) -> ArchiveStats:
@@ -898,28 +851,7 @@ class PostgresHistoryArchive:
             pool = await self._ensure()
             async with pool.acquire(timeout=_ACQUIRE_TIMEOUT_SECS) as conn:
                 row = await conn.fetchrow(_STATS_SQL)
-        return ArchiveStats(
-            database_bytes=row["database_bytes"],
-            table_bytes=row["table_bytes"],
-            rows_estimate=row["rows_estimate"],
-            rejected_estimate=row["rejected_estimate"],
-            connections=row["connections"],
-            max_connections=row["max_connections"],
-            shared_buffers=row["shared_buffers"],
-            cache_hit_ratio=row["cache_hit_ratio"],
-            active_backends=row["active_backends"],
-            active_io_wait=row["active_io_wait"],
-            active_lock_wait=row["active_lock_wait"],
-            active_other_wait=row["active_other_wait"],
-            active_time_ms=row["active_time_ms"],
-            xacts_total=row["xacts_total"],
-            tuples_total=row["tuples_total"],
-            blks_hit=row["blks_hit"],
-            blks_read=row["blks_read"],
-            temp_bytes=row["temp_bytes"],
-            deadlocks=row["deadlocks"],
-            monotonic=time.monotonic(),
-        )
+        return ArchiveStats(**row, monotonic=time.monotonic())
 
     async def health_check(self) -> None:
         """Is the server answering? Raises on failure — -ping's probe times it
@@ -1278,14 +1210,15 @@ class HistoryOutboxDrainer:
         rejected = 0
         trace_id = trace_id_of(trace.get_current_span())
         for item in batch:
-            entry = parse_history_entry(item.wire) if item.wire is not None else None
-            if entry is not None:
+            wire = item.wire
+            entry = parse_history_entry(wire) if wire is not None else None
+            if wire is not None and entry is not None:
                 try:
                     await self._archive.insert_batch([entry])
                 except _POISON as e:
-                    # item.wire, not the re-serialized entry — see
+                    # The delivered bytes, not the re-serialized entry — see
                     # record_rejection's docstring on mixed-version rollouts.
-                    await self._archive.record_rejection(entry, e, trace_id, item.wire)
+                    await self._archive.record_rejection(entry, e, trace_id, wire)
                     rejected += 1
                     log.error(
                         f"play_history refused a row ({type(e).__name__}) — the "

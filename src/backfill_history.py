@@ -322,16 +322,13 @@ async def _run(dry_run: bool) -> int:
             return 1
         report = await backfill(redis, archive, dry_run=dry_run)
     finally:
-        # Guarded individually: a failing archive close must not skip the Redis
-        # pool close and bury the error the operator needs.
+        # A failing archive close must not skip the Redis pool close and bury the
+        # error the operator needs; close_redis_pool never raises.
         try:
             await archive.close()
         except Exception as e:
             log.warning(f"archive close failed: {e}")
-        try:
-            await close_redis_pool(pool)
-        except Exception as e:
-            log.warning(f"redis pool close failed: {e}")
+        await close_redis_pool(pool)
     verb = "would submit" if dry_run else "submitted"
     print(
         f"{report.guilds} guild(s) backfilled, {report.scanned} entries scanned, "

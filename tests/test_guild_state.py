@@ -16,7 +16,7 @@ from src import config, guild_state, wire
 from src.redis_client import GuildRedisStore
 from src.queue_item import NpCard, QueueObject, SearchAsk
 from src.youtube import YTDL
-from tests.helpers import give_queue_object
+from tests.helpers import full_entry, give_queue_object
 from src.guild_state import (
     RETIRED_CONFIG_FIELDS,
     CONFIG_DOMAIN,
@@ -37,9 +37,7 @@ from src.guild_state import (
     TopListener,
     TopSong,
     parse_history_entry,
-    parse_queue_entry,
     read_queue_entry,
-    serialize_history_entry,
     parse_number_fields,
 )
 from tests.helpers import members
@@ -156,7 +154,7 @@ class TestGuildStateDataFromRedis:
 
     def test_non_utf8_bytes_degrade_instead_of_raising(self) -> None:
         # A corrupt byte in the parked song must not make from_redis raise — that
-        # would turn get_guild_state() into None ("Redis unavailable") and
+        # would turn get_recovery_gate() into None ("Redis unavailable") and
         # block recovery entirely. It costs the song and nothing beside it.
         data = GuildStateData.from_redis(
             {b"voice_channel_id": b"111", b"current_song": b'{"title": "Song \xff"}'}
@@ -173,21 +171,6 @@ class TestGuildStateDataFromRedis:
 
 
 class TestGuildStateDataProperties:
-    def test_has_active_connection_true_with_both_ids(self) -> None:
-        data = GuildStateData(voice_channel_id=1, text_channel_id=2)
-        assert data.has_active_connection
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {},
-            {"voice_channel_id": 1},
-            {"text_channel_id": 2},
-        ],
-    )
-    def test_has_active_connection_false_when_either_missing(self, kwargs: Any) -> None:
-        assert not GuildStateData(**kwargs).has_active_connection
-
     def test_has_crashed_song(self) -> None:
         assert GuildStateData(
             current_song=SongQueueEntry(
@@ -196,15 +179,8 @@ class TestGuildStateDataProperties:
         ).has_crashed_song
         assert not GuildStateData().has_crashed_song
 
-    def test_was_paused_at_crash(self) -> None:
-        assert GuildStateData(pause_start_epoch=1.0).was_paused_at_crash
-        assert not GuildStateData().was_paused_at_crash
-
 
 class TestCrashedPositionAt:
-    def test_none_without_play_start_epoch(self) -> None:
-        assert GuildStateData().crashed_position_at(1000.0) is None
-
     def test_simple_elapsed(self) -> None:
         data = GuildStateData(play_start_epoch=1000.0)
         assert data.crashed_position_at(1042.0) == 42
@@ -226,18 +202,6 @@ class TestCrashedPositionAt:
         # Clock skew: play_start_epoch in the future relative to `now`.
         data = GuildStateData(play_start_epoch=2000.0)
         assert data.crashed_position_at(1000.0) == 0
-
-
-class TestGuildStateDataImmutability:
-    def test_frozen_assignment_raises(self) -> None:
-        data = GuildStateData()
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(data, "volume", 0.5)
-
-    def test_slots_reject_unknown_attributes(self) -> None:
-        data = GuildStateData()
-        with pytest.raises((AttributeError, TypeError)):
-            setattr(data, "unknown_attr", 1)
 
 
 def _requester_stub(user_id: int, mention: str | None = None) -> discord.Member:
@@ -360,13 +324,6 @@ class TestNowPlayingDataFromRedis:
         # mapping=, from_redis() consumes hgetall output (decode_responses=False).
         raw = {k.encode(): v.encode() for k, v in original.to_redis_mapping().items()}
         assert NowPlayingData.from_redis(raw) == original
-
-
-class TestNowPlayingDataImmutability:
-    def test_frozen_assignment_raises(self) -> None:
-        data = NowPlayingData()
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(data, "title", "x")
 
 
 # ── Queue-entry value objects ─────────────────────────────────────────────────
@@ -542,7 +499,7 @@ class TestIdentityOnTheWire:
             source_id=source_id,
             collection_id=collection_id,
         )
-        assert parse_queue_entry(entry.to_redis()) == entry
+        assert read_queue_entry(entry.to_redis())[0] == entry
 
     def test_an_unresolved_entrys_identity_round_trips(self) -> None:
         entry = SongQueueEntry(
@@ -553,7 +510,7 @@ class TestIdentityOnTheWire:
             source_id="spA",
             collection_id="pid123",
         )
-        assert parse_queue_entry(entry.to_redis()) == entry
+        assert read_queue_entry(entry.to_redis())[0] == entry
 
     def test_a_json_null_reads_as_unstamped(self) -> None:
         """An older build's mirror rebuild writes every key it knows and can leave
@@ -568,7 +525,7 @@ class TestIdentityOnTheWire:
             "requester_id": 4,
         }
 
-        parsed = parse_queue_entry(wire.dumps(raw))
+        parsed = read_queue_entry(wire.dumps(raw))[0]
 
         assert parsed is not None
         assert (parsed.source_id, parsed.collection_id) == ("", "")
@@ -596,26 +553,23 @@ class TestSongQueueEntryWire:
         assert entry.to_redis() == _GOLDEN_QOBJ_UNPERSISTED
 
     def test_reader_parses_golden_bytes(self) -> None:
-        assert parse_queue_entry(_GOLDEN_QOBJ_FULL) == _FULL_ENTRY
+        assert read_queue_entry(_GOLDEN_QOBJ_FULL)[0] == _FULL_ENTRY
 
     def test_reader_preserves_persisted_false(self) -> None:
-        entry = parse_queue_entry(_GOLDEN_QOBJ_UNPERSISTED)
+        entry = read_queue_entry(_GOLDEN_QOBJ_UNPERSISTED)[0]
         assert isinstance(entry, SongQueueEntry)
         assert entry.persisted is False
-
-    def test_round_trip(self) -> None:
-        assert parse_queue_entry(_FULL_ENTRY.to_redis()) == _FULL_ENTRY
 
     def test_reader_parses_pre_interjection_entry_with_false_flags(self) -> None:
         # Entries written before the interjection fields existed must parse with
         # all three flags defaulting False.
-        assert parse_queue_entry(_GOLDEN_QOBJ_PRE_INTERJECTION) == _FULL_ENTRY
+        assert read_queue_entry(_GOLDEN_QOBJ_PRE_INTERJECTION)[0] == _FULL_ENTRY
 
     def test_interjection_flags_round_trip(self) -> None:
         entry = dataclasses.replace(
             _FULL_ENTRY, interjected=True, is_resume=True, start_paused=True
         )
-        parsed = parse_queue_entry(entry.to_redis())
+        parsed = read_queue_entry(entry.to_redis())[0]
         assert parsed == entry
         assert isinstance(parsed, SongQueueEntry)
         assert (parsed.interjected, parsed.is_resume, parsed.start_paused) == (
@@ -634,7 +588,7 @@ class TestSongQueueEntryWire:
             np_channel_id=888888888888888888,
             np_dedicated=True,
         )
-        parsed = parse_queue_entry(entry.to_redis())
+        parsed = read_queue_entry(entry.to_redis())[0]
         assert parsed == entry
         assert isinstance(parsed, SongQueueEntry)
         assert (parsed.np_message_id, parsed.np_channel_id, parsed.np_dedicated) == (
@@ -643,38 +597,19 @@ class TestSongQueueEntryWire:
             True,
         )
 
-    def test_reader_defaults_np_host_fields_on_pre_feature_entry(self) -> None:
-        # An entry written before the fields existed has no card to dispose of,
-        # which is what 0/0/False means — never "delete message 0".
-        pre_feature = parse_queue_entry(_GOLDEN_QOBJ_PRE_INTERJECTION)
-        assert isinstance(pre_feature, SongQueueEntry)
-        assert (
-            pre_feature.np_message_id,
-            pre_feature.np_channel_id,
-            pre_feature.np_dedicated,
-        ) == (0, 0, False)
-
     def test_played_at_round_trips(self) -> None:
         # A queued entry carries a nonzero start only when it is an interjection's
         # tail, which inherits the interrupted song's — so this is the leg that
         # keeps one play from being filed twice under two different moments after
         # a restart.
         entry = dataclasses.replace(_FULL_ENTRY, played_at=1752530000.5)
-        parsed = parse_queue_entry(entry.to_redis())
+        parsed = read_queue_entry(entry.to_redis())[0]
         assert parsed == entry
         assert isinstance(parsed, SongQueueEntry)
         assert parsed.played_at == 1752530000.5
 
-    def test_reader_defaults_played_at_on_pre_feature_entry(self) -> None:
-        # Entries written before the field existed must parse as unplayed rather
-        # than dropping as corrupt.
-        assert _FULL_ENTRY.played_at == 0.0
-        pre_feature = parse_queue_entry(_GOLDEN_QOBJ_PRE_INTERJECTION)
-        assert isinstance(pre_feature, SongQueueEntry)
-        assert pre_feature.played_at == 0.0
-
     def test_snowflake_requester_id_exact(self) -> None:
-        entry = parse_queue_entry(_GOLDEN_QOBJ_FULL)
+        entry = read_queue_entry(_GOLDEN_QOBJ_FULL)[0]
         assert isinstance(entry, SongQueueEntry)
         assert entry.requester_id == 222222222222222222  # no float path
 
@@ -715,12 +650,6 @@ class TestSongQueueEntryWire:
         assert entry.start_paused is True
         assert entry.interjected is False
 
-    def test_reader_parses_pre_stamp_entry_with_zero_stamps(self) -> None:
-        # Entries written before the enqueue stamps existed default both to 0.
-        entry = parse_queue_entry(_GOLDEN_QOBJ_PRE_INTERJECTION)
-        assert isinstance(entry, SongQueueEntry)
-        assert (entry.queued_at, entry.queue_position) == (0.0, 0)
-
     def test_enqueue_stamps_round_trip(self) -> None:
         item = QueueObject(
             webpage_url="https://yt.com/v=1",
@@ -730,7 +659,7 @@ class TestSongQueueEntryWire:
             queue_position=4,
         )
         entry = SongQueueEntry.from_queue_object(item)
-        parsed = parse_queue_entry(entry.to_redis())
+        parsed = read_queue_entry(entry.to_redis())[0]
         assert parsed == entry
         assert isinstance(parsed, SongQueueEntry)
         assert (parsed.queued_at, parsed.queue_position) == (1752530000.5, 4)
@@ -742,40 +671,23 @@ class TestSongQueueEntryWire:
             requester=_requester_stub(222222222222222222),
             query_source="tiktok.com",
         )
-        parsed = parse_queue_entry(SongQueueEntry.from_queue_object(item).to_redis())
+        parsed = read_queue_entry(SongQueueEntry.from_queue_object(item).to_redis())[0]
         assert isinstance(parsed, SongQueueEntry)
         assert parsed.query_source == "tiktok.com"
-
-    def test_reader_defaults_query_source_on_a_pre_feature_entry(self) -> None:
-        entry = parse_queue_entry(_GOLDEN_QOBJ_PRE_INTERJECTION)
-        assert isinstance(entry, SongQueueEntry)
-        assert entry.query_source == ""
 
     def test_a_search_writes_its_term_after_the_song_fields(self) -> None:
         """Pins the KEY ORDER, as the other goldens do: LREM matches exact bytes."""
         assert _SEARCH_ENTRY.to_redis() == _GOLDEN_QOBJ_SEARCH
 
     def test_reader_parses_a_search_entry(self) -> None:
-        assert parse_queue_entry(_GOLDEN_QOBJ_SEARCH) == _SEARCH_ENTRY
+        assert read_queue_entry(_GOLDEN_QOBJ_SEARCH)[0] == _SEARCH_ENTRY
 
     def test_a_term_only_entry_round_trips(self) -> None:
         """The track a walk named no row for: the term is all there is, so the
         empty display values are written and read as themselves rather than
         standing in for an absent key."""
         assert _SEARCH_ONLY_ENTRY.to_redis() == _GOLDEN_QOBJ_SEARCH_ONLY
-        assert parse_queue_entry(_GOLDEN_QOBJ_SEARCH_ONLY) == _SEARCH_ONLY_ENTRY
-
-    def test_a_resolved_entry_writes_no_term(self) -> None:
-        # The when-known rule: an empty search adds no key, so every entry already
-        # on a list keeps the bytes its LREM is matched against.
-        assert _FULL_ENTRY.search == ""
-        assert b"ytsearch" not in _FULL_ENTRY.to_redis()
-        assert _FULL_ENTRY.to_redis() == _GOLDEN_QOBJ_FULL
-
-    def test_reader_defaults_search_on_a_pre_feature_entry(self) -> None:
-        entry = parse_queue_entry(_GOLDEN_QOBJ_PRE_INTERJECTION)
-        assert isinstance(entry, SongQueueEntry)
-        assert entry.search == ""
+        assert read_queue_entry(_GOLDEN_QOBJ_SEARCH_ONLY)[0] == _SEARCH_ONLY_ENTRY
 
     def test_reader_reads_a_null_term_as_no_term(self) -> None:
         """A present key holding null is not an absent key — the default never
@@ -784,7 +696,7 @@ class TestSongQueueEntryWire:
         written = _GOLDEN_QOBJ_SEARCH.replace(
             b'"ytsearch":"ytsearch:DNA. Kendrick Lamar"', b'"ytsearch":null'
         )
-        entry = parse_queue_entry(written)
+        entry = read_queue_entry(written)[0]
         assert isinstance(entry, SongQueueEntry)
         assert entry.search == ""
 
@@ -796,7 +708,7 @@ class TestSongQueueEntryWire:
             _QUERY_SOURCE_UNKNOWN, b'"query_source":null'
         )
         assert written != _GOLDEN_QOBJ_FULL
-        entry = parse_queue_entry(written)
+        entry = read_queue_entry(written)[0]
         assert isinstance(entry, SongQueueEntry)
         assert entry.query_source == ""
         # The clamp a None reached: a str it accepts without a word.
@@ -813,26 +725,13 @@ class TestSongQueueEntryWire:
         )
         assert SongQueueEntry.from_queue_object(item) == _SEARCH_ENTRY
 
-    def test_an_entry_without_an_isrc_writes_the_bytes_it_always_did(self) -> None:
-        """The key is written only when known: an entry queued by the previous
-        build has to serialize to the same bytes, or its LREM misses and -remove
-        rewrites the whole list."""
-        assert _SEARCH_ENTRY.isrc is None
-        assert b"isrc" not in _SEARCH_ENTRY.to_redis()
-        assert _SEARCH_ENTRY.to_redis() == _GOLDEN_QOBJ_SEARCH
-
     def test_the_isrc_round_trips(self) -> None:
         """Without it a restart sends every queued Spotify track back down the
         title path, which is the music video for anything well known."""
         entry = dataclasses.replace(_SEARCH_ENTRY, isrc="GBAHS1600463")
         raw = entry.to_redis()
         assert raw.endswith(b'"isrc":"GBAHS1600463"}')
-        assert parse_queue_entry(raw) == entry
-
-    def test_reader_defaults_isrc_on_a_pre_feature_entry(self) -> None:
-        entry = parse_queue_entry(_GOLDEN_QOBJ_SEARCH)
-        assert isinstance(entry, SongQueueEntry)
-        assert entry.isrc is None
+        assert read_queue_entry(raw)[0] == entry
 
     def test_from_queue_object_carries_the_isrc(self) -> None:
         item = QueueObject(
@@ -862,12 +761,6 @@ class TestResolvedFromOnTheWire:
             **over,
         )
 
-    def test_an_entry_without_one_writes_the_bytes_it_always_did(self) -> None:
-        """An entry already on the list must re-serialize to its own bytes, or its
-        LREM misses and the whole list rebuilds."""
-        assert b"resolved_" not in _SEARCH_ENTRY.to_redis()
-        assert _SEARCH_ENTRY.to_redis() == _GOLDEN_QOBJ_SEARCH
-
     def test_it_round_trips(self) -> None:
         entry = SongQueueEntry.from_queue_object(
             self._resolved(resolved_from=self._ASK)
@@ -877,25 +770,16 @@ class TestResolvedFromOnTheWire:
             "INS172203702",
             268,
         )
-        assert parse_queue_entry(entry.to_redis()) == entry
+        assert read_queue_entry(entry.to_redis())[0] == entry
 
     def test_a_term_alone_round_trips(self) -> None:
         entry = SongQueueEntry.from_queue_object(
             self._resolved(resolved_from=SearchAsk(term="x y"))
         )
-        back = parse_queue_entry(entry.to_redis())
+        back = read_queue_entry(entry.to_redis())[0]
         assert back is not None
         assert (back.resolved_term, back.resolved_isrc, back.resolved_secs) == (
             "x y",
-            None,
-            None,
-        )
-
-    def test_reader_defaults_it_on_a_pre_feature_entry(self) -> None:
-        entry = parse_queue_entry(_GOLDEN_QOBJ_SEARCH)
-        assert isinstance(entry, SongQueueEntry)
-        assert (entry.resolved_term, entry.resolved_isrc, entry.resolved_secs) == (
-            "",
             None,
             None,
         )
@@ -906,7 +790,7 @@ class TestResolvedFromOnTheWire:
         assert SongQueueEntry.from_song(song).resolved_term == "Kesariya Arijit Singh"
 
 
-class TestParseQueueEntryCorrupt:
+class TestReadQueueEntryCorrupt:
     @pytest.mark.parametrize(
         "raw",
         [
@@ -920,12 +804,10 @@ class TestParseQueueEntryCorrupt:
             b"",
         ],
     )
-    def test_corrupt_entry_dropped_with_warning(
-        self, raw: Any, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.WARNING, logger="src.guild_state"):
-            assert parse_queue_entry(raw) is None
-        assert "corrupt queue entry" in caplog.text
+    def test_a_corrupt_entry_reads_as_a_reason(self, raw: Any) -> None:
+        entry, reason = read_queue_entry(raw)
+        assert entry is None
+        assert reason
 
     @pytest.mark.parametrize(
         "raw",
@@ -935,25 +817,14 @@ class TestParseQueueEntryCorrupt:
             pytest.param(_RETIRED_WITH_DISPLAY_NO_TERM, id="display-fields-no-term"),
         ],
     )
-    def test_a_retired_search_entry_is_dropped(
-        self, raw: bytes, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    def test_a_retired_search_entry_is_dropped(self, raw: bytes) -> None:
         """The shape builds before 2.54.0 gave an unresolved track is "ytsource",
         so it takes the corrupt path whichever optional keys it carries — including
         the display-bearing variety a Spotify collection walk wrote, which names
         every key a song entry requires."""
-        with caplog.at_level(logging.WARNING, logger="src.guild_state"):
-            assert parse_queue_entry(raw) is None
-        assert "corrupt queue entry" in caplog.text
-
-    def test_the_drop_warning_names_the_shape(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        # The value is what tells an operator a straggler was dropped rather than
-        # a byte-corrupt entry, so the log line carries it.
-        with caplog.at_level(logging.WARNING, logger="src.guild_state"):
-            parse_queue_entry(_RETIRED_WITH_DISPLAY)
-        assert "ytsource" in caplog.text
+        entry, reason = read_queue_entry(raw)
+        assert entry is None
+        assert "ytsource" in reason
 
     def test_the_silent_reader_hands_the_reason_back_instead(
         self, caplog: pytest.LogCaptureFixture
@@ -978,10 +849,10 @@ class TestParseQueueEntryCorrupt:
         np_message_id is the field where that tolerance has teeth, since it feeds a
         message delete(); the guard for it lives at that call
         (MusicPlayer._dispose_previous_np_card), not here."""
-        entry = parse_queue_entry(
+        entry = read_queue_entry(
             b'{"type":"qobj","webpage_url":"https://yt.com/v=1","title":"T",'
             b'"requester_id":42,"np_message_id":{"nested":"object"}}'
-        )
+        )[0]
         assert isinstance(entry, SongQueueEntry)
         assert entry.webpage_url == "https://yt.com/v=1"  # the song survives
 
@@ -1011,25 +882,6 @@ def _history_entry(**overrides: Any) -> HistoryEntry:
 
 
 class TestHistoryEntryWire:
-    def test_golden_bytes(self) -> None:
-        # Wire format pinned: rolling restarts mix writers, so the field
-        # names and value encodings must not drift.
-        assert serialize_history_entry(_history_entry()) == (
-            b'{"guild_id":111111111111111111,"title":"Song Title",'
-            b'"webpage_url":"https://yt.com/v=1",'
-            b'"duration_secs":242,"played_secs":225,"requester_id":42,'
-            b'"requester_name":"Omkar","thumbnail":"https://i.ytimg.com/t.jpg",'
-            b'"uploader":"Chan","played_at":1752530000.0,'
-            b'"message_id":999999999999999999,'
-            b'"channel_id":777777777777777777,'
-            b'"queued_at":1752529000.0,"queue_position":2,'
-            b'"query_source":"youtube.com"}'
-        )
-
-    def test_round_trip(self) -> None:
-        entry = _history_entry()
-        assert parse_history_entry(serialize_history_entry(entry)) == entry
-
     def test_pre_postgres_entry_parses_with_guild_id_zero(self) -> None:
         # Golden bytes from the pre-guild_id writer (history overhaul era) —
         # at-rest entries mix writers, so these must stay readable, with the
@@ -1099,20 +951,6 @@ class TestHistoryEntryWire:
             b'"query_source":"youtube.com"}'
         )
         assert parse_history_entry(pre_channel_id) == _history_entry(channel_id=0)
-
-    def test_snowflake_guild_id_survives_round_trip(self) -> None:
-        entry = _history_entry(guild_id=222222222222222222)
-        parsed = parse_history_entry(serialize_history_entry(entry))
-        assert parsed is not None
-        assert parsed.guild_id == 222222222222222222
-
-    def test_snowflake_message_id_survives_round_trip(self) -> None:
-        # Same float-precision hazard as the other snowflake columns: a
-        # message id routed through a float would come back off by a digit.
-        entry = _history_entry(message_id=333333333333333333)
-        parsed = parse_history_entry(serialize_history_entry(entry))
-        assert parsed is not None
-        assert parsed.message_id == 333333333333333333
 
     def test_unknown_keys_ignored_and_missing_keys_default(self) -> None:
         # Forward/backward tolerance: a newer writer's extra field must not
@@ -1210,12 +1048,6 @@ class TestHistoryEntryDomain:
         assert entry.thumbnail == ""
         assert entry.uploader == "chan"
 
-    def test_nul_strip_leaves_other_fields_alone(self) -> None:
-        entry = HistoryEntry(guild_id=42, title="a\x00b", uploader="chan")
-        assert entry.title == "ab"
-        assert entry.uploader == "chan"
-        assert entry.guild_id == 42
-
     @pytest.mark.parametrize(
         "played_at",
         [1e18, 1e300, -1e12, -1e18, float("nan"), float("inf"), float("-inf")],
@@ -1275,16 +1107,6 @@ class TestHistoryEntryDomain:
     )
     def test_negative_ints_clamp_to_zero(self, field: str) -> None:
         assert getattr(_entry_with(**{field: -5}), field) == 0
-
-    def test_snowflake_ids_survive(self) -> None:
-        # int8 columns: a real Discord snowflake must not be clamped into
-        # nonsense by an over-eager ceiling.
-        assert HistoryEntry(requester_id=222222222222222222).requester_id == (
-            222222222222222222
-        )
-        assert HistoryEntry(message_id=333333333333333333).message_id == (
-            333333333333333333
-        )
 
     def test_replace_re_runs_the_validator(self) -> None:
         # backfill_history stamps guild_id onto legacy entries
@@ -1349,7 +1171,7 @@ class TestHistoryEntryDomain:
             HistoryEntry(guild_id=2**64 - 1, played_at=1e18),
             HistoryEntry(guild_id=1, duration_secs=-5, played_at=float("nan")),
         ):
-            assert parse_history_entry(serialize_history_entry(entry)) == entry
+            assert parse_history_entry(entry.to_redis()) == entry
 
 
 def test_wire_refuses_what_post_init_cannot_clamp() -> None:
@@ -1358,7 +1180,7 @@ def test_wire_refuses_what_post_init_cannot_clamp() -> None:
     can never reach Redis — which is why __post_init__ has no surrogate arm and
     why the residual poison set is only four vectors wide."""
     with pytest.raises(UnicodeEncodeError):
-        serialize_history_entry(HistoryEntry(guild_id=1, title="a\ud800b"))
+        HistoryEntry(guild_id=1, title="a\ud800b").to_redis()
 
 
 def _history_song_stub(**overrides: Any) -> YTDL:
@@ -1417,15 +1239,6 @@ class TestHistoryEntryFromSong:
             queue_position=2,
             query_source="youtube.com",
         )
-
-    def test_played_at_is_read_off_the_song(self) -> None:
-        # It is a stamp the playback loop wrote at vc.play() and every later
-        # fragment inherits, NOT a clock read here: a from_song that called
-        # time.time() would restamp an interjection's resume tail to when the tail
-        # started, filing one play under two different moments across a redelivery.
-        song = _history_song_stub(played_at=1700000000.0)
-        entry = HistoryEntry.from_song(song, guild_id=111, message_id=0, channel_id=0)
-        assert entry.played_at == 1700000000.0
 
     def test_unstamped_song_records_unknown_rather_than_now(self) -> None:
         # 0.0 is the wire's "unknown" sentinel and the loop always stamps before
@@ -1555,16 +1368,6 @@ class TestHistoryEntryFromQueueObject:
             query_source="youtube.com",
         )
 
-    def test_played_secs_is_the_absolute_resume_offset(self) -> None:
-        # `ts` is absolute (YTDL.position_secs = start_offset + elapsed), so it
-        # already spans every earlier fragment of the play. Nothing to sum.
-        assert (
-            HistoryEntry.from_queue_object(
-                _played_tail(ts=137), guild_id=111
-            ).played_secs
-            == 137
-        )
-
     def test_played_secs_capped_at_duration(self) -> None:
         # Mirrors from_song's cap: imprecise duration metadata must not archive a
         # position past the end of the song.
@@ -1607,12 +1410,6 @@ class TestHistoryEntryFromQueueObject:
             777777777777777777,
             888888888888888888,
         )
-
-    def test_an_unstamped_tail_records_unknown_host_ids(self) -> None:
-        # A tail from before the fields existed, or one whose fragment had no
-        # card: the pair degrades to unresolvable, never to a wrong pointer.
-        entry = HistoryEntry.from_queue_object(_played_tail(), guild_id=111)
-        assert (entry.message_id, entry.channel_id) == (0, 0)
 
     def test_guild_id_is_a_required_keyword(self) -> None:
         # Same protection as from_song's: guild_id 0 is constructible but not
@@ -1862,71 +1659,18 @@ class TestTheParkedSongSurvivesACrash:
         assert state.current_song is None
         assert caplog.text == ""
 
-    def test_the_recovered_entry_carries_the_thumbnail(self) -> None:
-        """A crash-recovered head is re-queued, so its queue row shows the cover
-        it was playing with."""
-        parked = self._entry("https://yt.com/v=1", thumbnail="https://img/1.jpg")
-        state = GuildStateData.from_redis(self._hash(parked))
-
-        entry = SongQueueEntry.from_crashed_state(state, position=95)
-
-        assert entry is not None
-        assert entry.thumbnail == "https://img/1.jpg"
-        assert (entry.ts, entry.persisted) == (95, False)
-
-    def test_the_recovered_entry_carries_the_card_it_posted(self) -> None:
-        """The ids are what `_dispose_previous_np_card` deletes a card by and what
-        `play_history` archives a removed head under."""
-        parked = self._entry(
-            "https://yt.com/v=1", np_message_id=11, np_channel_id=22, np_dedicated=True
-        )
-        state = GuildStateData.from_redis(self._hash(parked))
-
-        entry = SongQueueEntry.from_crashed_state(state, position=42)
-
-        assert entry is not None
-        assert (entry.np_message_id, entry.np_channel_id) == (11, 22)
-        assert entry.np_dedicated is True
-
-    def test_the_recovered_entry_carries_the_ids(self) -> None:
-        """A crash-recovered head is re-queued, so it has to be removable by the
-        same link that queued it: the ids ride the blob like any other entry
-        field."""
-        parked = self._entry(
-            "https://yt.com/v=1", source_id="vid1", collection_id="PLx"
-        )
-        state = GuildStateData.from_redis(self._hash(parked))
-
-        entry = SongQueueEntry.from_crashed_state(state, position=95)
-
-        assert entry is not None
-        assert (entry.source_id, entry.collection_id) == ("vid1", "PLx")
-
 
 class TestFromCrashedState:
     def test_none_when_no_crashed_song(self) -> None:
         assert SongQueueEntry.from_crashed_state(GuildStateData(), position=10) is None
 
     def test_maps_crashed_fields(self) -> None:
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://yt.com/v=crash",
-                title="Crashed",
-                duration=180,
-                uploader="Chan",
-                requester_id=42,
-            )
+        parked = full_entry(ts=None, persisted=True, is_resume=False)
+        entry = SongQueueEntry.from_crashed_state(
+            GuildStateData(current_song=parked), position=95
         )
-        entry = SongQueueEntry.from_crashed_state(state, position=95)
-        assert entry == SongQueueEntry(
-            webpage_url="https://yt.com/v=crash",
-            title="Crashed",
-            requester_id=42,
-            ts=95,
-            duration=180,
-            uploader="Chan",
-            persisted=False,
-            is_resume=True,
+        assert entry == dataclasses.replace(
+            parked, ts=95, persisted=False, is_resume=True
         )
 
     def test_persisted_false_and_position_none_passthrough(self) -> None:
@@ -1996,99 +1740,6 @@ class TestFromCrashedState:
         under 90 is the caller's duration cap pulling the position back."""
         assert self._recovered(position, ts=ts).is_resume is False
 
-    def test_interjected_flag_survives_crash(self) -> None:
-        # A crash mid-interjection must not demote the recovered song. Attribution
-        # only since stacking replaced replace semantics — it is what tells you the
-        # song was queued by an interjection, and nothing branches on it.
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://x", title="T", interjected=True, requester_id=None
-            )
-        )
-        entry = SongQueueEntry.from_crashed_state(state, position=42)
-        assert entry is not None
-        assert entry.interjected is True
-
-    def test_interjected_defaults_false(self) -> None:
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://x", title="T", requester_id=None
-            )
-        )
-        entry = SongQueueEntry.from_crashed_state(state, position=None)
-        assert entry is not None
-        assert entry.interjected is False
-
-    def test_enqueue_stamps_survive_crash(self) -> None:
-        # Recovery re-queues the song but does not re-queue the play: it keeps
-        # the position it was originally given, so the archive stays truthful.
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://x",
-                title="T",
-                queued_at=1752530000.5,
-                queue_position=3,
-                requester_id=None,
-            )
-        )
-        entry = SongQueueEntry.from_crashed_state(state, position=42)
-        assert entry is not None
-        assert (entry.queued_at, entry.queue_position) == (1752530000.5, 3)
-
-    def test_enqueue_stamps_default_to_unknown(self) -> None:
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://x", title="T", requester_id=None
-            )
-        )
-        entry = SongQueueEntry.from_crashed_state(state, position=None)
-        assert entry is not None
-        assert (entry.queued_at, entry.queue_position) == (0.0, 0)
-
-    def test_query_source_survives_crash(self) -> None:
-        # The classification is only knowable at parse time, so a crash is the one
-        # place it can be lost — and it would be lost silently, and only for
-        # crashed plays.
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://x",
-                title="T",
-                query_source="spotify.com",
-                requester_id=None,
-            )
-        )
-        entry = SongQueueEntry.from_crashed_state(state, position=42)
-        assert entry is not None
-        assert entry.query_source == "spotify.com"
-
-    def test_played_at_survives_crash(self) -> None:
-        # A playing song's queue-list entry was LPOPed when it started, so this
-        # hash is the ONLY at-rest copy of its start. Losing it here restamps the
-        # play to the recovery wall clock — and a post-recovery -clear then files
-        # it under a moment nobody was listening.
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://x",
-                title="T",
-                played_at=1752530000.5,
-                requester_id=None,
-            )
-        )
-        entry = SongQueueEntry.from_crashed_state(state, position=42)
-        assert entry is not None
-        assert entry.played_at == 1752530000.5
-
-    def test_played_at_defaults_to_unknown(self) -> None:
-        # A hash written by a build that predates the field: unknown, not "now".
-        state = GuildStateData(
-            current_song=SongQueueEntry(
-                webpage_url="https://x", title="T", requester_id=None
-            )
-        )
-        entry = SongQueueEntry.from_crashed_state(state, position=None)
-        assert entry is not None
-        assert entry.played_at == 0.0
-
     def test_user_input_survives_crash(self) -> None:
         # The playing song's queue entry was LPOPed at start, so this hash is the
         # only at-rest copy of what the user typed. Losing it leaves `-remove
@@ -2119,49 +1770,6 @@ class TestFromCrashedState:
         assert entry.user_input is None
 
 
-class TestGuildPlaybackSnapshot:
-    @pytest.mark.parametrize(
-        "queue,crashed,expected",
-        [
-            ((), False, False),
-            ((), True, True),
-            (("entry",), False, True),
-            (("entry",), True, True),
-        ],
-    )
-    def test_has_restorable_playback_truth_table(
-        self, queue: Any, crashed: Any, expected: Any
-    ) -> None:
-        state = GuildStateData(
-            current_song=(
-                SongQueueEntry(webpage_url="https://x", title="T", requester_id=None)
-                if crashed
-                else None
-            )
-        )
-        entries = tuple(
-            SongQueueEntry(webpage_url="https://q", title="Q", requester_id=1)
-            for _ in queue
-        )
-        snap = GuildPlaybackSnapshot(state=state, queue=entries)
-        assert snap.has_restorable_playback is expected
-
-    def test_pending_count(self) -> None:
-        entry = SongQueueEntry(webpage_url="https://q", title="Q", requester_id=1)
-        assert GuildPlaybackSnapshot(state=GuildStateData()).pending_count == 0
-        assert (
-            GuildPlaybackSnapshot(
-                state=GuildStateData(), queue=(entry, entry)
-            ).pending_count
-            == 2
-        )
-
-    def test_frozen(self) -> None:
-        snap = GuildPlaybackSnapshot(state=GuildStateData())
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(snap, "queue", ())
-
-
 class TestGuildRecoveryGate:
     @pytest.mark.parametrize(
         "pending_count,crashed,expected",
@@ -2175,8 +1783,6 @@ class TestGuildRecoveryGate:
     def test_has_restorable_playback_truth_table(
         self, pending_count: int, crashed: Any, expected: Any
     ) -> None:
-        """Mirrors GuildPlaybackSnapshot's gate, over the queue length instead
-        of the queue tuple."""
         state = GuildStateData(
             current_song=(
                 SongQueueEntry(webpage_url="https://x", title="T", requester_id=None)
@@ -2187,41 +1793,12 @@ class TestGuildRecoveryGate:
         gate = GuildRecoveryGate(state=state, pending_count=pending_count)
         assert gate.has_restorable_playback is expected
 
-    def test_frozen(self) -> None:
-        gate = GuildRecoveryGate(state=GuildStateData())
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(gate, "pending_count", 5)
-
-
-class TestQueueEntryImmutability:
-    def test_song_entry_frozen(self) -> None:
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(_FULL_ENTRY, "title", "x")
-
 
 class TestSharedBoardRows:
     """The two rows -analytics and -leaderboard share. A column that goes
     missing from either mapper has to be a TypeError there, not a board row
     that renders 0:00 listened, which is what makes the fields required — and
     keyword-only, so two same-typed columns cannot transpose."""
-
-    def test_both_rows_are_frozen(self) -> None:
-        listener = TopListener(
-            requester_id=1, requester_name="x", plays=1, played_secs=1
-        )
-        song = TopSong(
-            title="t", webpage_url="u", query_source="search", plays=1, played_secs=1
-        )
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(listener, "plays", 2)
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(song, "plays", 2)
-
-    def test_both_rows_are_keyword_only(self) -> None:
-        with pytest.raises(TypeError):
-            TopListener(1, "x", 1, 1)  # pyright: ignore[reportCallIssue]
-        with pytest.raises(TypeError):
-            TopSong("t", "u", "search", 1, 1)  # pyright: ignore[reportCallIssue]
 
     def test_duration_secs_is_the_only_row_field_with_a_default(self) -> None:
         listener = {

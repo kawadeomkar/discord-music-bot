@@ -39,7 +39,7 @@ from src.guild_state import (
     LoudnessMode,
     NowPlayingData,
     SongQueueEntry,
-    parse_queue_entry,
+    read_queue_entry,
 )
 from src.redis_client import GuildRedisStore
 from src import config, musicplayer, redis_client, wire
@@ -65,6 +65,7 @@ from src.util import (
 from src.queue_item import NpCard, NpHostRef, QueueObject, SearchAsk
 from src.youtube import YTDL
 from tests.helpers import (
+    stored_state,
     ask_of,
     RESTART_ASK,
     described,
@@ -860,7 +861,7 @@ class TestQueueClearFlushesPlayedSongs:
 
         entry = SongQueueEntry.from_queue_object(tail)
         wire = entry.to_redis()
-        parsed = parse_queue_entry(wire)
+        parsed = read_queue_entry(wire)[0]
         assert parsed is not None
         rebuilt = music_player.queue._rehydrate(parsed)
 
@@ -915,7 +916,7 @@ class TestQueueClearFlushesPlayedSongs:
     async def test_one_malformed_entry_does_not_drop_the_whole_batch(
         self, music_player: MusicPlayer, mock_author: MagicMock
     ) -> None:
-        """parse_queue_entry coerces nothing and HistoryEntry raises rather than
+        """read_queue_entry coerces nothing and HistoryEntry raises rather than
         coercing, so one bad wire value used to abort the flush out of
         queue_clear() — AFTER clear() destroyed the mirror. The user got "Failed"
         on a queue that was cleared, and every play in the batch was lost."""
@@ -3455,7 +3456,7 @@ class TestReparkCrashedHead:
         assert await music_player.repark_crashed_head() is True
 
         assert music_player.store is not None
-        state = await music_player.store.get_guild_state()
+        state = await stored_state(music_player.store)
         assert state is not None
         assert state.has_crashed_song
         assert state.current_song is not None
@@ -3472,7 +3473,7 @@ class TestReparkCrashedHead:
         await music_player.repark_crashed_head()
 
         assert music_player.store is not None
-        state = await music_player.store.get_guild_state()
+        state = await stored_state(music_player.store)
         assert state is not None
         assert state.last_position_secs == pytest.approx(45)
         assert state.crashed_position_at(time.time()) == 45
@@ -3488,7 +3489,7 @@ class TestReparkCrashedHead:
         await music_player.repark_crashed_head()
 
         assert music_player.store is not None
-        state = await music_player.store.get_guild_state()
+        state = await stored_state(music_player.store)
         assert state is not None
         rolled_back = dataclasses.replace(state, last_position_secs=None)
         assert rolled_back.crashed_position_at(time.time()) == pytest.approx(45, abs=2)
@@ -3506,7 +3507,7 @@ class TestReparkCrashedHead:
         await music_player.repark_crashed_head()
 
         assert music_player.store is not None
-        state = await music_player.store.get_guild_state()
+        state = await stored_state(music_player.store)
         assert state is not None
         assert state.current_song is not None
         assert state.current_song.played_at == 1752530000.5
@@ -3523,7 +3524,7 @@ class TestReparkCrashedHead:
         assert await music_player.repark_crashed_head() is False
 
         assert music_player.store is not None
-        state = await music_player.store.get_guild_state()
+        state = await stored_state(music_player.store)
         assert state is not None
         assert not state.has_crashed_song
 
@@ -3544,7 +3545,7 @@ class TestReparkCrashedHead:
         assert await music_player.repark_crashed_head() is False
 
         assert music_player.store is not None
-        state = await music_player.store.get_guild_state()
+        state = await stored_state(music_player.store)
         assert state is not None
         assert not state.has_crashed_song
 
@@ -5659,16 +5660,13 @@ class TestStateRestore:
         before the snapshot absorbed now_playing/history)."""
         assert music_player.store is not None
         snapshot_spy = AsyncMock(wraps=music_player.store.get_playback_snapshot)
-        get_np_spy = AsyncMock(wraps=music_player.store.get_now_playing)
         get_history_spy = AsyncMock(wraps=music_player.store.get_history)
         with (
             patch.object(music_player.store, "get_playback_snapshot", snapshot_spy),
-            patch.object(music_player.store, "get_now_playing", get_np_spy),
             patch.object(music_player.store, "get_history", get_history_spy),
         ):
             await music_player._restore_state()
         snapshot_spy.assert_awaited_once()
-        get_np_spy.assert_not_awaited()
         get_history_spy.assert_not_awaited()
 
     async def test_restore_populates_history_from_snapshot(
@@ -12319,7 +12317,7 @@ class TestLoopAdditional:
             ok = await real_rebuild(*args, **kwargs)
             # Read here: the song "ends" at once under the driver, and song end
             # clears the parked song.
-            state = await store.get_guild_state()
+            state = await stored_state(store)
             assert state is not None and state.current_song is not None
             parked.append(state.current_song.webpage_url)
             return ok
@@ -14863,7 +14861,7 @@ class TestDisposePreviousNpCard:
     ) -> None:
         """The card's `dedicated` is the AUTHORIZATION, not a target — the only thing
         between deleting the bot's own card and deleting a user's command reply.
-        parse_queue_entry coerces nothing, so a wire "false" arrives as a truthy
+        read_queue_entry coerces nothing, so a wire "false" arrives as a truthy
         string; truthiness would read that as permission to delete."""
         music_player.bot.get_partial_messageable = MagicMock()
         song = self._song(
@@ -14956,7 +14954,7 @@ class TestDisposePreviousNpCard:
     async def test_a_non_integer_id_never_reaches_the_delete(
         self, music_player: MusicPlayer
     ) -> None:
-        """parse_queue_entry coerces nothing, so a corrupt entry can carry a
+        """read_queue_entry coerces nothing, so a corrupt entry can carry a
         non-id here. The guard is at the destructive call rather than in the
         parser — dropping the whole song over a cosmetic field would be worse."""
         music_player.bot.get_partial_messageable = MagicMock()
@@ -15483,7 +15481,7 @@ class TestRestartLoopStart:
 async def _parked_title(music_player: MusicPlayer) -> Optional[str]:
     """The title of the song Redis parks for a restart to re-queue, if any."""
     assert music_player.store is not None
-    state = await music_player.store.get_guild_state()
+    state = await stored_state(music_player.store)
     assert state is not None
     return state.current_song.title if state.current_song is not None else None
 

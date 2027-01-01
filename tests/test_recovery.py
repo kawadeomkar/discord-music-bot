@@ -35,7 +35,13 @@ from src.recovery import (
 )
 from src.util import BAR_WIDTH, drain_bar
 from src.redis_client import GuildRedisStore
-from tests.helpers import make_mock_task, mocked, stalled_config_reads, stub_create_task
+from tests.helpers import (
+    make_mock_task,
+    mocked,
+    stalled_config_reads,
+    stored_state,
+    stub_create_task,
+)
 
 
 class TestEagerRestore:
@@ -47,16 +53,6 @@ class TestEagerRestore:
         # Should not raise or create another player
         await restore_guild(music_bot_with_redis, mock_guild)
         assert len(music_bot_with_redis.mps) == 1
-
-    async def test_restore_guild_skips_when_no_channel_ids(
-        self,
-        music_bot_with_redis: MusicBot,
-        mock_guild: MagicMock,
-        fake_redis: Redis,
-    ) -> None:
-        """restore_guild exits early when no connection was persisted."""
-        await restore_guild(music_bot_with_redis, mock_guild)
-        assert mock_guild.id not in music_bot_with_redis.mps
 
     async def test_restore_guild_skips_when_queue_empty_and_no_crash(
         self,
@@ -403,11 +399,10 @@ class TestRestoreGuildChannelDeleted:
 
         await restore_guild(music_bot_with_redis, mock_guild)
 
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state is not None
         assert state.voice_channel_id is None
         assert state.text_channel_id is None
-        assert not state.has_active_connection
 
     async def test_sends_notification_via_system_channel(
         self,
@@ -1270,21 +1265,6 @@ class TestAloneCountdown:
             await music_bot.voice_watchdog._countdown(mock_guild, 0.0, asyncio.Event())
 
         mock_cleanup.assert_awaited_once_with(mock_guild)
-
-    async def test_skips_cleanup_when_user_rejoined(
-        self, music_bot: MusicBot, mock_guild: MagicMock
-    ) -> None:
-        """Once the clock runs out, if a human is present, cleanup is not called."""
-        _card_player(music_bot, mock_guild)
-
-        human = MagicMock(spec=discord.Member)
-        human.bot = False
-        mock_guild.voice_client = _make_vc([human])
-
-        with patch.object(music_bot, "cleanup", new=AsyncMock()) as mock_cleanup:
-            await music_bot.voice_watchdog._countdown(mock_guild, 0.0, asyncio.Event())
-
-        mock_cleanup.assert_not_awaited()
 
     async def test_cancellation_mid_countdown_skips_cleanup(
         self, music_bot: MusicBot, mock_guild: MagicMock

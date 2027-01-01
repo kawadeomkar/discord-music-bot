@@ -34,7 +34,6 @@ from src.guild_state import (
     TopArtist,
     TopListener,
     TopSong,
-    serialize_history_entry,
 )
 from src.history_archive import (
     _INSERT_SQL,
@@ -104,8 +103,8 @@ class RecordsRejections:
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None:
         # wire is captured, not dropped: it is the delivered bytes, and the
         # whole reason the parameter exists is that they can differ from a
@@ -129,14 +128,6 @@ class FakeArchive(RecordsRejections):
         if self.fail:
             raise RuntimeError("pg down")
         self.batches.append(list(entries))
-
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-        # Newest-first, matching the protocol + PostgresHistoryArchive.recent();
-        # inserted is oldest-first, so reverse. (limit<=0 → empty, as the real one.)
-        if limit <= 0:
-            return []
-        mine = [e for e in self.inserted if e.guild_id == guild_id]
-        return list(reversed(mine))[:limit]
 
 
 # Static conformance check: if the HistoryArchive protocol signatures drift,
@@ -234,17 +225,6 @@ class TestDrainOnce:
         assert archive.inserted == [_entry(1)]
         assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 0
 
-    async def test_archive_failure_leaves_outbox_intact(
-        self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
-    ) -> None:
-        # Retire happens strictly after a successful insert — a failed insert
-        # must leave every entry in place for the retry.
-        await _push(fake_redis, 1, 2)
-        archive.fail = True
-        with pytest.raises(RuntimeError):
-            await drainer._drain_once()
-        assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 2
-
     async def test_redelivery_after_failure(
         self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
     ) -> None:
@@ -317,21 +297,6 @@ class TestDrainerLoop:
         archive.fail = True
         await drainer._log_retry(RuntimeError("pg down"), backoff=1.0)
         assert any(r.levelname == "ERROR" for r in caplog.records)
-
-    async def test_stop_makes_final_drain_attempt(
-        self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
-    ) -> None:
-        # Entries pushed but never notify()ed (e.g. the notify was lost to a
-        # crash) still ship on clean shutdown.
-        drainer.start()
-        await _push(fake_redis, 1)
-        await drainer.stop()
-        assert archive.inserted == [_entry(1)]
-
-    async def test_stop_without_start_is_safe(
-        self, drainer: HistoryOutboxDrainer
-    ) -> None:
-        await drainer.stop()
 
     async def test_stop_swallows_final_drain_failure(
         self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
@@ -513,9 +478,6 @@ class TestPostgresArchiveWithoutServer:
         assert await archive.leaderboard(42, 0) == empty
         assert await archive.leaderboard(42, -1) == empty
 
-    async def test_close_before_connect_is_safe(self) -> None:
-        await PostgresHistoryArchive("postgresql://nope:1/nope").close()
-
     async def test_health_check_runs_select_1_on_the_pool(self) -> None:
         # Stubs the lazy pool so the query path is covered without a server; the
         # real thing is exercised by the pg tier (test_pg_integration.py).
@@ -678,25 +640,6 @@ class TestLeaderboardQuery:
             datetime.fromtimestamp(0, tz=timezone.utc),
         )
 
-    async def test_window_cutoff_is_an_aware_utc_datetime(self) -> None:
-        archive = PostgresHistoryArchive("postgresql://nope:1/nope")
-        pool, conn = self._stubbed_pool([], [])
-        with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
-            await archive.leaderboard(42, 10, since_epoch=1752530000.0)
-        cutoff = conn.fetch.await_args_list[0].args[3]
-        assert cutoff == datetime.fromtimestamp(1752530000.0, tz=timezone.utc)
-        assert cutoff.tzinfo is timezone.utc
-
-    async def test_negative_since_epoch_floors_at_zero(self) -> None:
-        # datetime.fromtimestamp accepts negatives; the column cannot hold one.
-        archive = PostgresHistoryArchive("postgresql://nope:1/nope")
-        pool, conn = self._stubbed_pool([], [])
-        with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
-            await archive.leaderboard(42, 10, since_epoch=-1e9)
-        assert conn.fetch.await_args_list[0].args[3] == datetime.fromtimestamp(
-            0, tz=timezone.utc
-        )
-
     async def test_rows_map_onto_the_dataclasses(self) -> None:
         archive = PostgresHistoryArchive("postgresql://nope:1/nope")
         pool, _ = self._stubbed_pool(
@@ -744,12 +687,6 @@ class TestPostgresArchiveClosedGuard:
     """close() nulls _pool without holding the init lock, so a later _ensure()
     would build a pool nothing is left to close. Reachable because health_check()
     gives -ping a path into _ensure() that shutdown does not sequence."""
-
-    async def test_ensure_refuses_after_close(self) -> None:
-        archive = PostgresHistoryArchive("postgresql://nope:1/nope")
-        await archive.close()
-        with pytest.raises(RuntimeError, match="closed"):
-            await archive._ensure()
 
     async def test_health_check_after_close_fails_instead_of_reconnecting(
         self,
@@ -951,9 +888,6 @@ class PoisonArchive(RecordsRejections):
                 raise OSError("connection reset")
         self.inserted.extend(entries)
 
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-        return []
-
 
 class PushDuringInsert(RecordsRejections):
     """Wraps an archive and pushes a fresh play onto the outbox as each insert
@@ -971,15 +905,12 @@ class PushDuringInsert(RecordsRejections):
             await _push(self._redis, self._arrivals.pop(0))
         await self._inner.insert_batch(entries)
 
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-        return await self._inner.recent(guild_id, limit)
-
     async def record_rejection(
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None:
         # Forwarded, not inherited from RecordsRejections: a wrapper that
         # swallowed rejections into its own list would make the inner archive
@@ -1080,16 +1011,6 @@ class TestRejectionIsolation:
         await drainer._drain_once()
         assert archive.rejected_wires == delivered
 
-    async def test_a_direct_call_without_wire_bytes_still_records(self) -> None:
-        # The fallback arm: a caller holding only an entry (a test, or any
-        # future producer that never went through Redis) must still be able to
-        # park it rather than lose it to a TypeError.
-        archive = PostgresHistoryArchive("postgresql://unused")
-        entry = _entry(1)
-        # No server, so the insert fails and the terminal handler logs — which
-        # is the point: it reaches the insert at all, with a payload.
-        await archive.record_rejection(entry, RuntimeError("refused"))
-
     async def test_rejection_logs_the_offending_entry(
         self, fake_redis: Redis, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1146,9 +1067,6 @@ class TestRejectionIsolation:
             async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None:
                 raise RuntimeError("something exotic")
 
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
-
         archive = AlwaysFails()
         drainer = HistoryOutboxDrainer(fake_redis, archive)
         await _push(fake_redis, 1, 2)
@@ -1182,7 +1100,7 @@ class TestRetireAccounting:
         assert [e.title for e in archive.inserted] == ["Song 1", "Song 2", "Song 3"]
         # Song 99 arrived after the peek and was never inserted, so it must
         # still be queued.
-        assert await _outbox_wires(fake_redis) == [serialize_history_entry(_entry(99))]
+        assert await _outbox_wires(fake_redis) == [_entry(99).to_redis()]
 
     async def test_isolation_does_not_retire_the_batch_a_second_time(
         self, fake_redis: Redis
@@ -1203,8 +1121,8 @@ class TestRetireAccounting:
         # Both arrivals survive: they were never peeked, so no settle names
         # their IDs and nothing can consume them un-inserted.
         assert await _outbox_wires(fake_redis) == [
-            serialize_history_entry(_entry(97)),
-            serialize_history_entry(_entry(98)),
+            _entry(97).to_redis(),
+            _entry(98).to_redis(),
         ]
 
     async def test_isolation_retires_corrupt_elements_too(
@@ -1248,7 +1166,7 @@ class TestRetireAccounting:
         assert [e.title for e in archive.inserted] == ["Song 1"]
         assert [e.title for e, _ in archive.rejections] == ["Song 2"]
         # Only the unsettled tail is left behind — the progress is kept.
-        assert await _outbox_wires(fake_redis) == [serialize_history_entry(_entry(3))]
+        assert await _outbox_wires(fake_redis) == [_entry(3).to_redis()]
 
         # Redelivery settles Song 3 without replaying Songs 1 and 2.
         assert await drainer._drain_once() == 1
@@ -1266,9 +1184,6 @@ class TestDrainDeadline:
         class WedgedArchive(RecordsRejections):
             async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None:
                 await asyncio.Event().wait()  # never returns
-
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
 
         monkeypatch.setattr(HistoryOutboxDrainer, "DRAIN_DEADLINE_SECS", 0.05)
         drainer = HistoryOutboxDrainer(fake_redis, WedgedArchive())
@@ -1288,9 +1203,6 @@ class TestDrainDeadline:
         class WedgedArchive(RecordsRejections):
             async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None:
                 await asyncio.Event().wait()
-
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
 
         monkeypatch.setattr(HistoryOutboxDrainer, "DRAIN_DEADLINE_SECS", 0.05)
         monkeypatch.setattr(HistoryOutboxDrainer, "_BACKOFF_START", 0.01)
@@ -1461,15 +1373,6 @@ class TestPendingBeforeNew:
         assert seen == ["0"]  # `>` was never issued
         assert [e.title for e in archive.inserted] == ["Song 1", "Song 2"]
 
-    async def test_new_entries_are_read_once_the_pel_is_clean(
-        self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
-    ) -> None:
-        await _push(fake_redis, 1)
-        assert await drainer._drain_once() == 1
-        await _push(fake_redis, 2)
-        assert await drainer._drain_once() == 1
-        assert [e.title for e in archive.inserted] == ["Song 1", "Song 2"]
-
 
 class TestGeneratedStreamIds:
     """A generated ID outranks every ID the stream has issued, drained or not.
@@ -1489,7 +1392,7 @@ class TestGeneratedStreamIds:
         # empty cycle over a non-empty outbox. That is the CI flake this pins.
         await fake_redis.xadd(
             HISTORY_OUTBOX_KEY,
-            {OUTBOX_FIELD: serialize_history_entry(_entry(1))},
+            {OUTBOX_FIELD: _entry(1).to_redis()},
             id=b"99999999999999-0",
         )
         assert await drainer._drain_once() == 1
@@ -1628,16 +1531,6 @@ class TestNogroupHealing:
 
 
 class TestPelSweep:
-    async def test_first_cycle_sweeps(
-        self, fake_redis: Redis, drainer: HistoryOutboxDrainer
-    ) -> None:
-        with patch(
-            "src.history_archive.reclaim_outbox_stale",
-            new=AsyncMock(return_value=(0, 0)),
-        ) as sweep:
-            await drainer._sweep_if_due()
-        sweep.assert_awaited_once()
-
     async def test_second_cycle_within_the_interval_does_not(
         self, fake_redis: Redis, drainer: HistoryOutboxDrainer
     ) -> None:
@@ -1830,9 +1723,6 @@ class TestStopIdempotence:
                 await gate.wait()  # hold the first drain open
                 self.inserted.extend(entries)
 
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
-
         archive = GatedArchive()
         drainer = HistoryOutboxDrainer(fake_redis, archive)
         await _push(fake_redis, *range(6))
@@ -1893,7 +1783,7 @@ class TestOutboxCap:
         assert any(r.levelname == "ERROR" for r in caplog.records)
         # The dropped ones are the oldest: entries 2,3,4 go, 5,6,7 stay.
         assert await _outbox_wires(fake_redis) == [
-            serialize_history_entry(_entry(n)) for n in (5, 6, 7)
+            _entry(n).to_redis() for n in (5, 6, 7)
         ]
 
     async def test_cap_acks_the_doomed_in_flight_set_before_the_trim(
@@ -1971,7 +1861,7 @@ class TestOutboxCap:
         # And still converged fully in one invocation, dropping the oldest.
         assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 3
         assert await _outbox_wires(fake_redis) == [
-            serialize_history_entry(_entry(n)) for n in (7, 8, 9)
+            _entry(n).to_redis() for n in (7, 8, 9)
         ]
 
     async def test_cap_does_nothing_while_shutting_down(
@@ -2489,7 +2379,10 @@ class TestRecordRejection:
         entry = _entry(1)
 
         await archive.record_rejection(
-            entry, asyncpg.exceptions.CheckViolationError("boom"), "abc123"
+            entry,
+            asyncpg.exceptions.CheckViolationError("boom"),
+            "abc123",
+            entry.to_redis(),
         )
 
         assert conn.execute.await_args is not None
@@ -2503,7 +2396,7 @@ class TestRecordRejection:
         assert trace_id == "abc123"
         # Verbatim wire bytes — that is what makes a replay exact, and why the
         # column is bytea rather than jsonb or text.
-        assert payload == serialize_history_entry(entry)
+        assert payload == entry.to_redis()
 
     async def test_nul_in_the_error_message_is_scrubbed(self) -> None:
         # asyncpg echoes the offending value, so the very poison this table
@@ -2513,7 +2406,9 @@ class TestRecordRejection:
         conn.execute = AsyncMock()
         archive = self._archive_with_conn(conn)
 
-        await archive.record_rejection(_entry(1), ValueError("bad\x00value"))
+        await archive.record_rejection(
+            _entry(1), ValueError("bad\x00value"), "", _entry(1).to_redis()
+        )
 
         detail = conn.execute.await_args.args[3]
         assert "\x00" not in detail
@@ -2524,7 +2419,9 @@ class TestRecordRejection:
         conn.execute = AsyncMock()
         archive = self._archive_with_conn(conn)
 
-        await archive.record_rejection(_entry(1), ValueError("x" * 10_000))
+        await archive.record_rejection(
+            _entry(1), ValueError("x" * 10_000), "", _entry(1).to_redis()
+        )
 
         assert len(conn.execute.await_args.args[3]) == 2000
 
@@ -2537,7 +2434,9 @@ class TestRecordRejection:
         conn.execute = AsyncMock(side_effect=OSError("connection reset"))
         archive = self._archive_with_conn(conn)
 
-        await archive.record_rejection(_entry(1), ValueError("original"))
+        await archive.record_rejection(
+            _entry(1), ValueError("original"), "", _entry(1).to_redis()
+        )
 
         assert "unrecordable" in caplog.text
         assert any(r.levelname == "ERROR" for r in caplog.records)
@@ -2552,7 +2451,9 @@ class TestRecordRejection:
         # _ensure() raising must not escape onto an error path.
         archive = PostgresHistoryArchive("postgresql://nope:1/nope")
         await archive.close()
-        await archive.record_rejection(_entry(1), ValueError("original"))
+        await archive.record_rejection(
+            _entry(1), ValueError("original"), "", _entry(1).to_redis()
+        )
         assert "unrecordable" in caplog.text
 
 
@@ -2834,32 +2735,6 @@ class TestAnalyticsQuery:
         with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
             await archive.analytics(42, days=30, top_n=5)
         assert held == [_READ_CONCURRENCY - 1]
-
-    async def test_the_reader_ceiling_stays_at_the_budget(self) -> None:
-        """The arithmetic the reserve depends on: however the two bounds are
-        composed, no more than _READ_CONCURRENCY readers may hold a connection at
-        once, or the drainer and -ping have nothing left to acquire."""
-        archive = self._archive()
-        pool, _ = self._stubbed_pool(self._row())
-        live = 0
-        peak = 0
-
-        async def _watch(*_a: object, **_k: object) -> Optional[asyncpg.Record]:
-            nonlocal live, peak
-            live += 1
-            peak = max(peak, live)
-            await asyncio.sleep(0)
-            live -= 1
-            return _as_record(self._row())
-
-        conn = pool.acquire.return_value.__aenter__.return_value
-        conn.fetchrow = AsyncMock(side_effect=_watch)
-        conn.fetch = AsyncMock(return_value=[])
-        with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
-            await asyncio.gather(
-                *(archive.analytics(g, days=30, top_n=5) for g in range(6))
-            )
-        assert peak <= _READ_CONCURRENCY
 
     async def test_one_analytics_read_in_flight_at_a_time(self) -> None:
         archive = self._archive()

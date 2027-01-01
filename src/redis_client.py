@@ -57,7 +57,6 @@ from src.guild_state import (
     StateField,
     parse_history_entry,
     read_queue_entry,
-    serialize_history_entry,
 )
 from src.util import get_logger
 
@@ -87,7 +86,7 @@ HISTORY_OUTBOX_GROUP = "drainers"
 # Two live drainers are safe: `>` hands them disjoint entries and `0` replays a
 # shared set that ON CONFLICT DO NOTHING collapses.
 HISTORY_OUTBOX_CONSUMER = "drainer"
-# The single stream field holding one serialize_history_entry blob, opaque to
+# The single stream field holding one HistoryEntry.to_redis() blob, opaque to
 # transport so every wire rule stays in guild_state.py.
 OUTBOX_FIELD = b"e"
 # 24h idle expiry. Never applied to the history key: that list is capped rather
@@ -807,15 +806,13 @@ def _guild_op(
 
 def _bot_op(
     default: Any = None,
-    default_factory: Optional[Callable[[], Any]] = None,
 ) -> Callable[
     [Callable[Concatenate[BotConfigStore, _P], Awaitable[_R]]],
     Callable[Concatenate[BotConfigStore, _P], Awaitable[_R]],
 ]:
     """_guild_op's contract for BotConfigStore: on any exception, log
-    `[bot:{application_id}] {method} failed: {e}` and return `default` (or
-    `default_factory()`). Typed to its class, so either decorator on the other
-    store is a pyright error."""
+    `[bot:{application_id}] {method} failed: {e}` and return `default`.
+    Typed to its class, so either decorator on the other store is a pyright error."""
 
     def decorator(
         func: Callable[Concatenate[BotConfigStore, _P], Awaitable[_R]],
@@ -828,7 +825,7 @@ def _bot_op(
                 return await func(self, *args, **kwargs)
             except Exception as e:
                 log.warning(f"[bot:{self.application_id}] {func.__name__} failed: {e}")
-                return default_factory() if default_factory is not None else default
+                return default
 
         return wrapper
 
@@ -1140,7 +1137,7 @@ class GuildRedisStore:
         playback loop must never die because Redis blinked. So the producer can
         never report a mis-shaped outbox, which is why ensure_outbox_group()
         aborts at STARTUP instead."""
-        wire = serialize_history_entry(entry)
+        wire = entry.to_redis()
         try:
             await self._push_history_pipeline(wire)
         except OutOfMemoryError:
@@ -1207,31 +1204,7 @@ class GuildRedisStore:
         raw = await self.redis.lrange(self.history_key(), 0, HISTORY_CACHE_LIMIT - 1)
         return [e for e in map(parse_history_entry, raw) if e is not None]
 
-    # Now-playing operations (writes happen inside pop_queue_and_start_song()/
-    # set_current_song_state(), atomically with the rest of the start state)
-
-    @_guild_op(default=None)
-    async def get_now_playing(self) -> Optional[NowPlayingData]:
-        """HGETALL the now_playing hash. None on miss or error alike: the only
-        caller restores a display embed, and "no embed" is right for both."""
-        # Bytes, not str: create_redis_pool() sets decode_responses=False, which
-        # redis-py's return type cannot express. from_redis() decodes, so a
-        # decoded pool breaks it at runtime.
-        raw = cast(dict[bytes, bytes], await self.redis.hgetall(self.now_playing_key()))
-        return NowPlayingData.from_redis(raw)
-
     # Playback position tracking
-
-    @_guild_op(default=None)
-    async def set_playback_start(self, epoch: float) -> None:
-        """Record that playback started at `epoch`, resetting pause accounting.
-        For unit tests and standalone use; loop() writes these fields via
-        pop_queue_and_start_song()."""
-        pipe = self.redis.pipeline()
-        pipe.hset(self.state_key(), StateField.PLAY_START_EPOCH, str(epoch))
-        pipe.hset(self.state_key(), StateField.TOTAL_PAUSE_SECONDS, "0")
-        pipe.hdel(self.state_key(), StateField.PAUSE_START_EPOCH)
-        await self._exec_with_state_ttl(pipe)
 
     @_guild_op(default=None)
     async def on_pause(self, epoch: float) -> None:
@@ -1288,21 +1261,14 @@ class GuildRedisStore:
     # State operations
 
     @_guild_op(default=None)
-    async def get_guild_state(self) -> Optional[GuildStateData]:
-        """HGETALL the state hash: zero-value GuildStateData when the hash is
-        missing, None when the read itself failed, so callers can tell "nothing
-        stored" from "Redis unavailable" (recovery.restore_guild). Pure read;
-        refresh_ttl() at the end of _restore_state() covers the recovery window."""
-        # Same decode_responses=False invariant as get_now_playing() above.
-        raw = cast(dict[bytes, bytes], await self.redis.hgetall(self.state_key()))
-        return GuildStateData.from_redis(raw, owner=f"[guild:{self.guild_id}]")
-
-    @_guild_op(default=None)
     async def get_recovery_gate(self) -> Optional[GuildRecoveryGate]:
         """State hash + pending-queue LENGTH in one pipeline, for
         recovery.restore_guild's connect/restorable gate. Transfers no queue
         contents: a -stopped guild keeps a possibly-long queue, and gating on
-        LLEN keeps it off the wire on every on_ready. None on read failure."""
+        LLEN keeps it off the wire on every on_ready. A zero-value state when the
+        hash is missing, None when the read itself failed, so the caller can tell
+        "nothing stored" from "Redis unavailable"."""
+        # from_redis decodes bytes: create_redis_pool() sets decode_responses=False.
         pipe = self.redis.pipeline()
         pipe.hgetall(self.state_key())
         pipe.llen(self.queue_key())
@@ -1319,7 +1285,7 @@ class GuildRedisStore:
         """The complete playback aggregate — state, queue, now-playing, history,
         config — in one pipeline, so a failure aborts the whole snapshot and
         the caller restores everything or nothing. Same error-vs-empty contract
-        as get_guild_state, except that a config key that is not a hash reads as
+        as get_recovery_gate, except that a config key that is not a hash reads as
         unset (_config_hash). Not MULTI: recovery holds the guild lock during
         the window that matters."""
         pipe = self.redis.pipeline()
@@ -1537,15 +1503,8 @@ class GuildRedisStore:
             self.state_key(),
             StateField.VOICE_CHANNEL_ID,
             StateField.TEXT_CHANNEL_ID,
-            *_TRANSIENT_SONG_FIELDS,
-            # HACK: last_author_id is dead schema still scrubbed on every disconnect.
-            # Only cleans hashes left by older builds (hence the bare literal). Safe
-            # to delete once no pre-migration hash can be live — one release, given
-            # the 24h TTL.
-            "last_author_id",
-            *_PLAYBACK_POSITION_FIELDS,
         )
-        pipe.delete(self.now_playing_key())
+        self._pipe_unpark(pipe)
         await pipe.execute()
 
     @_guild_op(default=None)

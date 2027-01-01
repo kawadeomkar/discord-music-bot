@@ -28,12 +28,13 @@ from src.guild_queue import (
     remove_matcher,
     split_remove_args,
 )
-from src.guild_state import SongQueueEntry, parse_queue_entry
+from src.guild_state import SongQueueEntry, read_queue_entry
 from src.redis_client import GUILD_TTL, GuildRedisStore
 from src.queue_item import QueueObject
 from src.sources import parse_input, played_id_of
 from tests.helpers import (
     full_entry,
+    stored_state,
     remove_by,
     queue_object,
     seed_queue,
@@ -1243,7 +1244,7 @@ async def _park(store: GuildRedisStore, n: int, requester: Any) -> None:
 
 
 async def _parked(store: GuildRedisStore) -> str | None:
-    state = await store.get_guild_state()
+    state = await stored_state(store)
     assert state is not None
     return state.current_song.title if state.current_song is not None else None
 
@@ -1567,7 +1568,7 @@ class TestShuffle:
         redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
         urls = {
             e.webpage_url
-            for e in (parse_queue_entry(i) for i in redis_items)
+            for e in (read_queue_entry(i)[0] for i in redis_items)
             if isinstance(e, SongQueueEntry)
         }
         assert "https://yt.com/v=99" not in urls
@@ -2649,7 +2650,7 @@ class TestRestoreEntries:
             requester_id=mock_author.id,
             search="ytsearch:mystery track",
         ).to_redis()
-        entry = parse_queue_entry(written)
+        entry = read_queue_entry(written)[0]
         assert isinstance(entry, SongQueueEntry)
         assert await gq.restore_entries([entry]) == 1
         item = gq.display_items()[0]
@@ -2695,7 +2696,7 @@ class TestARestoredEntryReSerializesToItself:
         reads back what the first pass wrote."""
         passes: list[bytes] = []
         for _ in range(2):
-            entry = parse_queue_entry(written)
+            entry = read_queue_entry(written)[0]
             assert entry is not None
             assert await gq.restore_entries([entry]) == 1
             written = _to_entry(gq.display_items()[-1]).to_redis()
@@ -3177,7 +3178,7 @@ class TestRequeueFrontSwap:
         assert outcome.removed == [second]
         assert calls == ["rebuild_queue"]
         stored = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert [parse_queue_entry(b).webpage_url for b in stored] == [  # pyright: ignore[reportOptionalMemberAccess]
+        assert [read_queue_entry(b)[0].webpage_url for b in stored] == [  # pyright: ignore[reportOptionalMemberAccess]
             item.webpage_url for item in [other, *pads]
         ]
 
@@ -3597,7 +3598,7 @@ class TestShuffleWithInFlightDequeue:
         assert sorted(id(i) for i in display[1:]) == sorted(id(i) for i in items[1:])
         redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
         assert len(redis_items) == 5
-        assert parse_queue_entry(redis_items[0]) == SongQueueEntry.from_queue_object(
+        assert read_queue_entry(redis_items[0])[0] == SongQueueEntry.from_queue_object(
             queue_object(in_flight)
         )
 
@@ -3608,7 +3609,7 @@ class TestShuffleWithInFlightDequeue:
         await store.pop_queue()
         await _assert_mirror_matches(gq, fake_redis, store)
         redis_after = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert [parse_queue_entry(r) for r in redis_after] == [
+        assert [read_queue_entry(r)[0] for r in redis_after] == [
             SongQueueEntry.from_queue_object(queue_object(i))
             for i in gq.display_items()
         ]
@@ -3927,7 +3928,7 @@ class TestRemoveWithInFlightDequeue:
         assert display == [in_flight, items[1], items[3], items[4]]
         assert gq.qsize() == 3
         redis_items = await fake_redis.lrange(store.queue_key(), 0, -1)
-        assert parse_queue_entry(redis_items[0]) == SongQueueEntry.from_queue_object(
+        assert read_queue_entry(redis_items[0])[0] == SongQueueEntry.from_queue_object(
             queue_object(in_flight)
         )
 

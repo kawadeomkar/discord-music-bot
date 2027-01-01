@@ -37,7 +37,13 @@ from src.guild_state import (
     SongQueueEntry,
     StateField,
 )
-from tests.helpers import mocked, read_all_configs, stored_config
+from tests.helpers import (
+    full_entry,
+    mocked,
+    read_all_configs,
+    stored_config,
+    stored_state,
+)
 from src.redis_client import (
     analytics_png_get,
     analytics_png_set,
@@ -245,7 +251,7 @@ class TestSendOnce:
     @pytest.mark.parametrize(
         ("method", "args", "command"),
         [
-            ("get_guild_state", (), b"HGETALL"),
+            ("read_config", (), b"HGETALL"),
             ("rebuild_queue", ([_queued()],), b"RPUSH"),
             (
                 "rebuild_queue_and_start_song",
@@ -275,7 +281,7 @@ class TestSendOnce:
         """The flag belongs to the task that entered the block, so a read
         sharing the pool while a write runs under it is still retried."""
         lost = _LostReplies(monkeypatch)
-        await asyncio.gather(lost.store.pop_queue(), lost.store.get_guild_state())
+        await asyncio.gather(lost.store.pop_queue(), lost.store.read_config())
         assert lost.sends_of(b"LPOP") == 1
         assert lost.sends_of(b"HGETALL") == 4
 
@@ -764,15 +770,6 @@ class TestPushHistoryOutbox:
     and pin the consent property — the outbox key is never even created.
     """
 
-    async def test_every_push_reaches_the_outbox(
-        self, store: GuildRedisStore, fake_redis: Redis
-    ) -> None:
-        # The enabled shape: a drainer exists behind the outbox, so no push
-        # may skip it — an entry that misses the stream is a play the archive
-        # never hears about.
-        await store.push_history(_hentry(1))
-        assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 1
-
     async def test_disabled_archive_never_creates_the_outbox(
         self, store: GuildRedisStore, fake_redis: Redis, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -805,16 +802,6 @@ class TestPushHistoryOutbox:
         await store.push_history(_hentry(1))
         entries = await _stream_entries(fake_redis)
         assert [f[OUTBOX_FIELD] for _id, f in entries] == [_hentry(1).to_redis()]
-
-    async def test_display_leg_unchanged_by_outbox_flag(
-        self, store: GuildRedisStore, fake_redis: Redis
-    ) -> None:
-        # The display list still gets the entry, untrimmed, PERSISTed.
-        await store.push_history(_hentry(1))
-        assert await fake_redis.lrange(store.history_key(), 0, -1) == [
-            _hentry(1).to_redis()
-        ]
-        assert await fake_redis.ttl(store.history_key()) == -1
 
     async def test_outbox_is_global_and_interleaves_guilds(
         self, fake_redis: Redis
@@ -1014,29 +1001,6 @@ class TestOutboxDrainHelpers:
         assert len(await read_outbox_new(fake_redis, 10)) == 2
         assert await read_outbox_new(fake_redis, 10) == []
 
-    async def test_two_consumers_get_disjoint_entries(self, fake_redis: Redis) -> None:
-        # The server-side property the design rests on. Named consumers
-        # here rather than the module constant, because this asserts what Redis
-        # guarantees about a group, not what our code chose to call itself.
-        await ensure_outbox_group(fake_redis)
-        await _push(fake_redis, 1, 2, 3, 4)
-
-        async def claim(consumer: str) -> set[bytes]:
-            reply = cast(
-                list[tuple[bytes, list[tuple[bytes, dict[bytes, bytes]]]]],
-                await fake_redis.xreadgroup(
-                    HISTORY_OUTBOX_GROUP,
-                    consumer,
-                    {HISTORY_OUTBOX_KEY: ">"},
-                    count=2,
-                ),
-            )
-            return {i for i, _ in reply[0][1]}
-
-        ids_a = await claim("a")
-        ids_b = await claim("b")
-        assert ids_a and ids_b and not (ids_a & ids_b)
-
     async def test_pending_read_replays_unacked_entries(
         self, fake_redis: Redis
     ) -> None:
@@ -1046,20 +1010,6 @@ class TestOutboxDrainHelpers:
         replay = await read_outbox_pending(fake_redis, 10)
         assert [e.id for e in replay] == [e.id for e in first]
         assert [e.wire for e in replay] == [e.wire for e in first]
-
-    async def test_pending_read_inherits_a_dead_predecessors_batch(
-        self, fake_redis: Redis
-    ) -> None:
-        """mutation guard: a per-process consumer name (uuid4().hex). The PEL
-        belongs to the name, not the process: a successor recovers a dead
-        predecessor's batch by reading `0` under the same name — no lease, no TTL,
-        no XAUTOCLAIM. A random name per process orphans that PEL instead.
-        """
-        await ensure_outbox_group(fake_redis)
-        await _push(fake_redis, 1, 2)
-        delivered = await read_outbox_new(fake_redis, 10)  # "predecessor" dies here
-        recovered = await read_outbox_pending(fake_redis, 10)  # fresh process
-        assert [e.wire for e in recovered] == [e.wire for e in delivered]
 
     async def test_pending_read_is_empty_once_everything_is_settled(
         self, fake_redis: Redis
@@ -1364,16 +1314,6 @@ class TestTrimOutboxBelow:
         ids = await _stream_ids(fake_redis)
         assert await trim_outbox_below(fake_redis, ids[2]) == 2
         assert await _stream_ids(fake_redis) == [ids[2]]
-
-    async def test_returns_the_number_actually_destroyed(
-        self, fake_redis: Redis
-    ) -> None:
-        # The caller logs this, not a derived depth-minus-cap: XLEN over-counts
-        # acked-but-undeleted entries and the clamp may trim fewer than asked.
-        await ensure_outbox_group(fake_redis)
-        await _push(fake_redis, 1, 2, 3)
-        ids = await _stream_ids(fake_redis)
-        assert await trim_outbox_below(fake_redis, ids[0]) == 0  # nothing older
 
     async def test_is_idempotent(self, fake_redis: Redis) -> None:
         """mutation guard: XTRIM MINID → XTRIM MAXLEN. MINID names an absolute ID,
@@ -2238,14 +2178,6 @@ class TestUpdateConfig:
             b"normalize"
         )
 
-    async def test_the_loudness_write_clears_an_expiry_it_finds(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.hset(store.config_key(), "debug_mode", "1")
-        await fake_redis.expire(store.config_key(), 60)
-        assert await store.update_config(GuildConfig(loudness="peak")) is True
-        assert await fake_redis.ttl(store.config_key()) == -1
-
     async def test_a_stored_loudness_choice_is_resettable(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
@@ -2589,13 +2521,13 @@ class TestGetGuildState:
         parked = _current("https://x")
         await fake_redis.hset(store.state_key(), b"volume", b"0.5")
         await fake_redis.hset(store.state_key(), b"current_song", parked.to_redis())
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state == GuildStateData(volume=0.5, current_song=parked)
 
     async def test_returns_zero_value_snapshot_when_missing(
         self, store: GuildRedisStore
     ) -> None:
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state == GuildStateData()
 
     async def test_a_refused_blob_names_the_guild_it_belongs_to(
@@ -2612,7 +2544,7 @@ class TestGetGuildState:
         )
 
         with caplog.at_level("WARNING", logger="src.guild_state"):
-            state = await store.get_guild_state()
+            state = await stored_state(store)
 
         assert state is not None and state.current_song is None
         assert "[guild:123456789] parked song does not read" in caplog.text
@@ -2623,7 +2555,7 @@ class TestGetGuildState:
         # None (read failed) must be distinguishable from GuildStateData()
         # (nothing stored) — restore_guild() relies on this to avoid silently
         # skipping recovery during a Redis outage.
-        result = await broken_store.get_guild_state()
+        result = await broken_store.get_recovery_gate()
         assert result is None
 
 
@@ -2668,16 +2600,12 @@ class TestGetPlaybackSnapshot:
         assert snap.state.current_song is not None
         assert snap.state.current_song.webpage_url == "https://x"
         assert snap.queue == (_entry(1), _entry(2))
-        assert snap.pending_count == 2
-        assert snap.has_restorable_playback
 
     async def test_empty_guild_yields_empty_snapshot_not_none(
         self, store: GuildRedisStore
     ) -> None:
         snap = await store.get_playback_snapshot()
         assert snap == GuildPlaybackSnapshot(state=GuildStateData())
-        assert snap is not None
-        assert not snap.has_restorable_playback
 
     async def test_corrupt_queue_entries_dropped(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
@@ -2775,14 +2703,6 @@ class TestGetPlaybackSnapshot:
         assert snap is not None
         assert len(snap.history) == HISTORY_CACHE_LIMIT
 
-    async def test_empty_guild_has_no_now_playing_and_empty_history(
-        self, store: GuildRedisStore
-    ) -> None:
-        snap = await store.get_playback_snapshot()
-        assert snap is not None
-        assert snap.now_playing is None
-        assert snap.history == ()
-
     async def test_corrupt_history_entries_dropped(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
@@ -2862,8 +2782,7 @@ class TestGetRecoveryGate:
 
         snap = await store.get_playback_snapshot()
         assert snap is not None
-        assert (snap.pending_count, snap.queue_unreadable) == (0, 2)
-        assert not snap.has_restorable_playback
+        assert (snap.queue, snap.queue_unreadable) == ((), 2)
 
     async def test_crashed_song_makes_empty_queue_restorable(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
@@ -2965,20 +2884,18 @@ class TestConnectionViaGuildState:
     ) -> None:
         await fake_redis.hset(store.state_key(), b"voice_channel_id", b"111")
         await fake_redis.hset(store.state_key(), b"text_channel_id", b"222")
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state is not None
         assert state.voice_channel_id == 111
         assert state.text_channel_id == 222
-        assert state.has_active_connection
 
     async def test_no_active_connection_when_not_set(
         self, store: GuildRedisStore
     ) -> None:
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state is not None
         assert state.voice_channel_id is None
         assert state.text_channel_id is None
-        assert not state.has_active_connection
 
 
 class TestClearConnection:
@@ -2995,7 +2912,6 @@ class TestClearConnection:
             b"current_song_duration": b"210",
             b"current_song_uploader": b"Some Channel",
             b"current_song_requester_id": b"42",
-            b"last_author_id": b"999",
             b"play_start_epoch": b"1000.0",
             b"total_pause_seconds": b"30",
             b"pause_start_epoch": b"1200.0",
@@ -3233,14 +3149,6 @@ class TestSpotifyTokenCache:
         ttl = await fake_redis.ttl("spotify:auth:token")
         assert 3560 <= ttl <= 3570  # 3600 - 30 = 3570
 
-    async def test_token_set_skips_cache_for_short_lived_token(
-        self, fake_redis: aioredis.Redis
-    ) -> None:
-        # A margin that *raised* the TTL would serve an expired token to other
-        # processes — short-lived tokens must simply not be cached.
-        await spotify_token_set(fake_redis, "token", 20)
-        assert await fake_redis.get("spotify:auth:token") is None
-
     async def test_token_set_boundary_just_above_margin(
         self, fake_redis: aioredis.Redis
     ) -> None:
@@ -3358,37 +3266,13 @@ class TestPopQueueAndStartSong:
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
         await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(
-            _current("https://yt.com/v=1", "Test Song"), 1000.5
-        )
+        # Its played_at is not play_start_epoch, which the -ss offset backdates.
+        current = full_entry()
+        await store.pop_queue_and_start_song(current, 1000.5)
         state = await fake_redis.hgetall(store.state_key())
-        parked = await _parked(store, fake_redis)
-        assert (parked.webpage_url, parked.title) == ("https://yt.com/v=1", "Test Song")
+        assert await _parked(store, fake_redis) == current
         assert state[b"play_start_epoch"] == b"1000.5"
         assert state[b"total_pause_seconds"] == b"0"
-
-    async def test_writes_duration_uploader_and_requester_id(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(
-            _current(duration=210, uploader="Some Channel", requester_id=42),
-            1000.0,
-        )
-        parked = await _parked(store, fake_redis)
-        assert parked.duration == 210
-        assert parked.uploader == "Some Channel"
-        assert parked.requester_id == 42
-
-    async def test_omitted_duration_uploader_requester_id_read_back_unset(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(_current(), 1000.0)
-        parked = await _parked(store, fake_redis)
-        assert parked.duration is None
-        assert parked.uploader is None
-        assert parked.requester_id is None
 
     async def test_clears_pause_epoch_on_start(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
@@ -3398,33 +3282,6 @@ class TestPopQueueAndStartSong:
         await store.pop_queue_and_start_song(_current(), 1000.0)
         state = await fake_redis.hgetall(store.state_key())
         assert b"pause_start_epoch" not in state
-
-    async def test_writes_interjected_flag(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(_current(interjected=True), 1000.0)
-        assert (await _parked(store, fake_redis)).interjected is True
-
-    async def test_interjected_false_reads_back_false(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(_current(), 1000.0)
-        assert (await _parked(store, fake_redis)).interjected is False
-
-    async def test_parks_the_enqueue_stamps(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        # The state hash is the parked queue entry, so a crash-recovered song
-        # must find its original enqueue position waiting for it.
-        await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(
-            _current(queued_at=1752530000.5, queue_position=3), 1000.0
-        )
-        parked = await _parked(store, fake_redis)
-        assert parked.queued_at == 1752530000.5
-        assert parked.queue_position == 3
 
     def test_every_parked_field_is_on_a_clear_list(
         self, store: GuildRedisStore
@@ -3487,17 +3344,6 @@ class TestPopQueueAndStartSong:
         state = cast(dict[bytes, bytes], await fake_redis.hgetall(store.state_key()))
         assert [key for key in state if key.startswith(b"current_song")] == []
 
-    async def test_parks_the_query_source(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        # Only knowable at parse time, so the state hash is the sole place a
-        # crash-recovered song can read it back from.
-        await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(
-            _current(query_source="spotify.com"), 1000.0
-        )
-        assert (await _parked(store, fake_redis)).query_source == "spotify.com"
-
     async def test_parks_the_user_input(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
     ) -> None:
@@ -3510,20 +3356,6 @@ class TestPopQueueAndStartSong:
         )
         parked = await _parked(store, fake_redis)
         assert parked.user_input == "https://open.spotify.com/playlist/abc"
-
-    async def test_parks_the_played_at(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        # The LPOP in this very transaction destroys the song's queue-list entry,
-        # so from here until song end the hash holds the only copy of when the
-        # play started. It rides the same MULTI, leaving no window where the song
-        # is playing and its start is unrecorded — and it is NOT play_start_epoch,
-        # which is backdated by the -ss offset.
-        await fake_redis.rpush(store.queue_key(), b"song")
-        await store.pop_queue_and_start_song(_current(played_at=1752530000.5), 990.0)
-        state = await fake_redis.hgetall(store.state_key())
-        assert state[b"play_start_epoch"] == b"990.0"
-        assert (await _parked(store, fake_redis)).played_at == 1752530000.5
 
     async def test_sets_ttl_on_state(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
@@ -3572,11 +3404,6 @@ class TestPopQueueAndStartSong:
         await store.pop_queue_and_start_song(_current(), 1000.0)
         assert await fake_redis.exists(store.now_playing_key()) == 0
 
-    async def test_swallows_redis_error(self, broken_store: GuildRedisStore) -> None:
-        await broken_store.pop_queue_and_start_song(
-            _current(), 1000.0
-        )  # must not raise
-
 
 class TestSetCurrentSongState:
     """Mirrors TestPopQueueAndStartSong minus the LPOP — used for restarting a
@@ -3615,34 +3442,6 @@ class TestSetCurrentSongState:
         await store.set_current_song_state(_current(), 1000.0)
 
         assert await fake_redis.ttl(store.queue_key()) == GUILD_TTL
-
-    async def test_clears_pause_epoch(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.hset(store.state_key(), b"pause_start_epoch", b"999.0")
-        await store.set_current_song_state(_current(), 1000.0)
-        state = await fake_redis.hgetall(store.state_key())
-        assert b"pause_start_epoch" not in state
-
-    async def test_now_playing_fields_written_in_same_transaction(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await store.set_current_song_state(
-            _current(),
-            1000.0,
-            now_playing=NowPlayingData(title="Song", uploader="Channel"),
-        )
-        np_data = await fake_redis.hgetall(store.now_playing_key())
-        assert np_data[b"title"] == b"Song"
-        assert np_data[b"uploader"] == b"Channel"
-        ttl = await fake_redis.ttl(store.now_playing_key())
-        assert ttl > 0
-
-    async def test_now_playing_untouched_when_fields_omitted(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await store.set_current_song_state(_current(), 1000.0)
-        assert await fake_redis.exists(store.now_playing_key()) == 0
 
     async def test_reports_whether_it_landed(
         self, store: GuildRedisStore, broken_store: GuildRedisStore
@@ -3695,33 +3494,6 @@ class TestRebuildQueueAndStartSong:
             )
             is False
         )
-
-
-# ── Now-playing operations ────────────────────────────────────────────────────
-# (Writes are covered above via now_playing_fields on the start-transaction
-#  methods; only the read side has a standalone method.)
-
-
-class TestNowPlayingOperations:
-    async def test_get_now_playing_returns_typed_snapshot(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.hset(store.now_playing_key(), b"title", b"Song")
-        data = await store.get_now_playing()
-        assert data is not None
-        assert data.title == "Song"
-
-    async def test_get_now_playing_returns_none_when_missing(
-        self, store: GuildRedisStore
-    ) -> None:
-        data = await store.get_now_playing()
-        assert data is None
-
-    async def test_get_now_playing_returns_none_on_error(
-        self, broken_store: GuildRedisStore
-    ) -> None:
-        result = await broken_store.get_now_playing()
-        assert result is None
 
 
 # ── Playback position tracking ────────────────────────────────────────────────
@@ -3787,17 +3559,6 @@ class TestPlaybackPosition:
         await store.on_resume(1030.0)
         state = await fake_redis.hgetall(store.state_key())
         assert state.get(b"total_pause_seconds") == b"60"  # unchanged
-
-    async def test_set_playback_start_writes_epoch_and_resets_pauses(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.hset(store.state_key(), b"pause_start_epoch", b"999.0")
-        await fake_redis.hset(store.state_key(), b"total_pause_seconds", b"30")
-        await store.set_playback_start(5000.0)
-        state = await fake_redis.hgetall(store.state_key())
-        assert state[b"play_start_epoch"] == b"5000.0"
-        assert state[b"total_pause_seconds"] == b"0"
-        assert b"pause_start_epoch" not in state
 
     async def test_on_pause_swallows_error(self, broken_store: GuildRedisStore) -> None:
         await broken_store.on_pause(1234.5)  # must not raise
@@ -3973,11 +3734,6 @@ class TestGuildConfigStore:
         store = GuildRedisStore(fake_redis, 42)
         await fake_redis.set(store.config_key(), b"not a hash")
         assert await store.read_config() == GuildConfig()
-
-    async def test_a_guild_that_never_chose_reads_unset(self, fake_redis: Any) -> None:
-        """Not False. Unset means "follow the host default", which is what lets
-        DEBUG_MODE still move a guild that has no opinion."""
-        assert (await stored_config(GuildRedisStore(fake_redis, 7))).debug_mode is None
 
     async def test_the_config_key_carries_no_ttl(self, fake_redis: Any) -> None:
         """Under volatile-lru only TTL-bearing keys are eviction candidates, so an

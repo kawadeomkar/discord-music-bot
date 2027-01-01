@@ -32,7 +32,6 @@ from src.guild_state import (
     WAIT_UNAVAILABLE,
     HistoryEntry,
     parse_history_entry,
-    serialize_history_entry,
 )
 from src.history_archive import (
     _POISON,
@@ -734,7 +733,10 @@ class TestRejectsTable:
     ) -> None:
         entry = _entry(1, title="rejected song")
         await archive.record_rejection(
-            entry, asyncpg.exceptions.CheckViolationError("guild_id > 0"), "tr-1"
+            entry,
+            asyncpg.exceptions.CheckViolationError("guild_id > 0"),
+            "tr-1",
+            entry.to_redis(),
         )
         conn = await asyncpg.connect(pg_dsn)
         try:
@@ -765,7 +767,7 @@ class TestRejectsTable:
             await archive.insert_batch([bad])
             raise AssertionError("expected the CHECK constraint to fire")
         except asyncpg.exceptions.CheckViolationError as e:
-            await archive.record_rejection(bad, e, "tr-2")
+            await archive.record_rejection(bad, e, "tr-2", bad.to_redis())
         conn = await asyncpg.connect(pg_dsn)
         try:
             assert (
@@ -1146,8 +1148,8 @@ class TestRejectionDedup:
     ) -> None:
         entry = _entry(1)
         error = asyncpg.exceptions.CheckViolationError("play_history_played_secs_valid")
-        await archive.record_rejection(entry, error, "trace-a")
-        await archive.record_rejection(entry, error, "trace-b")
+        await archive.record_rejection(entry, error, "trace-a", entry.to_redis())
+        await archive.record_rejection(entry, error, "trace-b", entry.to_redis())
         conn = await asyncpg.connect(pg_dsn)
         try:
             assert (
@@ -1170,13 +1172,15 @@ class TestRejectionDedup:
         # failures behind the first one reported.
         entry = _entry(1)
         check = asyncpg.exceptions.CheckViolationError("check")
-        await archive.record_rejection(entry, check, "t")
-        await archive.record_rejection(_entry(2), check, "t")  # other payload
+        await archive.record_rejection(entry, check, "t", entry.to_redis())
         await archive.record_rejection(
-            entry, asyncpg.exceptions.DataError("data"), "t"
+            _entry(2), check, "t", _entry(2).to_redis()
+        )  # other payload
+        await archive.record_rejection(
+            entry, asyncpg.exceptions.DataError("data"), "t", entry.to_redis()
         )  # other error class
         await archive.record_rejection(
-            _entry(1, guild_id=77), check, "t"
+            _entry(1, guild_id=77), check, "t", _entry(1, guild_id=77).to_redis()
         )  # other guild
         conn = await asyncpg.connect(pg_dsn)
         try:
@@ -1193,8 +1197,8 @@ class TestRejectionDedup:
         # jsonb refuse — which are the ones this table exists for.
         entry = _entry(1, title="bad\x00title")
         error = asyncpg.exceptions.DataError("nul")
-        await archive.record_rejection(entry, error, "t")
-        await archive.record_rejection(entry, error, "t")
+        await archive.record_rejection(entry, error, "t", entry.to_redis())
+        await archive.record_rejection(entry, error, "t", entry.to_redis())
         conn = await asyncpg.connect(pg_dsn)
         try:
             assert (
@@ -1278,9 +1282,7 @@ class TestBackfillAgainstARealArchive:
         # Legacy wire shape: guild_id=0 on the entry, real id only in the KEY.
         key = GUILD_HISTORY_KEY.format(guild_id=42)
         for n in range(5):
-            await fake_redis.lpush(
-                key, serialize_history_entry(replace(_entry(n), guild_id=0))
-            )
+            await fake_redis.lpush(key, replace(_entry(n), guild_id=0).to_redis())
 
         first = await backfill(fake_redis, archive)
         second = await backfill(fake_redis, archive)
@@ -1306,12 +1308,10 @@ class TestBackfillAgainstARealArchive:
 
         good = GUILD_HISTORY_KEY.format(guild_id=7)
         bad = GUILD_HISTORY_KEY.format(guild_id=8)
-        await fake_redis.lpush(good, serialize_history_entry(_entry(1, guild_id=7)))
+        await fake_redis.lpush(good, _entry(1, guild_id=7).to_redis())
         # guild_id=0 on the wire, so the KEY-derived id is what gets stamped —
         # which is the only route by which a poisoned id reaches the insert.
-        await fake_redis.lpush(
-            bad, serialize_history_entry(replace(_entry(2), guild_id=0))
-        )
+        await fake_redis.lpush(bad, replace(_entry(2), guild_id=0).to_redis())
 
         real_parse = bh._guild_id_from_key
 
