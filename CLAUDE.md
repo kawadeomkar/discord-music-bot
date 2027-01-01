@@ -73,10 +73,11 @@ start an enabled archive without it. Disabled (the default), no Postgres is need
 5. **Redis IO never raises out of `GuildRedisStore` or `BotConfigStore`.** Their methods
    are wrapped by `@_guild_op` / `@_bot_op` (log a warning, return the default), so the
    bot keeps working with Redis down or `store is None`. Never pass a **mutable**
-   `default=` — use `default_factory`. **The scope is the class, not the module**: the
-   outbox-stream helpers beside them deliberately DO raise, because the drainer's
-   backoff loop is their error handler. Which helpers, and why `push_history`'s XADD leg
-   sits on the swallowing side: `.claude/rules/state-and-recovery.md`.
+   `default=`; `_guild_op` takes a `default_factory` for one. **The scope is the class,
+   not the module**: the outbox-stream helpers beside them deliberately DO raise, because
+   the drainer's backoff loop is their error handler. Which helpers, and why
+   `push_history`'s XADD leg sits on the swallowing side:
+   `.claude/rules/state-and-recovery.md`.
 6. **Version pins move in lockstep.** Bump both halves in the same commit. `just pins`
    enforces twelve duplicated name/version pairs — it is a dep of `check` AND its own CI
    step, deliberately: Dependabot opens SEPARATE PRs that each move one half, and those
@@ -357,7 +358,6 @@ Every environment variable, its default and its bounds: `.claude/rules/config.md
 | youtube.py `yt_source` / `_first_video_entry` | TODOs | untyped `Exception("Could not find song")`; dead `download=True` param; no format validation on search results (the marker moved to `_first_video_entry` with the loop it describes) |
 | musicbot.py `__init__` | HACK | `getattr(bot, "redis")` hides the MusicBotApp dependency from the type checker |
 | main.py `on_ready` | FIXME | "Bot commands:" log line actually logs an intent flag |
-| redis_client.py `clear_connection` | HACK | dead `last_author_id` field still scrubbed; safe to delete after one release |
 
 ## Recipes for common changes
 

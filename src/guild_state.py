@@ -156,18 +156,6 @@ def parse_number_fields(
     return numbers
 
 
-def _identity_fields(source_id: str, collection_id: str) -> dict[str, str]:
-    """The identity keys to write, omitting each empty one. An unstamped entry
-    round-trips byte-identical this way, so an LREM keeps hitting entries queued
-    before the fields existed — see QueueEntryField.SOURCE_ID."""
-    fields: dict[str, str] = {}
-    if source_id:
-        fields[QueueEntryField.SOURCE_ID] = source_id
-    if collection_id:
-        fields[QueueEntryField.COLLECTION_ID] = collection_id
-    return fields
-
-
 def _parked_song(raw: dict[bytes, bytes], owner: str) -> SongQueueEntry | None:
     """The song that was playing, as its queue entry; None when none is parked
     (docs/ARCHITECTURE.md#the-parked-song). A blob that does not read is no
@@ -411,20 +399,9 @@ class GuildStateData:
     last_heartbeat_epoch: float | None = None
 
     @property
-    def has_active_connection(self) -> bool:
-        """True when the bot has a persisted voice + text channel pair."""
-        return self.voice_channel_id is not None and self.text_channel_id is not None
-
-    @property
     def has_crashed_song(self) -> bool:
         """True when a song was playing when the bot last stopped."""
         return self.current_song is not None
-
-    @property
-    def was_paused_at_crash(self) -> bool:
-        """True when a pause_start_epoch is recorded — persisted crash-time
-        state, distinct from the live vc.is_paused()."""
-        return self.pause_start_epoch is not None
 
     def crashed_position_at(self, now: float) -> int | None:
         """Playback position (seconds) at the last recorded heartbeat, or None
@@ -791,7 +768,12 @@ class SongQueueEntry:
             fields[QueueEntryField.RESOLVED_TERM] = self.resolved_term
             fields[QueueEntryField.RESOLVED_ISRC] = self.resolved_isrc
             fields[QueueEntryField.RESOLVED_SECS] = self.resolved_secs
-        fields.update(_identity_fields(self.source_id, self.collection_id))
+        # Each omitted while empty: an entry queued before they existed must keep
+        # the bytes already on the list, or its LREM misses.
+        if self.source_id:
+            fields[QueueEntryField.SOURCE_ID] = self.source_id
+        if self.collection_id:
+            fields[QueueEntryField.COLLECTION_ID] = self.collection_id
         return wire.dumps(fields)
 
 
@@ -849,17 +831,6 @@ def read_queue_entry(data: bytes | str) -> tuple[SongQueueEntry | None, str]:
     except Exception as e:
         return None, str(e)
     return entry, ""
-
-
-def parse_queue_entry(data: bytes | str) -> SongQueueEntry | None:
-    """read_queue_entry for a caller holding one entry: None with a warning
-    naming the shape it met, so the rest of the queue survives; it is dropped
-    from the snapshot, leaving the deque shorter than the Redis list until the
-    next mirror rebuild."""
-    entry, reason = read_queue_entry(data)
-    if entry is None:
-        log.warning(f"guild_state: corrupt queue entry dropped: {reason}")
-    return entry
 
 
 # ── guild:{id}:history list — wire format ────────────────────────────────────
@@ -1081,10 +1052,6 @@ class HistoryEntry:
         )
 
 
-def serialize_history_entry(entry: HistoryEntry) -> bytes:
-    return entry.to_redis()
-
-
 def parse_history_entry(data: bytes | str) -> HistoryEntry | None:
     """Deserialize one history-list entry; corrupt entries are dropped with a
     warning. Unknown keys are ignored and missing keys default, so mixed-build
@@ -1130,7 +1097,7 @@ class GuildPlaybackSnapshot:
 
     state: GuildStateData
     queue: tuple[SongQueueEntry, ...] = ()
-    # List entries parse_queue_entry could not read. They stay on the Redis list
+    # List entries read_queue_entry could not read. They stay on the Redis list
     # at their positions while `queue` skips them, so the restore marks the
     # mirror stale when this is non-zero.
     queue_unreadable: int = 0
@@ -1151,16 +1118,6 @@ class GuildPlaybackSnapshot:
             self.config.volume if self.config.volume is not None else self.state.volume
         )
 
-    @property
-    def pending_count(self) -> int:
-        return len(self.queue)
-
-    @property
-    def has_restorable_playback(self) -> bool:
-        """The restore_guild() gate: pending queue entries or a song mid-play at
-        crash time."""
-        return bool(self.queue) or self.state.has_crashed_song
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class GuildRecoveryGate:
@@ -1173,8 +1130,8 @@ class GuildRecoveryGate:
 
     @property
     def has_restorable_playback(self) -> bool:
-        """GuildPlaybackSnapshot.has_restorable_playback over the queue length.
-        LLEN counts entries parse_queue_entry cannot read, so a list of only
+        """Pending queue entries, or a song mid-play at crash time.
+        LLEN counts entries read_queue_entry cannot read, so a list of only
         those reconnects and restores nothing; that restore marks the mirror
         stale, and the next write rebuilds the list without them."""
         return self.pending_count > 0 or self.state.has_crashed_song

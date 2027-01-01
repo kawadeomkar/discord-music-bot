@@ -3850,8 +3850,8 @@ or missing `webpage_url`, `title` or `requester_id`, is dropped, which leaves th
 shorter than the Redis list until the next mirror rebuild. It logs nothing itself: a
 straggler collection is one unreadable entry per track, so `get_playback_snapshot`
 reports them once, naming the guild, the count and the distinct shapes it met, and
-`restore_entries` carries the count onto its own line. `parse_queue_entry` is the
-warn-per-entry wrapper the parked-song blob reads through, where there is only one.
+`restore_entries` carries the count onto its own line. The parked-song blob reads
+through it too, and `_parked_song` logs the one warning.
 
 `slots=True` is what keeps the merge cheap rather than free. By `sys.getsizeof` on this
 interpreter a 21-field `QueueObject` is **200 B**, against **344 B** for the same instance

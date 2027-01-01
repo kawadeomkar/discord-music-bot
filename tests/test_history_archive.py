@@ -34,7 +34,6 @@ from src.guild_state import (
     TopArtist,
     TopListener,
     TopSong,
-    serialize_history_entry,
 )
 from src.history_archive import (
     _INSERT_SQL,
@@ -104,8 +103,8 @@ class RecordsRejections:
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None:
         # wire is captured, not dropped: it is the delivered bytes, and the
         # whole reason the parameter exists is that they can differ from a
@@ -129,14 +128,6 @@ class FakeArchive(RecordsRejections):
         if self.fail:
             raise RuntimeError("pg down")
         self.batches.append(list(entries))
-
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-        # Newest-first, matching the protocol + PostgresHistoryArchive.recent();
-        # inserted is oldest-first, so reverse. (limit<=0 → empty, as the real one.)
-        if limit <= 0:
-            return []
-        mine = [e for e in self.inserted if e.guild_id == guild_id]
-        return list(reversed(mine))[:limit]
 
 
 # Static conformance check: if the HistoryArchive protocol signatures drift,
@@ -951,9 +942,6 @@ class PoisonArchive(RecordsRejections):
                 raise OSError("connection reset")
         self.inserted.extend(entries)
 
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-        return []
-
 
 class PushDuringInsert(RecordsRejections):
     """Wraps an archive and pushes a fresh play onto the outbox as each insert
@@ -971,15 +959,12 @@ class PushDuringInsert(RecordsRejections):
             await _push(self._redis, self._arrivals.pop(0))
         await self._inner.insert_batch(entries)
 
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-        return await self._inner.recent(guild_id, limit)
-
     async def record_rejection(
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None:
         # Forwarded, not inherited from RecordsRejections: a wrapper that
         # swallowed rejections into its own list would make the inner archive
@@ -1080,16 +1065,6 @@ class TestRejectionIsolation:
         await drainer._drain_once()
         assert archive.rejected_wires == delivered
 
-    async def test_a_direct_call_without_wire_bytes_still_records(self) -> None:
-        # The fallback arm: a caller holding only an entry (a test, or any
-        # future producer that never went through Redis) must still be able to
-        # park it rather than lose it to a TypeError.
-        archive = PostgresHistoryArchive("postgresql://unused")
-        entry = _entry(1)
-        # No server, so the insert fails and the terminal handler logs — which
-        # is the point: it reaches the insert at all, with a payload.
-        await archive.record_rejection(entry, RuntimeError("refused"))
-
     async def test_rejection_logs_the_offending_entry(
         self, fake_redis: Redis, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1146,9 +1121,6 @@ class TestRejectionIsolation:
             async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None:
                 raise RuntimeError("something exotic")
 
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
-
         archive = AlwaysFails()
         drainer = HistoryOutboxDrainer(fake_redis, archive)
         await _push(fake_redis, 1, 2)
@@ -1182,7 +1154,7 @@ class TestRetireAccounting:
         assert [e.title for e in archive.inserted] == ["Song 1", "Song 2", "Song 3"]
         # Song 99 arrived after the peek and was never inserted, so it must
         # still be queued.
-        assert await _outbox_wires(fake_redis) == [serialize_history_entry(_entry(99))]
+        assert await _outbox_wires(fake_redis) == [_entry(99).to_redis()]
 
     async def test_isolation_does_not_retire_the_batch_a_second_time(
         self, fake_redis: Redis
@@ -1203,8 +1175,8 @@ class TestRetireAccounting:
         # Both arrivals survive: they were never peeked, so no settle names
         # their IDs and nothing can consume them un-inserted.
         assert await _outbox_wires(fake_redis) == [
-            serialize_history_entry(_entry(97)),
-            serialize_history_entry(_entry(98)),
+            _entry(97).to_redis(),
+            _entry(98).to_redis(),
         ]
 
     async def test_isolation_retires_corrupt_elements_too(
@@ -1248,7 +1220,7 @@ class TestRetireAccounting:
         assert [e.title for e in archive.inserted] == ["Song 1"]
         assert [e.title for e, _ in archive.rejections] == ["Song 2"]
         # Only the unsettled tail is left behind — the progress is kept.
-        assert await _outbox_wires(fake_redis) == [serialize_history_entry(_entry(3))]
+        assert await _outbox_wires(fake_redis) == [_entry(3).to_redis()]
 
         # Redelivery settles Song 3 without replaying Songs 1 and 2.
         assert await drainer._drain_once() == 1
@@ -1266,9 +1238,6 @@ class TestDrainDeadline:
         class WedgedArchive(RecordsRejections):
             async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None:
                 await asyncio.Event().wait()  # never returns
-
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
 
         monkeypatch.setattr(HistoryOutboxDrainer, "DRAIN_DEADLINE_SECS", 0.05)
         drainer = HistoryOutboxDrainer(fake_redis, WedgedArchive())
@@ -1288,9 +1257,6 @@ class TestDrainDeadline:
         class WedgedArchive(RecordsRejections):
             async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None:
                 await asyncio.Event().wait()
-
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
 
         monkeypatch.setattr(HistoryOutboxDrainer, "DRAIN_DEADLINE_SECS", 0.05)
         monkeypatch.setattr(HistoryOutboxDrainer, "_BACKOFF_START", 0.01)
@@ -1489,7 +1455,7 @@ class TestGeneratedStreamIds:
         # empty cycle over a non-empty outbox. That is the CI flake this pins.
         await fake_redis.xadd(
             HISTORY_OUTBOX_KEY,
-            {OUTBOX_FIELD: serialize_history_entry(_entry(1))},
+            {OUTBOX_FIELD: _entry(1).to_redis()},
             id=b"99999999999999-0",
         )
         assert await drainer._drain_once() == 1
@@ -1830,9 +1796,6 @@ class TestStopIdempotence:
                 await gate.wait()  # hold the first drain open
                 self.inserted.extend(entries)
 
-            async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-                return []
-
         archive = GatedArchive()
         drainer = HistoryOutboxDrainer(fake_redis, archive)
         await _push(fake_redis, *range(6))
@@ -1893,7 +1856,7 @@ class TestOutboxCap:
         assert any(r.levelname == "ERROR" for r in caplog.records)
         # The dropped ones are the oldest: entries 2,3,4 go, 5,6,7 stay.
         assert await _outbox_wires(fake_redis) == [
-            serialize_history_entry(_entry(n)) for n in (5, 6, 7)
+            _entry(n).to_redis() for n in (5, 6, 7)
         ]
 
     async def test_cap_acks_the_doomed_in_flight_set_before_the_trim(
@@ -1971,7 +1934,7 @@ class TestOutboxCap:
         # And still converged fully in one invocation, dropping the oldest.
         assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 3
         assert await _outbox_wires(fake_redis) == [
-            serialize_history_entry(_entry(n)) for n in (7, 8, 9)
+            _entry(n).to_redis() for n in (7, 8, 9)
         ]
 
     async def test_cap_does_nothing_while_shutting_down(
@@ -2489,7 +2452,10 @@ class TestRecordRejection:
         entry = _entry(1)
 
         await archive.record_rejection(
-            entry, asyncpg.exceptions.CheckViolationError("boom"), "abc123"
+            entry,
+            asyncpg.exceptions.CheckViolationError("boom"),
+            "abc123",
+            entry.to_redis(),
         )
 
         assert conn.execute.await_args is not None
@@ -2503,7 +2469,7 @@ class TestRecordRejection:
         assert trace_id == "abc123"
         # Verbatim wire bytes — that is what makes a replay exact, and why the
         # column is bytea rather than jsonb or text.
-        assert payload == serialize_history_entry(entry)
+        assert payload == entry.to_redis()
 
     async def test_nul_in_the_error_message_is_scrubbed(self) -> None:
         # asyncpg echoes the offending value, so the very poison this table
@@ -2513,7 +2479,9 @@ class TestRecordRejection:
         conn.execute = AsyncMock()
         archive = self._archive_with_conn(conn)
 
-        await archive.record_rejection(_entry(1), ValueError("bad\x00value"))
+        await archive.record_rejection(
+            _entry(1), ValueError("bad\x00value"), "", _entry(1).to_redis()
+        )
 
         detail = conn.execute.await_args.args[3]
         assert "\x00" not in detail
@@ -2524,7 +2492,9 @@ class TestRecordRejection:
         conn.execute = AsyncMock()
         archive = self._archive_with_conn(conn)
 
-        await archive.record_rejection(_entry(1), ValueError("x" * 10_000))
+        await archive.record_rejection(
+            _entry(1), ValueError("x" * 10_000), "", _entry(1).to_redis()
+        )
 
         assert len(conn.execute.await_args.args[3]) == 2000
 
@@ -2537,7 +2507,9 @@ class TestRecordRejection:
         conn.execute = AsyncMock(side_effect=OSError("connection reset"))
         archive = self._archive_with_conn(conn)
 
-        await archive.record_rejection(_entry(1), ValueError("original"))
+        await archive.record_rejection(
+            _entry(1), ValueError("original"), "", _entry(1).to_redis()
+        )
 
         assert "unrecordable" in caplog.text
         assert any(r.levelname == "ERROR" for r in caplog.records)
@@ -2552,7 +2524,9 @@ class TestRecordRejection:
         # _ensure() raising must not escape onto an error path.
         archive = PostgresHistoryArchive("postgresql://nope:1/nope")
         await archive.close()
-        await archive.record_rejection(_entry(1), ValueError("original"))
+        await archive.record_rejection(
+            _entry(1), ValueError("original"), "", _entry(1).to_redis()
+        )
         assert "unrecordable" in caplog.text
 
 

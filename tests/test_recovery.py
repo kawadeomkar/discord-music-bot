@@ -35,7 +35,13 @@ from src.recovery import (
 )
 from src.util import BAR_WIDTH, drain_bar
 from src.redis_client import GuildRedisStore
-from tests.helpers import make_mock_task, mocked, stalled_config_reads, stub_create_task
+from tests.helpers import (
+    make_mock_task,
+    mocked,
+    stalled_config_reads,
+    stored_state,
+    stub_create_task,
+)
 
 
 class TestEagerRestore:
@@ -403,11 +409,10 @@ class TestRestoreGuildChannelDeleted:
 
         await restore_guild(music_bot_with_redis, mock_guild)
 
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state is not None
         assert state.voice_channel_id is None
         assert state.text_channel_id is None
-        assert not state.has_active_connection
 
     async def test_sends_notification_via_system_channel(
         self,

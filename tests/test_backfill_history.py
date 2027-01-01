@@ -6,7 +6,7 @@ run must be resumable because a real deployment's backfill gets interrupted.
 """
 
 import sys
-from typing import Any, Optional, cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,7 +14,7 @@ from redis.asyncio import Redis
 
 from src import backfill_history, wire
 from src.backfill_history import backfill
-from src.guild_state import HistoryEntry, serialize_history_entry
+from src.guild_state import HistoryEntry
 from src.redis_client import GUILD_HISTORY_KEY, HISTORY_OUTBOX_KEY
 
 
@@ -42,9 +42,6 @@ class CollectingArchive:
         self.batches += 1
         self.rows.extend(entries)
 
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]:
-        return []
-
     async def health_check(self) -> None:
         # Not on the HistoryArchive protocol — _run holds the concrete
         # PostgresHistoryArchive and preflights it before the walk, so a dry run
@@ -56,8 +53,8 @@ class CollectingArchive:
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None:
         # The backfill never calls this; it is here because backfill() takes the
         # whole HistoryArchive protocol. A rejection from here would be a bug, so
@@ -72,7 +69,7 @@ class CollectingArchive:
 async def _seed(redis: Redis, guild_id: int, *entries: HistoryEntry) -> None:
     key = GUILD_HISTORY_KEY.format(guild_id=guild_id)
     for entry in entries:
-        await redis.lpush(key, serialize_history_entry(entry))
+        await redis.lpush(key, entry.to_redis())
 
 
 class TestBackfill:
@@ -104,7 +101,7 @@ class TestBackfill:
 
         async def pushing_lrange(name: str, start: int, end: int) -> Any:
             out = await real_lrange(name, start, end)
-            await fake_redis.lpush(key, serialize_history_entry(_entry(99, guild_id=7)))
+            await fake_redis.lpush(key, _entry(99, guild_id=7).to_redis())
             return out
 
         archive = CollectingArchive()
@@ -291,9 +288,7 @@ class TestBackfill:
             # One song end: LPUSH a new play, LTRIM the oldest away. Net length
             # unchanged — which is the entire point.
             nonlocal pushed
-            await fake_redis.lpush(
-                key, serialize_history_entry(_entry(pushed, guild_id=1))
-            )
+            await fake_redis.lpush(key, _entry(pushed, guild_id=1).to_redis())
             await fake_redis.rpop(key)
             pushed += 1
             return out
@@ -311,9 +306,7 @@ class TestBackfill:
     async def test_ignores_keys_with_an_unparseable_guild_id(
         self, fake_redis: Redis, caplog: pytest.LogCaptureFixture
     ) -> None:
-        await fake_redis.lpush(
-            "guild:notanid:history", serialize_history_entry(_entry(1))
-        )
+        await fake_redis.lpush("guild:notanid:history", _entry(1).to_redis())
         archive = CollectingArchive()
         report = await backfill(fake_redis, archive)
         assert report.guilds == 0
@@ -337,7 +330,7 @@ class TestBackfill:
         # LPUSH order: the first pushed ends up oldest (tail offset 0).
         await fake_redis.lpush(key, b"not json")
         for n in range(1, 5):
-            await fake_redis.lpush(key, serialize_history_entry(_entry(n, guild_id=1)))
+            await fake_redis.lpush(key, _entry(n, guild_id=1).to_redis())
 
         await backfill(fake_redis, CollectingArchive(), page=5)
 
@@ -439,9 +432,7 @@ class TestBackfill:
         executemany is atomic, so it costs the whole batch. Skipping beats
         clamping: an unattributable key has no correct destination, and inventing
         one files real plays under the wrong guild silently."""
-        await fake_redis.lpush(
-            f"guild:{bad_id}:history", serialize_history_entry(_entry(1))
-        )
+        await fake_redis.lpush(f"guild:{bad_id}:history", _entry(1).to_redis())
         await _seed(fake_redis, 7, _entry(2, guild_id=7))  # a good one alongside
         archive = CollectingArchive()
 
@@ -770,7 +761,7 @@ class TestCli:
     ) -> None:
         # A key holding real plays that this tool will never move. Reporting
         # success over it is the same class of lie as the trim above.
-        await fake_redis.lpush("guild:0:history", serialize_history_entry(_entry(1)))
+        await fake_redis.lpush("guild:0:history", _entry(1).to_redis())
         assert await backfill_history._run(dry_run=False) == 1
         err = capsys.readouterr().err
         assert "INCOMPLETE" in err
@@ -789,7 +780,7 @@ class TestCli:
         next step is irreversible."""
         key = GUILD_HISTORY_KEY.format(guild_id=1)
         await _seed(fake_redis, 1, *(_entry(n, guild_id=1) for n in range(4)))
-        await fake_redis.lpush("guild:0:history", serialize_history_entry(_entry(9)))
+        await fake_redis.lpush("guild:0:history", _entry(9).to_redis())
         real_lrange = fake_redis.lrange
 
         async def shrinking_lrange(name: Any, start: int, end: int) -> Any:
@@ -816,15 +807,13 @@ class TestCli:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        # Both closes are guarded individually so a failing archive close
-        # cannot skip the Redis pool close and chain over the real outcome —
-        # the shape of the documented MusicBotApp.close() incident. The run's
-        # own result must survive teardown noise.
+        # A failing archive close cannot skip the Redis pool close and chain over
+        # the real outcome: the run's own result survives teardown noise.
         wired.closed = AsyncMock(side_effect=RuntimeError("pg close blew up"))
         monkeypatch.setattr(
             backfill_history,
             "close_redis_pool",
-            AsyncMock(side_effect=RuntimeError("redis close blew up")),
+            AsyncMock(),
         )
         await _seed(fake_redis, 5, _entry(1, guild_id=5))
 

@@ -67,7 +67,6 @@ from src.guild_state import (
     TopListener,
     TopSong,
     parse_history_entry,
-    serialize_history_entry,
 )
 from src.redis_client import (
     HISTORY_OUTBOX_KEY,
@@ -618,20 +617,16 @@ class ArchiveReader(Protocol):
 
 
 class HistoryArchive(Protocol):
-    """The write surface the drainer and the backfill tool program against.
-    recent() reads the durable record; -history does not use it (see
-    docs/ARCHITECTURE.md#history-read-path)."""
+    """The write surface the drainer and the backfill tool program against."""
 
     async def insert_batch(self, entries: Sequence[HistoryEntry]) -> None: ...
-
-    async def recent(self, guild_id: int, limit: int) -> list[HistoryEntry]: ...
 
     async def record_rejection(
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None: ...
 
 
@@ -819,8 +814,8 @@ class PostgresHistoryArchive:
         self,
         entry: HistoryEntry,
         error: BaseException,
-        trace_id: str = "",
-        wire: Optional[bytes] = None,
+        trace_id: str,
+        wire: bytes,
     ) -> None:
         """Park one refused play in play_history_rejected. Best-effort and
         terminal: never retries, a failed insert goes to the log. Reachable
@@ -830,9 +825,6 @@ class PostgresHistoryArchive:
         this parser would be lossy, and the dedup identity is an md5 of payload,
         so one entry seen by two builds would count as two failures."""
         detail = str(error).replace("\x00", "")[:_REJECT_DETAIL_MAX]
-        # serialize_history_entry cannot raise on a number: __post_init__ already
-        # clamped every one into the range the encoder accepts.
-        payload = wire if wire is not None else serialize_history_entry(entry)
         try:
             pool = await self._ensure()
             async with pool.acquire(timeout=_ACQUIRE_TIMEOUT_SECS) as conn:
@@ -842,12 +834,12 @@ class PostgresHistoryArchive:
                     type(error).__name__,
                     detail,
                     trace_id,
-                    payload,
+                    wire,
                 )
         except Exception as e:
             log.error(
                 f"play rejected AND unrecordable ({type(e).__name__}: {e}); "
-                f"payload={payload!r}"
+                f"payload={wire!r}"
             )
 
     async def stats(self) -> ArchiveStats:
@@ -1218,14 +1210,15 @@ class HistoryOutboxDrainer:
         rejected = 0
         trace_id = trace_id_of(trace.get_current_span())
         for item in batch:
-            entry = parse_history_entry(item.wire) if item.wire is not None else None
-            if entry is not None:
+            wire = item.wire
+            entry = parse_history_entry(wire) if wire is not None else None
+            if wire is not None and entry is not None:
                 try:
                     await self._archive.insert_batch([entry])
                 except _POISON as e:
-                    # item.wire, not the re-serialized entry — see
+                    # The delivered bytes, not the re-serialized entry — see
                     # record_rejection's docstring on mixed-version rollouts.
-                    await self._archive.record_rejection(entry, e, trace_id, item.wire)
+                    await self._archive.record_rejection(entry, e, trace_id, wire)
                     rejected += 1
                     log.error(
                         f"play_history refused a row ({type(e).__name__}) — the "

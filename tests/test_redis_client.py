@@ -37,7 +37,7 @@ from src.guild_state import (
     SongQueueEntry,
     StateField,
 )
-from tests.helpers import mocked, read_all_configs, stored_config
+from tests.helpers import mocked, read_all_configs, stored_config, stored_state
 from src.redis_client import (
     analytics_png_get,
     analytics_png_set,
@@ -245,7 +245,7 @@ class TestSendOnce:
     @pytest.mark.parametrize(
         ("method", "args", "command"),
         [
-            ("get_guild_state", (), b"HGETALL"),
+            ("read_config", (), b"HGETALL"),
             ("rebuild_queue", ([_queued()],), b"RPUSH"),
             (
                 "rebuild_queue_and_start_song",
@@ -275,7 +275,7 @@ class TestSendOnce:
         """The flag belongs to the task that entered the block, so a read
         sharing the pool while a write runs under it is still retried."""
         lost = _LostReplies(monkeypatch)
-        await asyncio.gather(lost.store.pop_queue(), lost.store.get_guild_state())
+        await asyncio.gather(lost.store.pop_queue(), lost.store.read_config())
         assert lost.sends_of(b"LPOP") == 1
         assert lost.sends_of(b"HGETALL") == 4
 
@@ -2589,13 +2589,13 @@ class TestGetGuildState:
         parked = _current("https://x")
         await fake_redis.hset(store.state_key(), b"volume", b"0.5")
         await fake_redis.hset(store.state_key(), b"current_song", parked.to_redis())
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state == GuildStateData(volume=0.5, current_song=parked)
 
     async def test_returns_zero_value_snapshot_when_missing(
         self, store: GuildRedisStore
     ) -> None:
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state == GuildStateData()
 
     async def test_a_refused_blob_names_the_guild_it_belongs_to(
@@ -2612,7 +2612,7 @@ class TestGetGuildState:
         )
 
         with caplog.at_level("WARNING", logger="src.guild_state"):
-            state = await store.get_guild_state()
+            state = await stored_state(store)
 
         assert state is not None and state.current_song is None
         assert "[guild:123456789] parked song does not read" in caplog.text
@@ -2623,7 +2623,7 @@ class TestGetGuildState:
         # None (read failed) must be distinguishable from GuildStateData()
         # (nothing stored) — restore_guild() relies on this to avoid silently
         # skipping recovery during a Redis outage.
-        result = await broken_store.get_guild_state()
+        result = await broken_store.get_recovery_gate()
         assert result is None
 
 
@@ -2668,16 +2668,12 @@ class TestGetPlaybackSnapshot:
         assert snap.state.current_song is not None
         assert snap.state.current_song.webpage_url == "https://x"
         assert snap.queue == (_entry(1), _entry(2))
-        assert snap.pending_count == 2
-        assert snap.has_restorable_playback
 
     async def test_empty_guild_yields_empty_snapshot_not_none(
         self, store: GuildRedisStore
     ) -> None:
         snap = await store.get_playback_snapshot()
         assert snap == GuildPlaybackSnapshot(state=GuildStateData())
-        assert snap is not None
-        assert not snap.has_restorable_playback
 
     async def test_corrupt_queue_entries_dropped(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
@@ -2862,8 +2858,7 @@ class TestGetRecoveryGate:
 
         snap = await store.get_playback_snapshot()
         assert snap is not None
-        assert (snap.pending_count, snap.queue_unreadable) == (0, 2)
-        assert not snap.has_restorable_playback
+        assert (snap.queue, snap.queue_unreadable) == ((), 2)
 
     async def test_crashed_song_makes_empty_queue_restorable(
         self, store: GuildRedisStore, fake_redis: aioredis.Redis
@@ -2965,20 +2960,18 @@ class TestConnectionViaGuildState:
     ) -> None:
         await fake_redis.hset(store.state_key(), b"voice_channel_id", b"111")
         await fake_redis.hset(store.state_key(), b"text_channel_id", b"222")
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state is not None
         assert state.voice_channel_id == 111
         assert state.text_channel_id == 222
-        assert state.has_active_connection
 
     async def test_no_active_connection_when_not_set(
         self, store: GuildRedisStore
     ) -> None:
-        state = await store.get_guild_state()
+        state = await stored_state(store)
         assert state is not None
         assert state.voice_channel_id is None
         assert state.text_channel_id is None
-        assert not state.has_active_connection
 
 
 class TestClearConnection:
@@ -2995,7 +2988,6 @@ class TestClearConnection:
             b"current_song_duration": b"210",
             b"current_song_uploader": b"Some Channel",
             b"current_song_requester_id": b"42",
-            b"last_author_id": b"999",
             b"play_start_epoch": b"1000.0",
             b"total_pause_seconds": b"30",
             b"pause_start_epoch": b"1200.0",
@@ -3697,33 +3689,6 @@ class TestRebuildQueueAndStartSong:
         )
 
 
-# ── Now-playing operations ────────────────────────────────────────────────────
-# (Writes are covered above via now_playing_fields on the start-transaction
-#  methods; only the read side has a standalone method.)
-
-
-class TestNowPlayingOperations:
-    async def test_get_now_playing_returns_typed_snapshot(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.hset(store.now_playing_key(), b"title", b"Song")
-        data = await store.get_now_playing()
-        assert data is not None
-        assert data.title == "Song"
-
-    async def test_get_now_playing_returns_none_when_missing(
-        self, store: GuildRedisStore
-    ) -> None:
-        data = await store.get_now_playing()
-        assert data is None
-
-    async def test_get_now_playing_returns_none_on_error(
-        self, broken_store: GuildRedisStore
-    ) -> None:
-        result = await broken_store.get_now_playing()
-        assert result is None
-
-
 # ── Playback position tracking ────────────────────────────────────────────────
 
 
@@ -3787,17 +3752,6 @@ class TestPlaybackPosition:
         await store.on_resume(1030.0)
         state = await fake_redis.hgetall(store.state_key())
         assert state.get(b"total_pause_seconds") == b"60"  # unchanged
-
-    async def test_set_playback_start_writes_epoch_and_resets_pauses(
-        self, store: GuildRedisStore, fake_redis: aioredis.Redis
-    ) -> None:
-        await fake_redis.hset(store.state_key(), b"pause_start_epoch", b"999.0")
-        await fake_redis.hset(store.state_key(), b"total_pause_seconds", b"30")
-        await store.set_playback_start(5000.0)
-        state = await fake_redis.hgetall(store.state_key())
-        assert state[b"play_start_epoch"] == b"5000.0"
-        assert state[b"total_pause_seconds"] == b"0"
-        assert b"pause_start_epoch" not in state
 
     async def test_on_pause_swallows_error(self, broken_store: GuildRedisStore) -> None:
         await broken_store.on_pause(1234.5)  # must not raise

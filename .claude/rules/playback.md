@@ -490,7 +490,7 @@ the formatter a new type. See `docs/ARCHITECTURE.md#queue-rows`.
 
 **Add a queue-entry field**: `QueueEntryField` constant → `SongQueueEntry` field with
 default → `from_queue_object`/`from_song`/`from_crashed_state` as applicable →
-`to_redis` table → `parse_queue_entry` with `.get(..., default)` (old wire entries must
+`to_redis` table → `read_queue_entry` with `.get(..., default)` (old wire entries must
 parse) → `QueueObject` + `GuildQueue._rehydrate` → **a read-only property on `YTDL`
 returning `self.queued.<field>`, if a playing song reads it**. A playing song HOLDS the
 entry it was built from (`YTDL.queued`), so the field crosses into playback with no
