@@ -76,7 +76,7 @@ _SPOTIFY_ID_RE = re.compile(r"[A-Za-z0-9]+")
 
 
 def timestamp_warning(
-    source: Union[SpotifySource, YTSource, SoundcloudSource],
+    source: ParsedSource,
 ) -> Optional[str]:
     """One line naming a `t=` value that did not parse, or None. Text rather
     than an embed: this module stays free of discord. Stated because something
@@ -162,7 +162,6 @@ def is_mix(list_id: str) -> bool:
 class SpotifySource:
     type: SourceType
     id: str
-    process: bool = True
     stype: URLSource = URLSource.SPOTIFY
 
     @property
@@ -193,7 +192,6 @@ class YTSource:
     url: Optional[str] = None
     ytsearch: Optional[str] = None
     ts: Optional[int] = None
-    process: Optional[bool] = None
     stype: URLSource = URLSource.YOUTUBE
     type: SourceType = SourceType.TRACK
     collection_id: str = ""
@@ -227,7 +225,6 @@ class SoundcloudSource:
     # `-play --timestamp` is how a SoundCloud track gets a start offset today.
     url: str
     ts: Optional[int] = None
-    process: bool = False
     stype: URLSource = URLSource.SOUNDCLOUD
     # `user/slug`, or `user/sets/slug` for a set, which queues only its first
     # track. Stored rather than derived: a split and up to three regexes, and
@@ -278,7 +275,7 @@ def played_id_of(webpage_url: str) -> str:
 
 
 def query_source_of(
-    source: Union[SpotifySource, YTSource, SoundcloudSource],
+    source: ParsedSource,
 ) -> str:
     """The query-source token for a parsed input. YTSource carries its own; the
     other two are consumed at resolve time, so their token is a constant."""
@@ -295,7 +292,7 @@ CollectionNoun = Literal["playlist", "album"]
 
 
 def collection_noun(
-    source: Union[SpotifySource, YTSource, SoundcloudSource],
+    source: ParsedSource,
 ) -> CollectionNoun:
     """What the replies call a collection: a Spotify album is the one that is not
     a playlist."""
@@ -388,7 +385,7 @@ def is_link(text: str) -> bool:
     return _LINK_RE.match(text) is not None
 
 
-def parse_url(url: str) -> Union[SpotifySource, YTSource, SoundcloudSource]:
+def parse_url(url: str) -> ParsedSource:
     """Parse one token into a source dataclass. Raises ValueError when the token
     is not a link, which parse_input answers with a search, and
     UnsupportedSpotifyLinkError for a Spotify link that is not a track or
@@ -396,9 +393,7 @@ def parse_url(url: str) -> Union[SpotifySource, YTSource, SoundcloudSource]:
     return _parse_link(url, decode_nested=True)
 
 
-def _parse_link(
-    token: str, *, decode_nested: bool
-) -> Union[SpotifySource, YTSource, SoundcloudSource]:
+def _parse_link(token: str, *, decode_nested: bool) -> ParsedSource:
     if len(token) > LINK_MAX_CHARS:
         raise ValueError("Too long to be a link")
     link = unwrap(token)
@@ -439,14 +434,13 @@ def _parse_link(
     if host in SPOTIFY_HOSTS:
         return _spotify_source(*_spotify_path(parts.path))
     if host == "soundcloud.com":
-        return SoundcloudSource(url=link, process=True)
+        return SoundcloudSource(url=link)
     # A host that is not special-cased goes to yt-dlp, which rejects an
     # unsupported site itself (YTDL.yt_source). Routed like a bare YouTube watch
     # URL, queueing one song; the host is what the archive records. A YouTube or
     # SoundCloud host routed here still names that service's item.
     return YTSource(
         url=link,
-        process=True,
         stype=URLSource.OTHER,
         source_id=(
             _youtube_video_id(host, parts.path, args)
@@ -584,7 +578,6 @@ def _youtube_source(
         return YTSource(
             url=link,
             ts=ts,
-            process=False,
             source_id=source_id,
             bad_timestamp=bad_timestamp,
             query_source=QUERY_SOURCE_YOUTUBE,
@@ -593,7 +586,6 @@ def _youtube_source(
     return YTSource(
         url=link,
         ts=ts,
-        process=False,
         type=SourceType.PLAYLIST,
         collection_id=collection_id,
         index=_playlist_index(raw_index) if raw_index is not None else None,
@@ -653,7 +645,7 @@ def _spotify_source(kind: str, spotify_id: str) -> SpotifySource:
             "again from Spotify."
         )
     log.info(f"Spotify source ID: {spotify_id}")
-    return SpotifySource(type=spotify_type, id=spotify_id, process=True)
+    return SpotifySource(type=spotify_type, id=spotify_id)
 
 
 def unquote_argument(text: str) -> str:
@@ -672,7 +664,7 @@ def unquote_argument(text: str) -> str:
     return text
 
 
-def parse_input(user_input: str) -> Union[SpotifySource, YTSource, SoundcloudSource]:
+def parse_input(user_input: str) -> ParsedSource:
     """Entry point for command input. What is one token once Discord's wrappers
     are off goes to parse_url (a masked link's text can hold spaces, a link
     cannot); anything else, or a token parse_url does not read as a link, is a
@@ -687,7 +679,6 @@ def parse_input(user_input: str) -> Union[SpotifySource, YTSource, SoundcloudSou
             pass
     return YTSource(
         ytsearch=f"ytsearch:{text}",
-        process=True,
         stype=URLSource.SEARCH,
         query_source=QUERY_SOURCE_SEARCH,
     )

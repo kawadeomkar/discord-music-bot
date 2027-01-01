@@ -2592,7 +2592,7 @@ _WORKER_ENTRIES: dict[str, tuple[str, ...]] = {
     "src/youtube.py": ("_ytdlp_extract", "warm_worker"),
     "src/analytics_render.py": ("render_dashboard",),
     "src/chart_pool.py": ("_warm_worker",),
-    "src/ytdlp_pool.py": ("_warmup_noop", "_worker_init"),
+    "src/ytdlp_pool.py": ("_worker_init",),
 }
 
 

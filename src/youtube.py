@@ -8,7 +8,7 @@ import re
 import signal
 import time
 import unicodedata
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
 from enum import Enum
@@ -660,15 +660,10 @@ def _slim_info(info: Any) -> Optional[YTDLExtractResult]:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExtractRequest:
-    """One yt-dlp extraction as a single picklable payload. kw_only because
-    `download` and `process` are both bool and a positional pair could
-    transpose silently."""
+    """One yt-dlp extraction as a single picklable payload."""
 
     url: str
     opts: Any
-    download: bool = False
-    # True at every call site: process=False does no format selection.
-    process: bool = True
     # `url` is a music.youtube.com search page, read through _music_search
     # rather than extract_info.
     music_search: bool = False
@@ -677,7 +672,6 @@ class ExtractRequest:
 def _ytdlp_extract(req: ExtractRequest) -> Optional[YTDLExtractResult]:
     """Extraction worker run in the process pool. Top-level so it is picklable."""
     url, opts = req.url, req.opts
-    download, process = req.download, req.process
     capture_player_loudness()
     _PLAYER_LOUDNESS.clear()
     # YoutubeDL.__init__ keeps the params dict by reference and writes into it;
@@ -686,7 +680,8 @@ def _ytdlp_extract(req: ExtractRequest) -> Optional[YTDLExtractResult]:
         ydl = youtube_dl.YoutubeDL(copy.copy(opts))
         if req.music_search:
             return _music_search(ydl, url)
-        result = ydl.extract_info(url, download=download, process=process)
+        # process=False does no format selection.
+        result = ydl.extract_info(url, download=False, process=True)
     except YoutubeDLError as e:
         # `from e`: the stdlib stringifies the chain into the parent's __cause__.
         raise _classify_ytdlp_error(e) from e
@@ -1011,9 +1006,6 @@ _YTDL_FLAT_SEARCH_OPTS = {
     "default_search": "auto",
 }
 
-# Legacy alias kept so any external callers that imported YTDL_OPTS still work.
-YTDL_OPTS = _YTDL_STREAM_OPTS
-
 # Search-query → identity cache lifetime, and the age past which a hit is still
 # served but revalidated behind the reply. Entries are ~200 bytes and TTL'd, so
 # eviction-safe; ranking drift is what the revalidation handles.
@@ -1159,8 +1151,6 @@ def _warn_unknown_opus_itag(data: YTDLVideoMetadata) -> None:
         # _STREAM_CACHE_FIELDS expects for the stream TTL after a deploy.
         return
     if not str(data.get("acodec") or "").startswith("opus"):
-        return
-    if _passthrough_codec(data, filtered=False) is not None:
         return
     if len(_UNKNOWN_OPUS_ITAG_WARNED) < _MAX_UNKNOWN_OPUS_ITAGS:
         _UNKNOWN_OPUS_ITAG_WARNED.add(format_id)
@@ -2275,36 +2265,6 @@ def _flat_entry_fields(entry: YTDLEntry) -> Optional[SourceIdentity]:
     )
 
 
-def _queue_object_from_flat_entry(
-    entry: YTDLEntry,
-    requester: Union[discord.User, discord.Member],
-    *,
-    query_source: str,
-    queued_at: float,
-    queue_position: int,
-    user_input: Optional[str],
-    source_id: str,
-    collection_id: str,
-    ts: Optional[int] = None,
-) -> Optional[QueueObject]:
-    """Build a QueueObject from a flat search entry, or None when the entry cannot be
-    queued as a plain song."""
-    identity = _flat_entry_fields(entry)
-    if identity is None:
-        return None
-    return _queue_object_from_identity(
-        identity,
-        requester,
-        query_source=query_source,
-        queued_at=queued_at,
-        queue_position=queue_position,
-        user_input=user_input,
-        source_id=source_id,
-        collection_id=collection_id,
-        ts=ts,
-    )
-
-
 def _queue_object_from_identity(
     identity: SourceIdentity,
     requester: Union[discord.User, discord.Member],
@@ -2316,9 +2276,10 @@ def _queue_object_from_identity(
     source_id: str,
     collection_id: str,
     ts: Optional[int] = None,
+    resolved_from: Optional[SearchAsk] = None,
 ) -> QueueObject:
-    """The one place a resolved identity becomes a queue entry — shared by the flat
-    path, the full path and a source-cache hit, so all three build the same object.
+    """The one place a resolved identity becomes a queue entry, whichever path
+    resolved it.
 
     The ids are keyword-only with NO default, here and in every stamping helper: a
     cache entry is shared across asks, so they can only come from the caller's own
@@ -2337,6 +2298,7 @@ def _queue_object_from_identity(
         queue_position=queue_position,
         source_id=source_id,
         collection_id=collection_id,
+        resolved_from=resolved_from,
     )
 
 
@@ -2356,22 +2318,15 @@ def _inflight_key(cache_key: str, profile: str) -> str:
     return f"{cache_key}|{profile}"
 
 
-def _held(
-    slot: Optional[contextlib.AbstractAsyncContextManager[Any]],
-) -> contextlib.AbstractAsyncContextManager[Any]:
-    """`slot` as an async context manager, or nothing to hold. A resolve reached
-    outside a command (a lazy entry at dequeue, a test) passes None."""
-    return slot if slot is not None else contextlib.nullcontext()
-
-
 async def _gated_extract(
     request: ExtractRequest,
     pool_slot: Optional[contextlib.AbstractAsyncContextManager[Any]],
 ) -> Optional[YTDLExtractResult]:
     """One extraction, holding the requesting guild's pool slot for as long as it
     runs. The wait for the slot belongs to the job rather than to _extract_once, so
-    that a queued job is still a registered one and its key still deduplicates."""
-    async with _held(pool_slot):
+    that a queued job is still a registered one and its key still deduplicates. A
+    resolve reached outside a command (a lazy entry at dequeue) holds no slot."""
+    async with pool_slot if pool_slot is not None else contextlib.nullcontext():
         return await _run_extract(request)
 
 
@@ -2804,7 +2759,7 @@ async def _ytmusic_candidate_url(
 
 
 async def _cache_music_answer(
-    redis: Optional[aioredis.Redis], term: str, found: QueueObject
+    redis: Optional[aioredis.Redis], term: str, found: SourceIdentity
 ) -> None:
     """Cache what music search found under the term the next ask reads first, or
     every repeat re-asks the failing search and music search before reaching the
@@ -2814,16 +2769,7 @@ async def _cache_music_answer(
     await cache_set(
         redis,
         _source_cache_key(term),
-        _source_cache_value(
-            SourceIdentity(
-                webpage_url=found.webpage_url,
-                title=found.title,
-                duration=found.duration,
-                uploader=found.uploader,
-                thumbnail=found.thumbnail,
-            ),
-            via_music=True,
-        ),
+        _source_cache_value(found, via_music=True),
         _YT_SOURCE_TTL,
     )
 
@@ -3036,23 +2982,17 @@ class YTDL(discord.FFmpegOpusAudio):
 
         self.data = data
         self.uploader = data.get("uploader")
-        self.uploader_url = data.get("uploader_url")
-        self.date = data.get("upload_date") or "00000000"
-        self.upload_date = self.date[6:8] + "." + self.date[4:6] + "." + self.date[0:4]
         self.title = data.get("title")
         self.thumbnail = data.get("thumbnail")
-        self.description = data.get("description")
         # `or 0`, not a dict default: yt-dlp sets "duration" to None (not absent)
         # for livestreams, and int(None) raises.
         self.duration_secs: int = int(data.get("duration") or 0)
         # fmt_duration everywhere, so the embeds and the bar agree on "3:30". A
         # label, named apart from the item's `duration`, which is the seconds.
         self.duration_label = fmt_duration(self.duration_secs)
-        self.tags = data.get("tags")
         self.webpage_url = data.get("webpage_url")
         self.views = data.get("view_count")
         self.likes = data.get("like_count")
-        self.dislikes = data.get("dislike_count")
         self.url = data.get("url")
         self.abr = data.get("abr")
         self.asr = data.get("asr")
@@ -3146,9 +3086,6 @@ class YTDL(discord.FFmpegOpusAudio):
         source holds the stamped entry from here on; the object it was built from
         is not written, so nothing else holding that object sees the stamp."""
         self.queued = replace(self.queued, played_at=epoch)
-
-    def __getitem__(self, item: str) -> Any:
-        return self.__getattribute__(item)
 
     def read(self) -> bytes:
         """Read the next packet, counting the AUDIO ones for elapsed_secs.
@@ -3608,7 +3545,6 @@ class YTDL(discord.FFmpegOpusAudio):
         user_input: Optional[str],
         source_id: str,
         collection_id: str,
-        download: bool = False,
         ts: Optional[int] = None,
         redis: Optional[aioredis.Redis] = None,
         flat: bool = False,
@@ -3638,21 +3574,6 @@ class YTDL(discord.FFmpegOpusAudio):
         terms = _search_terms(
             search, isrc=isrc, expected_duration=expected_duration, flat=flat
         )
-        resolve_term = partial(
-            cls._resolve_term,
-            requester,
-            expected_duration=expected_duration,
-            query_source=query_source,
-            queued_at=queued_at,
-            queue_position=queue_position,
-            user_input=user_input,
-            source_id=source_id,
-            collection_id=collection_id,
-            download=download,
-            ts=ts,
-            redis=redis,
-            pool_slot=pool_slot,
-        )
         # A Spotify-shaped ask, whose user_input (a link) cannot rebuild the search:
         # every item it resolves to carries it, for rescue_age_restricted.
         asked = (
@@ -3662,9 +3583,21 @@ class YTDL(discord.FFmpegOpusAudio):
             else None
         )
 
-        async def resolve(term: str, **kwargs: Any) -> QueueObject:
-            found = await resolve_term(term, **kwargs)
-            return found if asked is None else replace(found, resolved_from=asked)
+        def queued(found: SourceIdentity) -> QueueObject:
+            return _queue_object_from_identity(
+                found,
+                requester,
+                query_source=query_source,
+                queued_at=queued_at,
+                queue_position=queue_position,
+                # The ask, even when music search answered with a watch URL, so
+                # -remove matches what was typed.
+                user_input=user_input if user_input is not None else search,
+                source_id=source_id,
+                collection_id=collection_id,
+                ts=ts,
+                resolved_from=asked,
+            )
 
         last_miss: Optional[_NothingFound] = None
         # Videos a term landed on that refused a signed-out client its age check.
@@ -3672,11 +3605,17 @@ class YTDL(discord.FFmpegOpusAudio):
         for index, (kind, term) in enumerate(terms):
             trace.get_current_span().set_attribute("ytdl.search_kind", kind)
             try:
-                found = await resolve(term, flat=flat)
+                found = await cls._resolve_term(
+                    term,
+                    expected_duration=expected_duration,
+                    redis=redis,
+                    flat=flat,
+                    pool_slot=pool_slot,
+                )
                 if kind != _SEARCH_KIND_ISRC or _music_duration_fits(
                     found.duration, expected_duration
                 ):
-                    return found
+                    return queued(found)
                 # An ISRC names one recording, so an upload this far from its
                 # length is mis-tagged: measured, a 176 s clip for a 268 s track.
                 trace.get_current_span().set_attribute(
@@ -3717,34 +3656,31 @@ class YTDL(discord.FFmpegOpusAudio):
             )
             found = await cls._music_answer(
                 search,
-                resolve,
                 cache_terms=(terms[0][1],),
-                user_input=user_input,
                 redis=redis,
                 pool_slot=pool_slot,
                 expected_duration=expected_duration,
                 exclude=frozenset(age_gated),
             )
             if found is not None:
-                return found
+                return queued(found)
 
         # Raised as the failure the caller has always seen, chained to the wrapper
         # so the traceback keeps the frame that found nothing.
         raise last_miss.public from last_miss
 
-    @staticmethod
+    @classmethod
     async def _music_answer(
+        cls,
         search: str,
-        resolve: Callable[..., Awaitable[QueueObject]],
         *,
         cache_terms: tuple[str, ...],
-        user_input: Optional[str],
         redis: Optional[aioredis.Redis],
         pool_slot: Optional[contextlib.AbstractAsyncContextManager[Any]],
         expected_duration: Optional[int],
         exclude: frozenset[str],
-    ) -> Optional[QueueObject]:
-        """What music search answers `search` with, resolved through `resolve` as a
+    ) -> Optional[SourceIdentity]:
+        """What music search answers `search` with, resolved as a
         link and cached under each of `cache_terms`, or None. Never raises: both legs are
         best-effort, and the ask keeps the answer it earned."""
         try:
@@ -3758,12 +3694,12 @@ class YTDL(discord.FFmpegOpusAudio):
                 return None
             log.info(f"search {search!r} missed; music search found {watch_url}")
             # Never flat: the candidate is a link now, and the link path is what
-            # fills both caches from one round. The needle is the ask's, not the
-            # watch URL's, so -remove still matches what was typed.
-            found = await resolve(
+            # fills both caches from one round.
+            found = await cls._resolve_term(
                 watch_url,
-                flat=False,
-                user_input=user_input if user_input is not None else search,
+                expected_duration=expected_duration,
+                redis=redis,
+                pool_slot=pool_slot,
             )
             if not _music_duration_fits(found.duration, expected_duration):
                 # A Spotify ask knows its length, and the pick ran too far from it
@@ -3819,16 +3755,6 @@ class YTDL(discord.FFmpegOpusAudio):
         failed = {error.video_id, _video_id_of(qo.webpage_url)} - {""}
         found = await cls._music_answer(
             asked.term,
-            partial(
-                cls._resolve_term,
-                qo.requester,
-                query_source=qo.query_source,
-                queued_at=qo.queued_at,
-                queue_position=qo.queue_position,
-                source_id=qo.source_id,
-                collection_id=qo.collection_id,
-                redis=redis,
-            ),
             # The first term of both ladders the ask could have taken (flat for a
             # TAIL, full at dequeue): whichever served the restricted video, the
             # next ask reads that one first.
@@ -3843,7 +3769,6 @@ class YTDL(discord.FFmpegOpusAudio):
                     for flat in (True, False)
                 )
             ),
-            user_input=qo.user_input,
             redis=redis,
             pool_slot=None,
             expected_duration=asked.secs,
@@ -3864,38 +3789,17 @@ class YTDL(discord.FFmpegOpusAudio):
     @_tracer.start_as_current_span("ytdl.resolve_term")
     async def _resolve_term(
         cls,
-        requester: Union[discord.User, discord.Member],
         search: str,
         *,
-        expected_duration: Optional[int] = None,
-        query_source: str,
-        queued_at: float,
-        queue_position: int,
-        user_input: Optional[str],
-        source_id: str,
-        collection_id: str,
-        download: bool = False,
-        ts: Optional[int] = None,
-        redis: Optional[aioredis.Redis] = None,
+        expected_duration: Optional[int],
+        redis: Optional[aioredis.Redis],
         flat: bool = False,
-        pool_slot: Optional[contextlib.AbstractAsyncContextManager[Any]] = None,
-    ) -> QueueObject:
+        pool_slot: Optional[contextlib.AbstractAsyncContextManager[Any]],
+    ) -> SourceIdentity:
         """One term resolved, or _NothingFound when yt-dlp answered with nothing
-        playable — which is what lets yt_source try the next term. flat=True
-        answers a SEARCH from one search POST when the first result is a plain
-        video with a duration — no watch page, no player call, and no stream URL,
-        which the prefetch fills later; anything else takes the full extraction.
-        `expected_duration` chooses between the entries of a multi-result search
-        (see select_search_entry). query_source, queued_at, queue_position and
-        user_input are REQUIRED so the QueueObject leaves complete — a default would
-        let a call site write a plausible zero — and so are
-        `source_id`/`collection_id`, the ids of the PARSE this resolve serves
-        (docs/ARCHITECTURE.md#source-identity): they cannot be read off the result,
-        and the source cache is shared across asks, so a cache hit must take them
-        from this caller. user_input None falls back to `search`, which is what the
-        user typed only for a direct -play of one song; for an expanded collection
-        `search` is a generated title, not the link -remove matches."""
-        origin = user_input if user_input is not None else search
+        playable — which is what lets yt_source try the next term. `flat` is
+        yt_source's, and `expected_duration` chooses between the entries of a
+        multi-result search (see select_search_entry)."""
         trace.get_current_span().set_attribute("ytdl.search", search)
         # ts is excluded — a per-request playback offset, not part of the identity.
         cache_key = _source_cache_key(search)
@@ -3925,22 +3829,12 @@ class YTDL(discord.FFmpegOpusAudio):
                         ),
                         _SOURCE_REVALIDATIONS,
                     )
-                return _queue_object_from_identity(
-                    SourceIdentity(
-                        webpage_url=cached["webpage_url"],
-                        title=cached["title"],
-                        duration=cached.get("duration"),
-                        uploader=cached.get("uploader"),
-                        thumbnail=cached.get("thumbnail"),
-                    ),
-                    requester,
-                    query_source=query_source,
-                    queued_at=queued_at,
-                    queue_position=queue_position,
-                    user_input=origin,
-                    source_id=source_id,
-                    collection_id=collection_id,
-                    ts=ts,
+                return SourceIdentity(
+                    webpage_url=cached["webpage_url"],
+                    title=cached["title"],
+                    duration=cached.get("duration"),
+                    uploader=cached.get("uploader"),
+                    thumbnail=cached.get("thumbnail"),
                 )
 
         trace.get_current_span().set_attribute("ytdl.source_cache_hit", False)
@@ -3965,41 +3859,16 @@ class YTDL(discord.FFmpegOpusAudio):
                 if flat_data is not None
                 else None
             )
-            flat_qobj = (
-                _queue_object_from_flat_entry(
-                    flat_entry,
-                    requester,
-                    query_source=query_source,
-                    queued_at=queued_at,
-                    queue_position=queue_position,
-                    user_input=origin,
-                    source_id=source_id,
-                    collection_id=collection_id,
-                    ts=ts,
-                )
-                if flat_entry is not None
-                else None
-            )
-            if flat_qobj is not None:
+            identity = _flat_entry_fields(flat_entry) if flat_entry else None
+            if identity is not None:
                 trace.get_current_span().set_attribute(
-                    "ytdl.result_title", flat_qobj.title
+                    "ytdl.result_title", identity.title
                 )
                 if redis is not None:
                     await cache_set(
-                        redis,
-                        cache_key,
-                        _source_cache_value(
-                            SourceIdentity(
-                                webpage_url=flat_qobj.webpage_url,
-                                title=flat_qobj.title,
-                                duration=flat_qobj.duration,
-                                uploader=flat_qobj.uploader,
-                                thumbnail=flat_qobj.thumbnail,
-                            )
-                        ),
-                        _YT_SOURCE_TTL,
+                        redis, cache_key, _source_cache_value(identity), _YT_SOURCE_TTL
                     )
-                return flat_qobj
+                return identity
             # A live entry, one without a duration, or no video among the entries:
             # take the full path on top of the flat POST already spent.
             trace.get_current_span().set_attribute("ytdl.flat_fallback", True)
@@ -4009,9 +3878,7 @@ class YTDL(discord.FFmpegOpusAudio):
         # network round. It runs processed — data["url"] is the selected format.
         data = await _extract_for_source(
             _inflight_key(cache_key, "full"),
-            ExtractRequest(
-                url=search, opts=_YTDL_STREAM_SEARCH_OPTS, download=download
-            ),
+            ExtractRequest(url=search, opts=_YTDL_STREAM_SEARCH_OPTS),
             search,
             pool_slot=pool_slot,
         )
@@ -4039,12 +3906,6 @@ class YTDL(discord.FFmpegOpusAudio):
                 f"search result for {search!r} carries no stream URL "
                 f"(title={selected.get('title')!r}) — playback will likely fail"
             )
-        if download:
-            # TODO: Implement or remove yt_source's dead download=True parameter.
-            # It is accepted but does nothing — the file is never named or
-            # returned, so a caller passing it silently gets streaming behavior.
-            pass
-
         # cast: `selected` is one entry now, which the checker cannot verify.
         video_data = cast(YTDLVideoInfo, selected)
 
@@ -4078,17 +3939,7 @@ class YTDL(discord.FFmpegOpusAudio):
             _start_stream_warm(redis, _stream_cache_key(webpage_url), video_data)
             trace.get_current_span().set_attribute("ytdl.stream_warm_started", True)
 
-        return _queue_object_from_identity(
-            identity,
-            requester,
-            query_source=query_source,
-            queued_at=queued_at,
-            queue_position=queue_position,
-            user_input=origin,
-            source_id=source_id,
-            collection_id=collection_id,
-            ts=ts,
-        )
+        return identity
 
     @staticmethod
     @_tracer.start_as_current_span("ytdl.yt_playlist")

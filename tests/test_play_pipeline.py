@@ -276,7 +276,7 @@ class TestQueueSource:
     async def test_youtube_url_calls_yt_source(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = YTSource(url="https://yt.com/watch?v=abc", process=False)
+        source = YTSource(url="https://yt.com/watch?v=abc")
         fake_qobj = QueueObject(
             webpage_url="https://yt.com/watch?v=abc",
             title="YT Song",
@@ -329,7 +329,7 @@ class TestTheStartOffsetReachesTheSong:
 
     @staticmethod
     def _yt(**kwargs: Any) -> Any:
-        return YTSource(url="https://youtu.be/x", process=False, **kwargs)
+        return YTSource(url="https://youtu.be/x", **kwargs)
 
     def test_the_flag_beats_the_links_own_timestamp(self) -> None:
         """A link whose `t=` did not take is the likeliest reason to reach for the
@@ -1381,9 +1381,7 @@ class TestEnqueuePlaylist:
             )
             for n in range(4)
         ]
-        source = YTSource(
-            url=link, process=False, type=SourceType.PLAYLIST, collection_id="PLsplit"
-        )
+        source = YTSource(url=link, type=SourceType.PLAYLIST, collection_id="PLsplit")
 
         await queue._mutex.acquire()  # the loop's commit hold
         placing = asyncio.create_task(
@@ -2661,7 +2659,7 @@ class TestSpotifyDisabled:
         """A YouTube link still resolves normally with Spotify turned off."""
         music_bot.spotify = None
         music_bot.spotify_status = SpotifyStatus.DISABLED
-        source = YTSource(url="https://yt.com/watch?v=abc", process=False)
+        source = YTSource(url="https://yt.com/watch?v=abc")
         fake_qobj = QueueObject(
             webpage_url="https://yt.com/watch?v=abc",
             title="YT Song",
@@ -2694,7 +2692,7 @@ class TestSpotifyDisabled:
     async def test_youtube_search_uses_ytsearch(
         self, music_bot: MusicBot, mock_ctx: MagicMock
     ) -> None:
-        source = YTSource(ytsearch="ytsearch:test song", process=True)
+        source = YTSource(ytsearch="ytsearch:test song")
         fake_qobj = QueueObject(
             webpage_url="https://yt.com/v=1",
             title="Test Song",
@@ -2719,7 +2717,6 @@ class TestSpotifyDisabled:
     ) -> None:
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLtest123",
-            process=False,
             type=SourceType.PLAYLIST,
             collection_id="PLtest123",
         )
@@ -2804,7 +2801,6 @@ class TestSpotifyDisabled:
         empty, which is its default, not None."""
         source = YTSource(
             url="https://www.youtube.com/watch?v=abc",
-            process=False,
             type=SourceType.PLAYLIST,
         )
         with pytest.raises(ValueError, match="collection_id"):
@@ -2823,7 +2819,6 @@ class TestSpotifyDisabled:
         full_url = "https://www.youtube.com/watch?v=XfHbPIx42uo&list=RDXfHbPIx42uo&start_radio=1"
         source = YTSource(
             url=full_url,
-            process=False,
             type=SourceType.PLAYLIST,
             collection_id="RDXfHbPIx42uo",
         )
@@ -3179,7 +3174,7 @@ class TestResolveModeThreading:
         spy = await self._resolve(
             music_bot,
             mock_ctx,
-            YTSource(url="https://yt.com/watch?v=abc", process=False),
+            YTSource(url="https://yt.com/watch?v=abc"),
             ResolveMode.FLAT_OK,
         )
         assert self._passed_flat(spy) is False

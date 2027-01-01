@@ -87,12 +87,6 @@ def _pool_context() -> BaseContext:
     return multiprocessing.get_context(method)
 
 
-def _warmup_noop() -> None:
-    """Submitted by prewarm() to force a worker to spawn and import yt-dlp.
-    Module-level so it is picklable."""
-    return None
-
-
 def _worker_init(
     log_queue: Optional[Any] = None,
     progress_queue: Optional[Any] = None,
@@ -413,12 +407,10 @@ class YtdlpPool:
                 self._acquire(), _call_with_context, carrier, fn, *args
             )
 
-    def prewarm(self, warm: Callable[[], Any] = _warmup_noop) -> None:
+    def prewarm(self, warm: Callable[[], Any]) -> None:
         """Spawn the workers now so the first real call does not pay spawn and
-        import latency. Fire-and-forget: submits `warm` once per worker. The
-        default no-op warms only what a worker pays on the way up (all of
-        yt-dlp's cost); the chart pool passes a callable that imports
-        matplotlib. Must be picklable, hence module-level."""
+        import latency. Fire-and-forget: submits `warm`, which must be picklable
+        and so module-level, once per worker."""
         executor = self._acquire()
         if not isinstance(executor, ProcessPoolExecutor):
             return  # a thread pool (tests) has nothing to spawn

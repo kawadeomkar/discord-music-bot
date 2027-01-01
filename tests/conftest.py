@@ -568,7 +568,6 @@ def mock_song() -> MagicMock:
     song.uploader = "Test Channel"
     song.views = 1_000_000
     song.likes = 50_000
-    song.dislikes = 500
     song.thumbnail = "https://img.youtube.com/vi/testid/0.jpg"
     song.duration_secs = 210
     song.elapsed_secs = 0.0
