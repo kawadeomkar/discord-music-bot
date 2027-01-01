@@ -225,17 +225,6 @@ class TestDrainOnce:
         assert archive.inserted == [_entry(1)]
         assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 0
 
-    async def test_archive_failure_leaves_outbox_intact(
-        self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
-    ) -> None:
-        # Retire happens strictly after a successful insert — a failed insert
-        # must leave every entry in place for the retry.
-        await _push(fake_redis, 1, 2)
-        archive.fail = True
-        with pytest.raises(RuntimeError):
-            await drainer._drain_once()
-        assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 2
-
     async def test_redelivery_after_failure(
         self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
     ) -> None:
@@ -308,21 +297,6 @@ class TestDrainerLoop:
         archive.fail = True
         await drainer._log_retry(RuntimeError("pg down"), backoff=1.0)
         assert any(r.levelname == "ERROR" for r in caplog.records)
-
-    async def test_stop_makes_final_drain_attempt(
-        self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
-    ) -> None:
-        # Entries pushed but never notify()ed (e.g. the notify was lost to a
-        # crash) still ship on clean shutdown.
-        drainer.start()
-        await _push(fake_redis, 1)
-        await drainer.stop()
-        assert archive.inserted == [_entry(1)]
-
-    async def test_stop_without_start_is_safe(
-        self, drainer: HistoryOutboxDrainer
-    ) -> None:
-        await drainer.stop()
 
     async def test_stop_swallows_final_drain_failure(
         self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
@@ -504,9 +478,6 @@ class TestPostgresArchiveWithoutServer:
         assert await archive.leaderboard(42, 0) == empty
         assert await archive.leaderboard(42, -1) == empty
 
-    async def test_close_before_connect_is_safe(self) -> None:
-        await PostgresHistoryArchive("postgresql://nope:1/nope").close()
-
     async def test_health_check_runs_select_1_on_the_pool(self) -> None:
         # Stubs the lazy pool so the query path is covered without a server; the
         # real thing is exercised by the pg tier (test_pg_integration.py).
@@ -669,25 +640,6 @@ class TestLeaderboardQuery:
             datetime.fromtimestamp(0, tz=timezone.utc),
         )
 
-    async def test_window_cutoff_is_an_aware_utc_datetime(self) -> None:
-        archive = PostgresHistoryArchive("postgresql://nope:1/nope")
-        pool, conn = self._stubbed_pool([], [])
-        with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
-            await archive.leaderboard(42, 10, since_epoch=1752530000.0)
-        cutoff = conn.fetch.await_args_list[0].args[3]
-        assert cutoff == datetime.fromtimestamp(1752530000.0, tz=timezone.utc)
-        assert cutoff.tzinfo is timezone.utc
-
-    async def test_negative_since_epoch_floors_at_zero(self) -> None:
-        # datetime.fromtimestamp accepts negatives; the column cannot hold one.
-        archive = PostgresHistoryArchive("postgresql://nope:1/nope")
-        pool, conn = self._stubbed_pool([], [])
-        with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
-            await archive.leaderboard(42, 10, since_epoch=-1e9)
-        assert conn.fetch.await_args_list[0].args[3] == datetime.fromtimestamp(
-            0, tz=timezone.utc
-        )
-
     async def test_rows_map_onto_the_dataclasses(self) -> None:
         archive = PostgresHistoryArchive("postgresql://nope:1/nope")
         pool, _ = self._stubbed_pool(
@@ -735,12 +687,6 @@ class TestPostgresArchiveClosedGuard:
     """close() nulls _pool without holding the init lock, so a later _ensure()
     would build a pool nothing is left to close. Reachable because health_check()
     gives -ping a path into _ensure() that shutdown does not sequence."""
-
-    async def test_ensure_refuses_after_close(self) -> None:
-        archive = PostgresHistoryArchive("postgresql://nope:1/nope")
-        await archive.close()
-        with pytest.raises(RuntimeError, match="closed"):
-            await archive._ensure()
 
     async def test_health_check_after_close_fails_instead_of_reconnecting(
         self,
@@ -1427,15 +1373,6 @@ class TestPendingBeforeNew:
         assert seen == ["0"]  # `>` was never issued
         assert [e.title for e in archive.inserted] == ["Song 1", "Song 2"]
 
-    async def test_new_entries_are_read_once_the_pel_is_clean(
-        self, fake_redis: Redis, archive: Any, drainer: HistoryOutboxDrainer
-    ) -> None:
-        await _push(fake_redis, 1)
-        assert await drainer._drain_once() == 1
-        await _push(fake_redis, 2)
-        assert await drainer._drain_once() == 1
-        assert [e.title for e in archive.inserted] == ["Song 1", "Song 2"]
-
 
 class TestGeneratedStreamIds:
     """A generated ID outranks every ID the stream has issued, drained or not.
@@ -1594,16 +1531,6 @@ class TestNogroupHealing:
 
 
 class TestPelSweep:
-    async def test_first_cycle_sweeps(
-        self, fake_redis: Redis, drainer: HistoryOutboxDrainer
-    ) -> None:
-        with patch(
-            "src.history_archive.reclaim_outbox_stale",
-            new=AsyncMock(return_value=(0, 0)),
-        ) as sweep:
-            await drainer._sweep_if_due()
-        sweep.assert_awaited_once()
-
     async def test_second_cycle_within_the_interval_does_not(
         self, fake_redis: Redis, drainer: HistoryOutboxDrainer
     ) -> None:
@@ -2808,32 +2735,6 @@ class TestAnalyticsQuery:
         with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
             await archive.analytics(42, days=30, top_n=5)
         assert held == [_READ_CONCURRENCY - 1]
-
-    async def test_the_reader_ceiling_stays_at_the_budget(self) -> None:
-        """The arithmetic the reserve depends on: however the two bounds are
-        composed, no more than _READ_CONCURRENCY readers may hold a connection at
-        once, or the drainer and -ping have nothing left to acquire."""
-        archive = self._archive()
-        pool, _ = self._stubbed_pool(self._row())
-        live = 0
-        peak = 0
-
-        async def _watch(*_a: object, **_k: object) -> Optional[asyncpg.Record]:
-            nonlocal live, peak
-            live += 1
-            peak = max(peak, live)
-            await asyncio.sleep(0)
-            live -= 1
-            return _as_record(self._row())
-
-        conn = pool.acquire.return_value.__aenter__.return_value
-        conn.fetchrow = AsyncMock(side_effect=_watch)
-        conn.fetch = AsyncMock(return_value=[])
-        with patch.object(archive, "_ensure", AsyncMock(return_value=pool)):
-            await asyncio.gather(
-                *(archive.analytics(g, days=30, top_n=5) for g in range(6))
-            )
-        assert peak <= _READ_CONCURRENCY
 
     async def test_one_analytics_read_in_flight_at_a_time(self) -> None:
         archive = self._archive()

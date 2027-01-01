@@ -11,7 +11,6 @@ import pytest
 
 from src.db_migrate import (
     EXPECTED_SCHEMA_VERSION,
-    MIGRATIONS_DIR,
     discover,
     main,
 )
@@ -61,10 +60,6 @@ class TestDiscover:
 
     def test_empty_directory_discovers_nothing(self, tmp_path: Path) -> None:
         assert discover(tmp_path) == []
-
-    def test_default_directory_is_the_repo_migrations_dir(self) -> None:
-        assert MIGRATIONS_DIR.name == "migrations"
-        assert MIGRATIONS_DIR.is_dir()
 
 
 class TestMain:

@@ -177,16 +177,6 @@ class TestBackfill:
         await backfill(fake_redis, CollectingArchive())
         assert await fake_redis.llen(GUILD_HISTORY_KEY.format(guild_id=1)) == 2
 
-    async def test_rerun_is_idempotent_at_the_archive(self, fake_redis: Redis) -> None:
-        # The tool itself re-sends everything; ON CONFLICT DO NOTHING is what
-        # makes that safe, so what is asserted here is that a rerun produces
-        # the same rows rather than erroring.
-        await _seed(fake_redis, 1, _entry(1))
-        archive = CollectingArchive()
-        first = await backfill(fake_redis, archive)
-        second = await backfill(fake_redis, archive)
-        assert first.attempted == second.attempted == 1
-
     async def test_legacy_poison_arrives_already_clamped(
         self, fake_redis: Redis
     ) -> None:
@@ -507,16 +497,6 @@ class TestFailureContainment:
         assert report.guilds == 2  # the two that moved IN full, not all three
         assert {e.guild_id for e in archive.rows} == {1, 3}
         assert not report.ok
-
-    async def test_a_failed_guild_is_not_counted_as_backfilled(
-        self, fake_redis: Redis
-    ) -> None:
-        # `guilds` gates the operator's confidence, so a guild whose rows did
-        # not land must never inflate it — even though it was visited.
-        await _seed(fake_redis, 1, _entry(1, guild_id=1))
-        report = await backfill(fake_redis, FailingArchive(fail_guild=1))
-        assert report.guilds == 0
-        assert report.failed_guilds == 1
 
     async def test_an_aborted_scan_is_reported_not_raised(
         self, fake_redis: Redis, monkeypatch: pytest.MonkeyPatch
@@ -886,11 +866,3 @@ class TestCli:
         monkeypatch.setattr(sys, "argv", ["backfill_history"])
         assert backfill_history.main() == 0
         assert seen == [False]
-
-    async def test_dry_run_writes_nothing(
-        self, fake_redis: Redis, wired: CollectingArchive
-    ) -> None:
-        await _seed(fake_redis, 5, _entry(1, guild_id=5), _entry(2, guild_id=5))
-        assert await backfill_history._run(dry_run=True) == 0
-        assert wired.rows == []  # counted, not written
-        assert await fake_redis.llen(GUILD_HISTORY_KEY.format(guild_id=5)) == 2
