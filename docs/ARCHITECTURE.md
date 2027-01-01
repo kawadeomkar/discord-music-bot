@@ -358,13 +358,13 @@ Every command that touches playback is gated by `@commands.before_invoke(validat
 
 | Input format | Example | Resolution path |
 |---|---|---|
-| YouTube watch URL | `https://youtube.com/watch?v=...` | `YTSource(process=False)` → `yt_source` (unified full extraction — the `process` field is parse metadata only). A link never resolves flat: its cost is the watch page, which nothing skips without failing YouTube's bot check |
-| YouTube short URL | `https://youtu.be/...` | `YTSource(process=False)` |
+| YouTube watch URL | `https://youtube.com/watch?v=...` | `YTSource(url=...)` → `yt_source` (unified full extraction). A link never resolves flat: its cost is the watch page, which nothing skips without failing YouTube's bot check |
+| YouTube short URL | `https://youtu.be/...` | `YTSource(url=...)` |
 | YouTube URL with timestamp | `?t=120` | `YTSource(ts=120)` → seeks via FFmpeg `-ss` |
 | `--timestamp` / `-ts` flag | `-p -ts 1:32 <url\|search>` | A leading option, taken off by `split_play_args` before `parse_input` sees it, so the origin `-remove` matches on is the song alone. `parse_start_offset` accepts the clock form (`1:32`, `2:04:30`) on top of everything `t=` takes — a second parser, so widening the flag cannot change what a pasted `?t=` means. Applied in `queue_source`, and the only start offset a search, a Spotify track or a SoundCloud link can carry. Beats the link's own `t=` (`effective_start_offset`), is refused at or past the resolved song's duration, and is refused for a collection that names no track (`start_offset_refusal`) |
 | YouTube playlist URL | `.../playlist?list=...`, or any `watch?v=…&list=…` | `YTSource(type=PLAYLIST, collection_id=...)` → `YTDL.yt_playlist` (flat extraction) → N `QueueObject`s. `_YTDL_PLAYLIST_OPTS` uses `extract_flat="in_playlist"`, not `True`: a watch URL resolves to a `url_result` pointing at the playlist, and `True` stops at it with no entries |
 | …carrying `&index=N` | `watch?v=…&list=…&index=4` | 1-based start position — `_apply_playlist_index` drops the N−1 tracks ahead of it. N past the end raises `PlaylistIndexError`, whose `user_message` names both the requested index and the real length (rendered by `_command_error`, like the yt-dlp user-facing errors) rather than enqueueing nothing. `--now` starts the playlist at that track instead of the first. A `t=` on the same link — or a `--timestamp` beside it — applies to the queued head only when it is the `v=` video (`_apply_playlist_timestamp`), since one offset cannot belong to N tracks |
-| YouTube search string | `never gonna give you up` | `YTSource(ytsearch="ytsearch:...", process=True)` → `yt_source(flat=True)` for an ordinary placement: one search POST for identity, the stream URL extracted later by the enqueue prefetch |
+| YouTube search string | `never gonna give you up` | `YTSource(ytsearch="ytsearch:...")` → `yt_source(flat=True)` for an ordinary placement: one search POST for identity, the stream URL extracted later by the enqueue prefetch |
 | Spotify track URL | `https://open.spotify.com/track/...` | `SpotifySource(type=TRACK)` → `Spotify.track()` → YouTube search |
 | Spotify playlist URL | `https://open.spotify.com/playlist/...` | `SpotifySource(type=PLAYLIST)` → `Spotify.playlist()` → N queue items carrying their `search` ([one queue item](#one-queue-item)) |
 | Spotify album URL | `https://open.spotify.com/album/...` | `SpotifySource(type=ALBUM)` → `Spotify.album()` → N queue items carrying their `search` ([one queue item](#one-queue-item)) |
@@ -772,11 +772,11 @@ flowchart TD
     Input --> Unwrap --> IsURI
     IsURI -->|Yes| SPKind
     IsURI -->|No| IsLink
-    IsLink -->|No| YTS_S["YTSource(ytsearch='ytsearch:...', process=True)"]
+    IsLink -->|No| YTS_S["YTSource(ytsearch='ytsearch:...')"]
     IsLink -->|Yes| Host
     Host -->|"youtube.com, youtu.be"| IsPL
     IsPL -->|Yes| YTPL["YTSource(type=PLAYLIST, collection_id=...)"]
-    IsPL -->|"No (?t= honored)"| YTS["YTSource(url=..., ts=..., process=False)"]
+    IsPL -->|"No (?t= honored)"| YTS["YTSource(url=..., ts=...)"]
     Host -->|"open. / play. / spotify.com"| SPKind
     SPKind -->|track| SPS_T["SpotifySource(type=TRACK, id=...)"]
     SPKind -->|playlist| SPS_P["SpotifySource(type=PLAYLIST, id=...)"]
@@ -860,7 +860,7 @@ The rules that keep an id honest:
 parse of what the user typed — never from what the resolve returned, because a Spotify link
 becomes a YouTube URL and a search becomes whatever YouTube ranked first. Every stamping
 helper (`yt_source`, `_resolve_term`, `yt_playlist`, `_queue_object_from_identity`,
-`_queue_object_from_flat_entry`, `_searches_for`) takes the ids as keyword-only arguments
+`_searches_for`) takes the ids as keyword-only arguments
 with **no default**, so a new call site that forgets them fails pyright rather than writing
 a plausible `""`. Nothing is written into `ytdl:source`, `ytdl:playlist` or `SourceIdentity`:
 those entries are shared across asks, and a stored id would leak one ask's identity into
@@ -1489,7 +1489,7 @@ Returns a `QueueObject`.
 
 **`process` stays `True` on the flat path.** With `process=False` yt-dlp returns `entries` as an unconsumed `itertools.islice` and never iterates it — no search is performed at all — and `sanitize_info` reduces the islice to its `repr()`, so what crosses the process boundary is a 40-character string. `extract_flat: "in_playlist"` with `process=True` is the configuration `yt_playlist` has always run.
 
-**The flat path may write `ytdl:source`** because `_queue_object_from_flat_entry` refuses any entry without a duration, so every entry it writes carries the same five fields the full path writes. The one difference measured between the two is the duration itself: the search renderer's `lengthSeconds` can disagree with the processed value by a second (322 against 321 on one of three live queries), which the enqueue card, the queue listing and the ETA inherit — `play_history` does not: `HistoryEntry.from_song` reads `YTDL.duration_secs`, set from the stream extraction. It derives `webpage_url` from the entry's `id` rather than reading `url`: that string is the `ytdl:stream` cache key, what `-remove` matches, and part of `play_history`'s dedup tuple, so the two paths have to agree on it by construction.
+**The flat path may write `ytdl:source`** because `_flat_entry_fields` refuses any entry without a duration, so every entry it writes carries the same five fields the full path writes. The one difference measured between the two is the duration itself: the search renderer's `lengthSeconds` can disagree with the processed value by a second (322 against 321 on one of three live queries), which the enqueue card, the queue listing and the ETA inherit — `play_history` does not: `HistoryEntry.from_song` reads `YTDL.duration_secs`, set from the stream extraction. It derives `webpage_url` from the entry's `id` rather than reading `url`: that string is the `ytdl:stream` cache key, what `-remove` matches, and part of `play_history`'s dedup tuple, so the two paths have to agree on it by construction.
 
 ---
 

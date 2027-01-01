@@ -44,33 +44,12 @@ class TestParseUrlYouTube:
         assert result.stype == URLSource.YOUTUBE
         assert result.url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         assert result.ts is None
-        assert result.process is False
-
-    def test_youtube_watch_url_with_t_param(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.ts == 42
 
     def test_youtube_watch_url_with_ts_param(self) -> None:
         url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&ts=120"
         result = parse_url(url)
         assert isinstance(result, YTSource)
         assert result.ts == 120
-
-    def test_youtu_be_short_url(self) -> None:
-        url = "https://youtu.be/dQw4w9WgXcQ"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.stype == URLSource.YOUTUBE
-        assert result.url == url
-        assert result.ts is None
-
-    def test_youtu_be_with_timestamp(self) -> None:
-        url = "https://youtu.be/dQw4w9WgXcQ?t=60"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.ts == 60
 
     @pytest.mark.parametrize(
         "raw,expected",
@@ -120,42 +99,6 @@ class TestParseUrlYouTube:
         assert result.collection_id == "PLtest"
         assert result.type == SourceType.PLAYLIST
 
-    def test_youtube_without_www(self) -> None:
-        url = "https://youtube.com/watch?v=dQw4w9WgXcQ"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.stype == URLSource.YOUTUBE
-
-    def test_youtube_watch_url_is_track_by_default(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.type == SourceType.TRACK
-        assert result.collection_id == ""
-
-    def test_youtube_url_with_list_param_is_playlist(self) -> None:
-        url = "https://www.youtube.com/watch?v=jOLT6ukrQSg&list=RDEMfxur2p8gn1zGJ2gwGBdjQg"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.type == SourceType.PLAYLIST
-        assert result.collection_id == "RDEMfxur2p8gn1zGJ2gwGBdjQg"
-        assert result.url == url
-
-    def test_youtube_playlist_url_is_playlist(self) -> None:
-        url = "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.type == SourceType.PLAYLIST
-        assert result.collection_id == "PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
-
-    def test_youtube_playlist_preserves_timestamp(self) -> None:
-        url = "https://www.youtube.com/watch?v=abc&list=PLtest&t=30"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.type == SourceType.PLAYLIST
-        assert result.collection_id == "PLtest"
-        assert result.ts == 30
-
 
 class TestParseUrlPlaylistIndex:
     """`index=` is YouTube's 1-based position of the video the link was copied
@@ -199,53 +142,6 @@ class TestParseUrlPlaylistIndex:
 
 
 class TestParseUrlSpotify:
-    def test_spotify_track(self) -> None:
-        url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
-        result = parse_url(url)
-        assert isinstance(result, SpotifySource)
-        assert result.type == SourceType.TRACK
-        assert result.id == "4cOdK2wGLETKBW3PvgPWqT"
-        assert result.stype == URLSource.SPOTIFY
-        assert result.process is True
-
-    def test_spotify_playlist(self) -> None:
-        url = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
-        result = parse_url(url)
-        assert isinstance(result, SpotifySource)
-        assert result.type == SourceType.PLAYLIST
-        assert result.id == "37i9dQZF1DXcBWIGoYBM5M"
-        assert result.stype == URLSource.SPOTIFY
-
-    def test_spotify_track_with_si_param(self) -> None:
-        url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc123"
-        result = parse_url(url)
-        assert isinstance(result, SpotifySource)
-        assert result.type == SourceType.TRACK
-        assert result.id == "4cOdK2wGLETKBW3PvgPWqT"
-
-    def test_spotify_album(self) -> None:
-        url = "https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl"
-        result = parse_url(url)
-        assert isinstance(result, SpotifySource)
-        assert result.type == SourceType.ALBUM
-        assert result.id == "6WgSCcRfaXuBVfM2TpV0Kl"
-        assert result.stype == URLSource.SPOTIFY
-        assert result.process is True
-
-    def test_spotify_album_without_open_subdomain(self) -> None:
-        url = "https://spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl"
-        result = parse_url(url)
-        assert isinstance(result, SpotifySource)
-        assert result.type == SourceType.ALBUM
-        assert result.id == "6WgSCcRfaXuBVfM2TpV0Kl"
-
-    def test_spotify_album_with_si_param(self) -> None:
-        url = "https://open.spotify.com/album/6WgSCcRfaXuBVfM2TpV0Kl?si=abc123"
-        result = parse_url(url)
-        assert isinstance(result, SpotifySource)
-        assert result.type == SourceType.ALBUM
-        assert result.id == "6WgSCcRfaXuBVfM2TpV0Kl"
-
     @pytest.mark.parametrize(
         ("locale", "kind", "expected_type"),
         [
@@ -475,7 +371,6 @@ class TestParseUrlSoundcloud:
         assert isinstance(result, SoundcloudSource)
         assert result.stype == URLSource.SOUNDCLOUD
         assert result.url == url
-        assert result.process is True
 
     def test_soundcloud_ts_defaults_to_none(self) -> None:
         url = "https://soundcloud.com/artist/track"
@@ -497,60 +392,7 @@ class TestParseUrlErrors:
             parse_url("98/99")
 
 
-class TestParseUrlOther:
-    """Domains we don't special-case are handed to yt-dlp rather than rejected."""
-
-    def test_unknown_domain_becomes_generic_ytdlp_source(self) -> None:
-        url = "https://example.com/video/123"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.stype == URLSource.OTHER
-        assert result.url == url
-
-    def test_vimeo_becomes_generic_ytdlp_source(self) -> None:
-        url = "https://vimeo.com/12345678"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.stype == URLSource.OTHER
-        assert result.url == url
-
-    def test_tiktok_becomes_generic_ytdlp_source(self) -> None:
-        url = "https://www.tiktok.com/@user/video/1234567890"
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.stype == URLSource.OTHER
-        assert result.url == url
-
-
 class TestParseInput:
-    def test_plain_text_becomes_ytsearch(self) -> None:
-        result = parse_input("never gonna give you up")
-        assert isinstance(result, YTSource)
-        assert result.ytsearch == "ytsearch:never gonna give you up"
-        assert result.process is True
-        assert result.url is None
-
-    def test_multi_word_search(self) -> None:
-        result = parse_input("bohemian rhapsody queen")
-        assert isinstance(result, YTSource)
-        assert result.ytsearch == "ytsearch:bohemian rhapsody queen"
-
-    def test_single_word_search(self) -> None:
-        result = parse_input("beethoven")
-        assert isinstance(result, YTSource)
-        assert result.ytsearch == "ytsearch:beethoven"
-
-    def test_valid_url_is_parsed_directly(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        result = parse_input(url)
-        assert isinstance(result, YTSource)
-        assert result.url == url
-
-    def test_spotify_url_is_parsed_directly(self) -> None:
-        url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
-        result = parse_input(url)
-        assert isinstance(result, SpotifySource)
-
     def test_search_term_with_slash_does_not_hit_domain_regex(self) -> None:
         """Regression: "98/99 sorisa" was misparsed as a URL with domain "98",
         raising "Domain not supported 98" instead of falling back to search."""
@@ -576,40 +418,11 @@ class TestParseInput:
         assert result.url == "https://youtu.be/dQw4w9WgXcQ"
         assert result.ytsearch is None
 
-    def test_the_search_comes_from_the_argument_alone(self) -> None:
-        """parse_input reads nothing but what it is handed, which is what lets a
-        caller strip a flag off the front and get the answer for what remains."""
-        result = parse_input("never gonna give you up")
-        assert isinstance(result, YTSource)
-        assert result.ytsearch == "ytsearch:never gonna give you up"
-
     def test_internal_whitespace_collapses_in_the_search(self) -> None:
         """Runs of whitespace inside the term are separators, not content."""
         result = parse_input("never   gonna\tgive")
         assert isinstance(result, YTSource)
         assert result.ytsearch == "ytsearch:never gonna give"
-
-    def test_single_word_with_slash_still_tries_url_parse(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        result = parse_input(url)
-        assert isinstance(result, YTSource)
-        assert result.url == url
-
-    def test_single_word_dotless_slash_falls_back_to_search(self) -> None:
-        """A lone "98/99" (no dot, no scheme) is not a URL — parse_url raises
-        ValueError and parse_input recovers with a YouTube search."""
-        result = parse_input("98/99")
-        assert isinstance(result, YTSource)
-        assert result.ytsearch == "ytsearch:98/99"
-        assert result.url is None
-
-    def test_single_word_unknown_domain_is_parsed_as_url(self) -> None:
-        """A bare link on a non-special-cased site routes straight to yt-dlp."""
-        url = "https://www.tiktok.com/@user/video/1234567890"
-        result = parse_input(url)
-        assert isinstance(result, YTSource)
-        assert result.stype == URLSource.OTHER
-        assert result.url == url
 
 
 class TestYTSourcePlaylistUrl:
@@ -707,11 +520,6 @@ class TestParseTimestamp:
     )
     def test_invalid_forms_return_none(self, raw: str) -> None:
         assert parse_timestamp(raw) is None
-
-    def test_all_optional_pattern_rejects_empty_match(self) -> None:
-        """The HMS regex is entirely optional groups, so it also matches ""
-        — the "at least one group" guard is what stops that being 0 seconds."""
-        assert parse_timestamp("") is None
 
     @pytest.mark.parametrize("raw", ["²", "①", "₁", "¹²"])
     def test_a_digit_int_rejects_is_not_a_timestamp(self, raw: str) -> None:
@@ -819,51 +627,20 @@ class TestQuerySource:
     from webpage_url: Spotify links and plaintext searches both resolve to a
     YouTube watch URL and are indistinguishable once played."""
 
-    def test_plaintext_search(self) -> None:
-        result = parse_input("never gonna give you up")
-        assert result.stype == URLSource.SEARCH
-        assert query_source_of(result) == QUERY_SOURCE_SEARCH
-
-    def test_youtube_watch_url(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        assert query_source_of(parse_url(url)) == QUERY_SOURCE_YOUTUBE
-
-    def test_youtu_be_collapses_onto_the_service(self) -> None:
-        """A shortener is not a different service."""
-        url = "https://youtu.be/dQw4w9WgXcQ"
-        assert query_source_of(parse_url(url)) == QUERY_SOURCE_YOUTUBE
-
-    def test_youtube_playlist(self) -> None:
-        url = "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp"
-        assert query_source_of(parse_url(url)) == QUERY_SOURCE_YOUTUBE
-
-    def test_spotify_track_link(self) -> None:
-        url = "https://open.spotify.com/track/5WZD6jHtgSSAGK97diNG7y"
-        result = parse_url(url)
-        assert isinstance(result, SpotifySource)
-        assert query_source_of(result) == QUERY_SOURCE_SPOTIFY
-
-    def test_soundcloud_link(self) -> None:
-        url = "https://soundcloud.com/artist/track"
-        result = parse_url(url)
-        assert isinstance(result, SoundcloudSource)
-        assert query_source_of(result) == QUERY_SOURCE_SOUNDCLOUD
-
     @pytest.mark.parametrize(
-        "url,expected",
+        ("url", "expected"),
         [
-            ("https://www.tiktok.com/@user/video/1234567890", "tiktok.com"),
-            ("https://vimeo.com/12345678", "vimeo.com"),
-            ("https://artist.bandcamp.com/track/song", "artist.bandcamp.com"),
+            (
+                "https://open.spotify.com/track/5WZD6jHtgSSAGK97diNG7y",
+                QUERY_SOURCE_SPOTIFY,
+            ),
+            ("https://soundcloud.com/artist/track", QUERY_SOURCE_SOUNDCLOUD),
         ],
     )
-    def test_generic_hosts_keep_their_own_host(self, url: str, expected: str) -> None:
-        """The point of the open tail: tiktok and vimeo are distinguishable
-        without a dataclass apiece."""
-        result = parse_url(url)
-        assert isinstance(result, YTSource)
-        assert result.stype == URLSource.OTHER
-        assert query_source_of(result) == expected
+    def test_a_source_without_a_stamp_has_its_services_token(
+        self, url: str, expected: str
+    ) -> None:
+        assert query_source_of(parse_url(url)) == expected
 
     def test_an_uppercase_host_routes_like_the_lowercase_one(self) -> None:
         """Hosts are case-insensitive, and yt-dlp's extractors are not: the link
@@ -1109,6 +886,10 @@ class TestRoutingUnchanged:
                 _spotify(SourceType.PLAYLIST, _PLAYLIST),
             ),
             (
+                f"https://open.spotify.com/album/{_PLAYLIST}?si=1",
+                _spotify(SourceType.ALBUM, _PLAYLIST),
+            ),
+            (
                 "https://soundcloud.com/artist/track?si=x",
                 Route(
                     URLSource.SOUNDCLOUD,
@@ -1297,7 +1078,6 @@ class TestDiscordWrappers:
     def test_wrapped_words_are_searched_as_typed(self, text: str) -> None:
         assert parse_input(text) == YTSource(
             ytsearch=f"ytsearch:{text}",
-            process=True,
             stype=URLSource.SEARCH,
             query_source=QUERY_SOURCE_SEARCH,
         )

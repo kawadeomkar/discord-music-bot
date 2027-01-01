@@ -436,7 +436,7 @@ class TestResolveInput:
             short_links, "_get_session", return_value=_session(302, _SOUNDCLOUD_TARGET)
         ):
             source = await resolve_input("on.soundcloud.com/AbC12", redis=None)
-        assert source == SoundcloudSource(url=_SOUNDCLOUD_TARGET, process=True)
+        assert source == SoundcloudSource(url=_SOUNDCLOUD_TARGET)
 
     @pytest.mark.parametrize(
         "text",

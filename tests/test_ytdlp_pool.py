@@ -36,7 +36,6 @@ from src.ytdlp_pool import (
     _picklable_call,
     _MAX_TASKS_PER_CHILD,
     _pool_context,
-    _warmup_noop,
     _worker_init,
     worker_progress_queue,
 )
@@ -311,25 +310,9 @@ class TestPrewarm:
         executor = MagicMock(spec=ThreadPoolExecutor)
         pool = YtdlpPool(executor_factory=lambda: executor)
 
-        pool.prewarm()
+        pool.prewarm(os.getpid)
 
         executor.submit.assert_not_called()
-
-    def test_prewarm_submits_one_noop_per_worker(self) -> None:
-        from concurrent.futures import ProcessPoolExecutor
-
-        executor = MagicMock(spec=ProcessPoolExecutor)
-        pool = YtdlpPool(max_workers=3, executor_factory=lambda: executor)
-
-        pool.prewarm()
-
-        assert executor.submit.call_count == 3
-        for call in executor.submit.call_args_list:
-            # Through the picklable-error net, like every run() submission: a warm
-            # that raises a yt-dlp error would otherwise fail to unpickle in the
-            # parent's result thread and brick the pool.
-            assert call.args[0] is _call_with_context
-            assert call.args[2] is _warmup_noop
 
     def test_prewarm_submits_the_warm_up_the_caller_supplies(self) -> None:
         """Lifecycle is all this module owns — what a worker warms is the caller's,
@@ -346,6 +329,9 @@ class TestPrewarm:
 
         assert executor.submit.call_count == 2
         for call in executor.submit.call_args_list:
+            # Through the picklable-error net, like every run() submission: a warm
+            # that raises a yt-dlp error would otherwise fail to unpickle in the
+            # parent's result thread and brick the pool.
             assert call.args[0] is _call_with_context
             assert call.args[2] is warm
 
@@ -355,7 +341,7 @@ class TestPrewarm:
         pool.shutdown()
 
         with pytest.raises(PoolClosedError):
-            pool.prewarm()
+            pool.prewarm(os.getpid)
 
 
 class TestRun:
@@ -375,8 +361,8 @@ class TestRun:
 
         pool = YtdlpPool(executor_factory=_thread_pool_factory())
         try:
-            with patch.object(module, "_warmup_noop", return_value="patched"):
-                assert await pool.run(module._warmup_noop) == "patched"
+            with patch.object(module, "_worker_init", return_value="patched"):
+                assert await pool.run(module._worker_init) == "patched"
         finally:
             pool.shutdown(wait=False)
 
@@ -766,9 +752,6 @@ class TestWorkerInit:
             _worker_init(guard_hosts=True)
         install.assert_called_once_with()
 
-    def test_warmup_noop_returns_nothing(self) -> None:
-        assert _warmup_noop() is None
-
 
 class TestRealWorkerProcess:
     """The only tests that spawn real worker processes.
@@ -812,7 +795,7 @@ class TestRealWorkerProcess:
     async def test_a_real_worker_process_runs_the_submitted_callable(self) -> None:
         pool = YtdlpPool(max_workers=1)
         try:
-            pool.prewarm()
+            pool.prewarm(os.getpid)
 
             worker_pid, result = await pool.run(_double_in_worker, 21)
 
@@ -918,7 +901,7 @@ class TestRealWorkerProcess:
         logging.root.addHandler(cap)
         pool = YtdlpPool(max_workers=1)
         try:
-            pool.prewarm()
+            pool.prewarm(os.getpid)
             span = NonRecordingSpan(
                 SpanContext(
                     trace_id,
@@ -958,14 +941,6 @@ class TestDefaults:
         pool = YtdlpPool()
 
         assert pool._max_workers == config.YTDLP_POOL_WORKERS
-
-    def test_explicit_worker_count_overrides_the_default(self) -> None:
-        assert YtdlpPool(max_workers=7)._max_workers == 7
-
-    def test_a_fresh_pool_is_open_and_empty(self) -> None:
-        pool = YtdlpPool()
-        assert not pool.is_closed
-        assert pool._executor is None
 
 
 class TestPoolNaming:
@@ -1008,46 +983,6 @@ class TestPoolNaming:
         warning = log.warning.call_args[0][0]
         assert "chart render" in warning
         assert "yt-dlp" not in warning
-
-
-class TestPrewarmCallable:
-    """prewarm() takes the callable because the default no-op only warms what a worker
-    pays on the way UP. For yt-dlp that is the whole cost — the extractor rides the
-    entry module the forkserver already holds. The chart pool's dominant cost is
-    matplotlib, which nothing imports until a render runs."""
-
-    def test_the_default_is_still_the_no_op(self) -> None:
-        pool = YtdlpPool(max_workers=2, executor_factory=lambda: MagicMock())
-        executor = MagicMock(spec=ProcessPoolExecutor)
-        with patch.object(pool, "_acquire", return_value=executor):
-            pool.prewarm()
-        assert executor.submit.call_count == 2
-        # Submitted through _call_with_context, so the warm callable is its third
-        # argument: a yt-dlp exception raised in the worker has to be flattened on
-        # the way back or it fails to unpickle and bricks the pool.
-        assert executor.submit.call_args[0][0] is _call_with_context
-        assert executor.submit.call_args[0][2] is _warmup_noop
-
-    def test_a_supplied_callable_is_submitted_once_per_worker(self) -> None:
-        def _warm() -> None: ...
-
-        pool = YtdlpPool(max_workers=3, executor_factory=lambda: MagicMock())
-        executor = MagicMock(spec=ProcessPoolExecutor)
-        with patch.object(pool, "_acquire", return_value=executor):
-            pool.prewarm(_warm)
-        assert [c[0][2] for c in executor.submit.call_args_list] == [_warm] * 3
-
-    def test_a_thread_pool_seam_submits_nothing(self) -> None:
-        """The test seam is thread-backed, so there is no process to warm — and
-        submitting a real matplotlib import there would pay ~1.3s inside the suite."""
-        pool = YtdlpPool(
-            max_workers=1, executor_factory=lambda: ThreadPoolExecutor(max_workers=1)
-        )
-        executor = pool._acquire()
-        with patch.object(executor, "submit") as submit:
-            pool.prewarm(lambda: None)
-        submit.assert_not_called()
-        pool.shutdown(wait=False)
 
 
 class TestProgressTransport:

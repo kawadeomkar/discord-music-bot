@@ -5153,7 +5153,6 @@ class TestTheGateHoldEndsAtTheInsert:
 
         source = YTSource(
             url="https://www.youtube.com/playlist?list=PLx",
-            process=False,
             type=SourceType.PLAYLIST,
             collection_id="PLx",
         )

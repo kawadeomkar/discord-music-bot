@@ -30,7 +30,7 @@ from src.sources import (
     parse_input,
 )
 from src.telemetry import get_tracer
-from src.util import get_logger
+from src.util import LoopSemaphore, get_logger
 
 log = get_logger(__name__)
 _tracer = get_tracer(__name__)
@@ -100,8 +100,9 @@ class UnresolvedShortLinkError(Exception):
 _session: Optional[aiohttp.ClientSession] = None
 # One-shot, like the stream-probe session: nothing may rebuild it after close.
 _session_closed = False
-_gate: Optional[asyncio.Semaphore] = None
-_gate_loop: Optional[asyncio.AbstractEventLoop] = None
+# The process-wide bound on concurrent resolves. A Semaphore cannot be resized, so
+# the knob's value is the one this was built with.
+_resolve_slot = LoopSemaphore(config.short_link_concurrency)
 
 
 class ShortLinkSessionClosed(RuntimeError):
@@ -133,18 +134,6 @@ async def close_session() -> None:
     session, _session = _session, None
     if session is not None and not session.closed:
         await session.close()
-
-
-def _resolve_slot() -> asyncio.Semaphore:
-    """The process-wide bound on concurrent resolves. Rebuilt when the running
-    loop changes — a Semaphore binds to the first loop that awaits it, and cannot
-    be resized, so the knob's value is the one this was built with."""
-    global _gate, _gate_loop
-    loop = asyncio.get_running_loop()
-    if _gate is None or _gate_loop is not loop:
-        _gate = asyncio.Semaphore(config.short_link_concurrency())
-        _gate_loop = loop
-    return _gate
 
 
 def short_link(source: ParsedSource) -> Optional[tuple[str, str]]:
