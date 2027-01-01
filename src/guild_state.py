@@ -939,10 +939,11 @@ class HistoryEntry:
         that predate it; strictness lives in the DB CHECK constraints. No type
         coercion: HistoryEntry(title=None) raising TypeError here is correct.
 
-        One exemption: integers floor at 0, but play_history's CHECK on guild_id
-        is `> 0`, so a guild_id-0 entry is constructible and not insertable.
-        Refusing at the database routes it to play_history_rejected, where a row
-        means a producer stopped stamping guild_id.
+        Two exemptions are constructible and not insertable, and the refusal
+        routes them to play_history_rejected. Integers floor at 0, but the CHECK on
+        guild_id is `> 0`, so a guild_id-0 row means a producer stopped stamping it.
+        Text has no length bound, and play_history_dedup cannot index a webpage_url
+        past about 2,700 bytes.
 
         Range tests rather than paired bound checks: a chained comparison is
         False for NaN, which lands NaN on the sentinel. A lone surrogate, the one

@@ -498,6 +498,32 @@ class TestFailureContainment:
         assert {e.guild_id for e in archive.rows} == {1, 3}
         assert not report.ok
 
+    async def test_a_failed_re_read_of_one_guilds_list_fails_only_that_guild(
+        self, fake_redis: Redis, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each list's oldest entry is read again once its pages have moved. Redis
+        failing that read leaves one guild unconfirmed, and the rest still move."""
+        for gid in (1, 2, 3):
+            await _seed(fake_redis, gid, _entry(1, guild_id=gid))
+        real_lindex = fake_redis.lindex
+        reads: list[str] = []
+
+        async def failing_re_read(name: str, index: int) -> Any:
+            reads.append(name)
+            if len(reads) == 2:  # the first guild's second read
+                raise ConnectionError("redis went away")
+            return await real_lindex(name, index)
+
+        monkeypatch.setattr(fake_redis, "lindex", failing_re_read)
+        archive = CollectingArchive()
+        report = await backfill(fake_redis, archive)
+
+        assert reads[0] == reads[1]
+        assert {e.guild_id for e in archive.rows} == {1, 2, 3}
+        assert (report.failed_guilds, report.guilds) == (1, 2)
+        assert not report.scan_aborted
+        assert not report.ok
+
     async def test_an_aborted_scan_is_reported_not_raised(
         self, fake_redis: Redis, monkeypatch: pytest.MonkeyPatch
     ) -> None:

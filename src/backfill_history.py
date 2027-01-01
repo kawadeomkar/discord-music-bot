@@ -229,6 +229,8 @@ async def _backfill_one(
                 entries.reverse()
                 await archive.insert_batch(entries)
             attempted += len(entries)
+        # Read again for the reconciliation below.
+        tail_after = await redis.lindex(key, -1)
     except Exception as e:
         # Counted, not raised, and not folded into `guilds` ("moved in full").
         # Already-inserted rows collapse on the dedup index on re-run.
@@ -244,7 +246,6 @@ async def _backfill_one(
     # while each song end destroys one unread tail entry. attempted may exceed
     # total (the last page clamps at index 0 and picks up entries pushed
     # during the run) — not loss, not flagged.
-    tail_after = await redis.lindex(key, -1)
     shrank = attempted + corrupt < total or (
         tail_before is not None and tail_after != tail_before
     )

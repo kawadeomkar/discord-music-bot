@@ -192,11 +192,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS play_history_dedup
 CREATE INDEX IF NOT EXISTS play_history_recent
     ON play_history (guild_id, played_at DESC, id DESC);
 
--- Expected to stay empty forever: every entry reaching the drainer is insertable
--- by construction, so a row here means the wire-side validator regressed or this
--- build is talking to a schema it was not written for. Both are code defects,
--- and both want the payload preserved verbatim for replay. Treat any row as
--- page-worthy.
+-- Expected to stay empty but for one kind of row: a webpage_url past the 2,704
+-- bytes a play_history_dedup index row can hold (ProgramLimitExceededError). Any
+-- other row means the wire-side validator regressed or this build is talking to a
+-- schema it was not written for. Both are code defects, both want the payload
+-- preserved verbatim for replay, and both are page-worthy.
 --
 -- payload is bytea, and both obvious choices are wrong: a NUL byte is the first
 -- poison vector (docs/HISTORY_SCHEMA_FIRST_FINDINGS.md §3.2) and jsonb

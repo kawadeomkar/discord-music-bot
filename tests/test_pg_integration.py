@@ -17,6 +17,8 @@ Postgres rejects the way production will.
 import asyncio
 import itertools
 import os
+import random
+import string
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from collections.abc import AsyncIterator, Iterator
@@ -1266,6 +1268,39 @@ class TestDrainerEndToEnd:
         assert by_url["https://yt.com/v=2"].title == "badtitle"
         assert by_url["https://yt.com/v=4"].played_at == 0.0
         assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 0
+
+    async def test_a_link_too_long_to_index_costs_only_its_own_row(
+        self, archive: PostgresHistoryArchive, fake_redis: Redis, pg_dsn: str
+    ) -> None:
+        """play_history_dedup indexes webpage_url, and Postgres refuses an index row
+        past 2,704 bytes. The refusal never stops, so read as an outage it stalls
+        every row behind it. Random text, because Postgres compresses the value
+        before it measures it."""
+        alphabet = string.ascii_letters + string.digits
+        long_link = "https://cdn.test/" + "".join(
+            random.Random(0).choices(alphabet, k=4000)
+        )
+        await ensure_outbox_group(fake_redis)
+        store = GuildRedisStore(fake_redis, guild_id=42)
+        oversized = replace(_entry(2), webpage_url=long_link)
+        for entry in (_entry(1), oversized, _entry(3)):
+            await store.push_history(entry)
+
+        drainer = HistoryOutboxDrainer(fake_redis, archive)
+        assert await drainer._drain_once() == 3
+
+        landed = await archive.recent(42, 10)
+        assert [e.title for e in landed] == ["Song 3", "Song 1"]
+        assert await fake_redis.xlen(HISTORY_OUTBOX_KEY) == 0
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            [refused] = await conn.fetch(
+                "SELECT error_type, payload FROM play_history_rejected"
+            )
+        finally:
+            await conn.close()
+        assert refused["error_type"] == "ProgramLimitExceededError"
+        assert parse_history_entry(bytes(refused["payload"])) == oversized
 
 
 class TestBackfillAgainstARealArchive:

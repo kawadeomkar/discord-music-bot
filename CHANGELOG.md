@@ -17,6 +17,22 @@ page lists every merged PR if you want the full record.
 Entries are written for whoever runs the bot, not whoever wrote it: what you will see
 differently, what you have to do, and whether you can roll it back.
 
+## 2.66.19 — 2027-01-01
+
+**One song with a very long link no longer stops play history reaching Postgres.** This
+affects only deployments with `HISTORY_ARCHIVE_ENABLED=true`. Postgres cannot index a
+link past about 2,700 bytes, and the bot retried the refused song forever, with every
+later song waiting behind it in Redis. That song is now set aside where `just db-rejects`
+lists it, and the rest are saved. A backlog already stuck this way drains on the first
+start.
+
+**`just db-backfill` finishes the other servers when Redis fails on one.** An error while
+it checked a server's list again used to end the whole run. That server is now counted as
+failed, and the run still exits non-zero.
+
+- **Nothing to do** beyond deploying the new image.
+- **Roll back freely.** Nothing stored changes shape.
+
 ## 2.66.18 — 2027-01-01
 
 **A song title can no longer style `-skip`'s reply or add a link to it.** Skipping a
