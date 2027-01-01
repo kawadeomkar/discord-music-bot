@@ -5,7 +5,7 @@ import contextlib
 import dataclasses
 from collections.abc import AsyncIterator, Coroutine
 import json
-from typing import Any, Optional
+from typing import Any, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -6403,22 +6403,31 @@ class TestTheSpanCanSeeAnOffsetPlay:
         assert "play.start_offset" not in recorded
 
     @pytest.mark.parametrize(
-        "argument,reason",
+        "argument,reason,says",
         [
-            ("--ts banana song", "bad_option"),
-            ("--now --next song", "bad_option"),
-            ("-now song", "dash_typo"),
-            ("--ts 1:32", "no_query"),
-            ("-ts 1:32 https://youtube.com/playlist?list=PL1", "offset_collection"),
+            ("--ts banana song", "bad_option", "`banana`"),
+            ("--now --next song", "bad_option", "Only one of `--now` or `--next`"),
+            ("-now song", "dash_typo", "Did you mean `--now`?"),
+            ("--now", "no_query", "Missing argument: `url`."),
+            ("--ts 1:32", "no_query", "Missing argument: `url`."),
+            ("-ts 1:32 https://youtube.com/playlist?list=PL1", "offset_collection", ""),
         ],
     )
-    async def test_every_refusal_records_why(
-        self, music_bot: MusicBot, mock_ctx: MagicMock, argument: str, reason: str
+    async def test_every_refusal_says_why_and_stops(
+        self,
+        music_bot: MusicBot,
+        mock_ctx: MagicMock,
+        argument: str,
+        reason: str,
+        says: str,
     ) -> None:
         with recording_span() as span:
             await self._play(music_bot, mock_ctx, argument)
         recorded = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
         assert recorded["play.refused"] == reason
+        (reply,) = mock_ctx.send.await_args_list
+        assert says in reply.kwargs["embed"].description
+        cast(AsyncMock, play_pipeline.queue_source).assert_not_awaited()
 
 
 class TestShortLinks:

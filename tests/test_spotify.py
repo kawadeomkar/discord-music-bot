@@ -544,6 +544,7 @@ class TestSpotifyHttpCall:
         with pytest.raises(SpotifyRequestError) as excinfo:
             await spotify.http_call("https://api.spotify.com/v1/tracks/bad")
         assert excinfo.value.status == 404
+        assert "tracks/bad stat: 404" in str(excinfo.value)
         assert not isinstance(excinfo.value, SpotifyAuthError)
         assert "may be private" in excinfo.value.user_message
 
