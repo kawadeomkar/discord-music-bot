@@ -1800,13 +1800,13 @@ A collection enqueue that outlives its server's `queue-progress-delay` (`QUEUE_P
 
 ```
 pause(vc):  vc.pause()  → store.heartbeat(pos, t)
-                        → store.on_pause(t)          → mark_paused()
-resume(vc): vc.resume() → store.on_resume(now)       → mark_resumed()
+                        → store.on_pause(t)          → _fire_pause_state_updates()
+resume(vc): vc.resume() → store.on_resume(now)       → _fire_pause_state_updates()
 ```
 
 - **The exact pause point**: `pause()` records the position itself because the ticker skips paused songs (frames are frozen, so it would rewrite one value for the whole pause). Both writes take the same `t`, so the legacy math below cannot count the gap between them as playback. Skipped when nothing is playing — `-pause` is reachable with no song.
 - **Redis epoch accounting** (crash-recovery correctness): `on_pause` writes `pause_start_epoch`; `on_resume` folds the pause interval into `total_pause_seconds` and clears `pause_start_epoch`. Recovery position is read from `last_position_secs`, recorded by the heartbeat while the song played — no clock is consulted, so downtime is never credited. The epoch accounting above feeds only `_legacy_wall_clock_position_at`, the fallback for a hash written before the heartbeat existed, and goes with it one release after this ships.
-- **`mark_paused`/`mark_resumed`** both fire `_fire_pause_state_updates()` — a debounced one-off NP-embed edit + presence refresh, so the bar and tooltip freeze/unfreeze promptly rather than waiting for the next 3 s tick.
+- **`_fire_pause_state_updates()`** is a debounced one-off NP-embed edit + presence refresh, so the bar and tooltip freeze/unfreeze promptly rather than waiting for the next 3 s tick.
 - `-pause` replies with the **block itself**, re-pinned (`repin_now_playing()`): the paused card (`_build_paused_embed`) is the block's second embed, built from live client state, so it appears under the song it describes and is gone the moment `-resume` rebuilds the block — nothing deletes it. It shows the frozen position, who paused and when (a Discord timestamp, so each viewer reads their own clock), and points at `-resume`. `-resume` calls `rehost_np_after_resume()` so a response that was hosting the block does not keep a live, advancing bar beneath whatever it said. `-pause` with nothing to pause answers too, separating an already-paused song from no song at all.
 
 ---
@@ -3577,7 +3577,7 @@ Three placements inside that iteration are load-bearing:
 `stream_attempts`/`failed_format_ids` are runtime-only — never on the Redis wire. A
 crash mid-retry resets the counter, which costs a restarted bot a few more attempts at a
 dead song and saves the whole `QueueEntryField`/parse-path surface. They are inherited
-by `_requeued_form` (a prefetched retry has not played, so its chain is live) and
+by `requeued_form` (a prefetched retry has not played, so its chain is live) and
 deliberately **reset** by `interject()`'s resume tail (that song is producing audio,
 which ends the chain, and a format blacklisted at 0:00 may be healthy again by the time
 a deeply-stacked tail resolves).
@@ -3865,7 +3865,7 @@ interjection flags, `queued_at`/`queue_position`, `query_source`, `np_card` — 
 playing song's ask is spelled the way a queued item's is.
 
 Three sites turn a playing song back into a queue entry, each a `replace(song.queued, …)`:
-`MusicPlayer._requeued_form` (a completed prefetch going back on the queue),
+`MusicPlayer.requeued_form` (a completed prefetch going back on the queue),
 `interject()`'s resume tail, and `commands/restart.py`'s copy. What they name is what they
 deliberately do not carry: the fields the resolve learned (`webpage_url`, `title`,
 `duration`, `uploader`, `thumbnail`, and `ts` under its boundary name `start_offset`), and,

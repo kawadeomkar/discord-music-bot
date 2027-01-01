@@ -498,7 +498,7 @@ keyword and comes back through the `replace(song.queued, …)` rebuilds — the 
 completed prefetch, `interject()`'s resume tail, and `commands/restart.py` — without being
 named at any of them. What each rebuild still names is what it deliberately does NOT carry: the fields the resolve learned, and the
 play state a new entry must not inherit — the resume tail resets `stream_attempts` and
-`failed_format_ids` because it is producing audio, where `_requeued_form` inherits the
+`failed_format_ids` because it is producing audio, where `requeued_form` inherits the
 live budget of a song that has not played. `YTDL.volume` is never carried either: it is
 the level baked into that source, and a requeued song is rebuilt at the level current
 then. **Not gated on "playback-relevant"** —

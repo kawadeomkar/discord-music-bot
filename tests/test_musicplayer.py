@@ -6262,7 +6262,7 @@ class TestSendNowPlaying:
     ) -> None:
         """Regression (code review): a failed/partial send must not leave
         the NP host pointing at the *previous* song's message — otherwise a
-        later mark_paused()/mark_resumed() on the new song would silently edit
+        later pause()/resume() on the new song would silently edit
         the wrong (old, already-finished) song's embed."""
         stale_message = MagicMock(spec=discord.Message)
         music_player._np_host_message = stale_message
@@ -12295,10 +12295,8 @@ class TestFailedPrefetchedClaimRespectsPersistence:
 class TestDirectDequeueRespectsPersistence:
     """The same two rules on the branch every recovery takes.
 
-    loop() reads `persisted` twice on the non-prefetched leg — `claim_persisted`
-    beside the claim, `should_pop_queue` after the stream — and both arms are
-    asserted, since a test that only sees the LPOP happen for a persisted head
-    cannot see a constant.
+    Both arms are asserted, since a test that only sees the LPOP happen for a
+    persisted head cannot see a constant.
 
     A crash-recovered head arrives persisted=False, its LPOP having committed in
     the crashed run, so an LPOP here retires the NEXT queued song's entry —
@@ -12447,7 +12445,7 @@ class TestDirectDequeueRespectsPersistence:
 
 
 # Written over with what the resolve learned; every other field rides the entry
-# through _requeued_form. Not yt_stream's not-carried set: `ts` and `search` cross
+# through requeued_form. Not yt_stream's not-carried set: `ts` and `search` cross
 # this rebuild and do not cross into a playing song.
 _REQUEUE_FROM_PAYLOAD = {"webpage_url", "title", "duration", "uploader", "thumbnail"}
 
@@ -12496,7 +12494,7 @@ class TestNeutralizePrefetch:
             np_card=NpCard(message_id=11, channel_id=12, dedicated=True),
         )
 
-        rebuilt = music_player._requeued_form(ytdl_instance(queued=queued))
+        rebuilt = music_player.requeued_form(ytdl_instance(queued=queued))
 
         # ts comes back through the -ss offset it became, which is the same number.
         lost = sorted(
@@ -12528,7 +12526,7 @@ class TestNeutralizePrefetch:
             **{flipped: not _REQUEUE_CARRIED_BOOLS[flipped]},
         )
 
-        rebuilt = music_player._requeued_form(ytdl_instance(queued=queued))
+        rebuilt = music_player.requeued_form(ytdl_instance(queued=queued))
 
         assert {name: getattr(rebuilt, name) for name in _REQUEUE_CARRIED_BOOLS} == {
             name: getattr(queued, name) for name in _REQUEUE_CARRIED_BOOLS
