@@ -995,24 +995,25 @@ class TestSpotifyPlaylistPaging:
     async def test_a_throttled_page_is_reported_as_a_rate_limit(
         self, spotify: Spotify, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Through the real http_call, at 1/40 scale: Retry-After 10s against the
+        """Through the real http_call, at 1/20 scale: Retry-After 10s against the
         20s page bound. The second sleep would outlive the bound. Expired, that
         bound answers SpotifyPlaylistTooSlowError — "try again" — which re-sends up
         to 100 requests into a per-application limiter."""
-        monkeypatch.setattr(spotify_module, "_PLAYLIST_PAGE_TIMEOUT_SECS", 0.5)
+        monkeypatch.setattr(spotify_module, "_PLAYLIST_PAGE_TIMEOUT_SECS", 1.0)
         spotify.auth_token = "t"
         spotify.token_expiry = time.time() + 3600
         limited = AsyncMock()
         limited.status = 429
-        limited.headers = {"Retry-After": "0.25"}
+        limited.headers = {"Retry-After": "0.5"}
         session = _make_mock_session(limited)
         spotify._session_factory = lambda **kw: session
 
         with pytest.raises(SpotifyRateLimitError):
             await spotify.playlist("pid_throttled")
 
-        # Slept at t=0 (0.25 < 0.5) and gave up at t=0.25 instead of sleeping into
-        # the bound. Real sleeps: the loop clock is what the deadline reads.
+        # Slept at t=0 (0.5 < 1.0) and gave up at t=0.5 instead of sleeping into the
+        # bound. Real sleeps: the loop clock is what the deadline reads, and a busy
+        # machine has half a second to wake this one late.
         assert session.request.call_count == 2
 
     async def test_the_whole_walk_is_bounded(

@@ -43,7 +43,7 @@ play():
   ├─ PlayRegistry.register: admit to the guild's in-flight set (PLAY_INFLIGHT_MAX,
   │        default 16, declined past it), snapshot the queue generation. Requests
   │        resolve CONCURRENTLY; only the insert is serialized — see .place()
-  ├─ song live? ──► _interject_flow:
+  ├─ song live? ──► interject_flow:
   │      • --now                     → interrupt, park a resume tail (resume_paused=True)
   │      • plain -play + PAUSED song → same flow, resume_paused=False ("-play means play")
   │      • --next                    → NOT here: it never interrupts, paused or not
@@ -220,7 +220,7 @@ The gate hold lives on a nested `AsyncExitStack` inside `_resolve_and_place`, an
 enqueue helpers take a `release_hold` callable they invoke the moment the put lands:
 the put is the whole of what the hold waits for, and behind it sat one or two Discord
 round trips. `AsyncExitStack.aclose()` is idempotent, so every path that does NOT place
-still releases through the outer stack unchanged — which is what `_abandon_cold_start`'s
+still releases through the outer stack unchanged — which is what `abandon_cold_start`'s
 hold-count read depends on.
 
 `cleanup(guild)` cancels all six tasks BEFORE disconnecting (so the loop can't start
